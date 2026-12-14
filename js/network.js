@@ -226,6 +226,7 @@ function pingCheck(devices, connections, srcDeviceId, dstDeviceId) {
         success: true,
         message: `同一セグメント内で疎通成功 (${srcIp} → ${dstIp})`,
         devicePath: pathToDeviceIds(path),
+        portPath: path,
       };
     }
     return {
@@ -293,6 +294,7 @@ function pingCheck(devices, connections, srcDeviceId, dstDeviceId) {
       success: true,
       message: `ゲートウェイ(${router.name})経由で疎通成功 (${srcIp} → ${dstIp})`,
       devicePath: pathToDeviceIds(fullPath),
+      portPath: fullPath,
     };
   }
 
@@ -300,7 +302,54 @@ function pingCheck(devices, connections, srcDeviceId, dstDeviceId) {
     success: false,
     message: result.message,
     devicePath: pathToDeviceIds(pathToGw),
+    portPath: pathToGw,
   };
+}
+
+/**
+ * ping の経路がスイッチのポートミラーリング設定によってキャプチャ可能かを判定する
+ * @returns [{ switchName, capturePortName, captureDeviceName, viaPortNames: [in, out] }]
+ */
+function findMirrorCaptures(devices, connections, portPath) {
+  if (!portPath || portPath.length < 2) return [];
+  const captures = [];
+
+  for (let i = 0; i < portPath.length - 1; i++) {
+    const deviceIdA = deviceIdFromPortKey(portPath[i]);
+    const deviceIdB = deviceIdFromPortKey(portPath[i + 1]);
+    if (deviceIdA !== deviceIdB) continue; // スイッチ内部の通過(入ポート→出ポート)だけを見る
+
+    const sw = findDevice(devices, deviceIdA);
+    if (!sw || sw.type !== 'switch' || !sw.mirror || !sw.mirror.destinationPort) continue;
+
+    const inPortId = portIdFromPortKey(portPath[i]);
+    const outPortId = portIdFromPortKey(portPath[i + 1]);
+    const sourcePorts = sw.mirror.sourcePorts || [];
+    if (!sourcePorts.includes(inPortId) && !sourcePorts.includes(outPortId)) continue;
+    if (sw.mirror.destinationPort === inPortId || sw.mirror.destinationPort === outPortId) continue;
+
+    const destConn = connections.find(
+      (c) => (c.fromDevice === sw.id && c.fromPort === sw.mirror.destinationPort)
+          || (c.toDevice === sw.id && c.toPort === sw.mirror.destinationPort)
+    );
+    if (!destConn) continue;
+    const captureDeviceId = destConn.fromDevice === sw.id ? destConn.toDevice : destConn.fromDevice;
+    const captureDevice = findDevice(devices, captureDeviceId);
+    if (!captureDevice) continue;
+
+    const inPortName = (sw.ports.find((p) => p.id === inPortId) || {}).name || inPortId;
+    const outPortName = (sw.ports.find((p) => p.id === outPortId) || {}).name || outPortId;
+    const destPortName = (sw.ports.find((p) => p.id === sw.mirror.destinationPort) || {}).name || sw.mirror.destinationPort;
+
+    captures.push({
+      switchName: sw.name,
+      capturePortName: destPortName,
+      captureDeviceName: captureDevice.name,
+      viaPortNames: [inPortName, outPortName],
+    });
+  }
+
+  return captures;
 }
 
 // グローバル公開 (type="module" を使わないため)
@@ -313,4 +362,5 @@ window.NetLogic = {
   bfsPortPath,
   portKey,
   pingCheck,
+  findMirrorCaptures,
 };

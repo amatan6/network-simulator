@@ -124,6 +124,7 @@ function addDevice(type, x, y) {
     ports,
     gateway: '',
     staticRoutes: type === 'router' ? [] : undefined,
+    mirror: type === 'switch' ? { destinationPort: null, sourcePorts: [] } : undefined,
   };
   state.devices.push(device);
   log(`${device.name} をキャンバスに配置しました`);
@@ -268,6 +269,12 @@ function onDeviceClickForPing(deviceId) {
 function runPing(srcId, dstId) {
   const result = window.NetLogic.pingCheck(state.devices, state.connections, srcId, dstId);
   log((result.success ? '✅ ' : '❌ ') + result.message);
+
+  const captures = window.NetLogic.findMirrorCaptures(state.devices, state.connections, result.portPath);
+  captures.forEach((c) => {
+    log(`🔍 ${c.switchName} のポートミラー(${c.viaPortNames.join('/')} → ${c.capturePortName})経由で ${c.captureDeviceName} からこの通信をキャプチャできます`);
+  });
+
   animatePing(result.devicePath, result.success);
 }
 
@@ -465,9 +472,28 @@ function renderConfigPanel() {
     html += '</tbody></table>';
     html += '<button id="cfg-add-route">+ ルートを追加</button>';
   } else if (device.type === 'switch') {
+    ensureMirror(device);
     html += '<h4>ポート状態</h4><ul class="port-list">';
     device.ports.forEach((port) => {
       html += `<li>${port.name}: ${isPortConnected(device.id, port.id) ? '🟢 接続済み' : '⚪ 未接続'}</li>`;
+    });
+    html += '</ul>';
+
+    html += '<h4>ポートミラーリング(Wireshark等でのキャプチャ検証用)</h4>';
+    html += '<label>ミラー先ポート(キャプチャ機器を接続するポート)'
+      + '<select id="cfg-mirror-dest"><option value="">(無効)</option>';
+    device.ports.forEach((port) => {
+      const selected = device.mirror.destinationPort === port.id ? ' selected' : '';
+      html += `<option value="${port.id}"${selected}>${port.name}</option>`;
+    });
+    html += '</select></label>';
+
+    html += '<label>ミラー元ポート(監視したい通信が流れるポート)</label>';
+    html += '<ul class="port-list">';
+    device.ports.forEach((port) => {
+      const checked = device.mirror.sourcePorts.includes(port.id) ? ' checked' : '';
+      const disabled = device.mirror.destinationPort === port.id ? ' disabled' : '';
+      html += `<li><label><input type="checkbox" class="mirror-source-cb" data-port="${port.id}"${checked}${disabled}> ${port.name}</label></li>`;
     });
     html += '</ul>';
   }
@@ -475,6 +501,11 @@ function renderConfigPanel() {
   html += '<button id="cfg-delete-device" class="danger-btn">この機器を削除</button>';
   configContentEl.innerHTML = html;
   bindConfigEvents(device);
+}
+
+function ensureMirror(device) {
+  if (!device.mirror) device.mirror = { destinationPort: null, sourcePorts: [] };
+  return device.mirror;
 }
 
 function validateIpField(inputEl) {
@@ -539,6 +570,28 @@ function bindConfigEvents(device) {
         renderConfigPanel();
       });
     }
+  } else if (device.type === 'switch') {
+    const mirror = ensureMirror(device);
+    const destSelect = document.getElementById('cfg-mirror-dest');
+    destSelect.addEventListener('change', (e) => {
+      mirror.destinationPort = e.target.value || null;
+      if (mirror.destinationPort) {
+        mirror.sourcePorts = mirror.sourcePorts.filter((id) => id !== mirror.destinationPort);
+      }
+      renderConfigPanel();
+      autoSave();
+    });
+    configContentEl.querySelectorAll('.mirror-source-cb').forEach((cb) => {
+      cb.addEventListener('change', (e) => {
+        const portId = e.target.dataset.port;
+        if (e.target.checked) {
+          if (!mirror.sourcePorts.includes(portId)) mirror.sourcePorts.push(portId);
+        } else {
+          mirror.sourcePorts = mirror.sourcePorts.filter((id) => id !== portId);
+        }
+        autoSave();
+      });
+    });
   }
 
   document.getElementById('cfg-delete-device').addEventListener('click', () => deleteDevice(device.id));
