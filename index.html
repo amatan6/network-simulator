@@ -1,0 +1,67 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>ネットワーク構成シミュレーター</title>
+<link rel="stylesheet" href="css/style.css">
+</head>
+<body data-mode="select">
+  <header class="toolbar">
+    <h1>🌐 ネットワーク構成シミュレーター</h1>
+    <div class="toolbar-actions">
+      <button id="btn-mode-select" class="mode-btn active" data-mode="select">🖱 選択/移動</button>
+      <button id="btn-mode-connect" class="mode-btn" data-mode="connect">🔌 ケーブル接続</button>
+      <button id="btn-mode-ping" class="mode-btn" data-mode="ping">📡 Ping</button>
+      <button id="btn-mode-delete" class="mode-btn" data-mode="delete">🗑 削除</button>
+      <span class="toolbar-divider"></span>
+      <button id="btn-save">💾 保存</button>
+      <button id="btn-export">⬇ 書き出し</button>
+      <button id="btn-import">⬆ 読み込み</button>
+      <button id="btn-clear">🆕 新規</button>
+      <input type="file" id="file-import" accept="application/json" hidden>
+    </div>
+  </header>
+
+  <div class="main">
+    <aside class="sidebar">
+      <h2>機器パレット</h2>
+      <div class="palette">
+        <div class="palette-item" draggable="true" data-type="pc">
+          <span class="palette-icon">💻</span><span class="palette-label">PC</span>
+        </div>
+        <div class="palette-item" draggable="true" data-type="server">
+          <span class="palette-icon">🗄️</span><span class="palette-label">サーバー</span>
+        </div>
+        <div class="palette-item" draggable="true" data-type="switch">
+          <span class="palette-icon">🔀</span><span class="palette-label">スイッチ</span>
+        </div>
+        <div class="palette-item" draggable="true" data-type="router">
+          <span class="palette-icon">📡</span><span class="palette-label">ルーター</span>
+        </div>
+      </div>
+      <p class="hint">パレットからキャンバスへドラッグ&ドロップで配置</p>
+
+      <div id="mode-indicator" class="mode-indicator"></div>
+
+      <div class="log-panel">
+        <h3>ログ</h3>
+        <div id="log-list"></div>
+      </div>
+    </aside>
+
+    <main class="canvas-wrap" id="canvas-wrap">
+      <svg id="cable-layer"></svg>
+      <div id="canvas"></div>
+    </main>
+
+    <aside id="config-panel" class="config-panel hidden">
+      <button id="config-close" class="close-btn" title="閉じる">×</button>
+      <div id="config-content"></div>
+    </aside>
+  </div>
+
+  <script src="js/network.js"></script>
+  <script src="js/app.js"></script>
+</body>
+</html>
