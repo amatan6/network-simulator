@@ -94,6 +94,15 @@ function findConnectionByPort(deviceId, portId) {
   ) || null;
 }
 
+// 設定変更に対応するCisco IOSコマンドをログに出す(CCNAのコマンド学習用)
+function iosLog(device, ...commands) {
+  log(`⌨ [${device.name}] ${commands.join(' ; ')}`);
+}
+
+function vlanColor(vlan) {
+  return `hsl(${(vlan * 67) % 360}, 70%, 42%)`;
+}
+
 function log(msg) {
   const line = document.createElement('div');
   line.className = 'log-line';
@@ -123,9 +132,8 @@ function addDevice(type, x, y) {
     y: Math.max(0, Math.round(y - def.height / 2)),
     ports,
     gateway: '',
-    staticRoutes: type === 'router' ? [] : undefined,
-    mirror: type === 'switch' ? { destinationPort: null, sourcePorts: [] } : undefined,
   };
+  window.NetLogic.normalizeDevice(device);
   state.devices.push(device);
   log(`${device.name} をキャンバスに配置しました`);
   render();
@@ -270,9 +278,14 @@ function runPing(srcId, dstId) {
   const result = window.NetLogic.pingCheck(state.devices, state.connections, srcId, dstId);
   log((result.success ? '✅ ' : '❌ ') + result.message);
 
-  const captures = window.NetLogic.findMirrorCaptures(state.devices, state.connections, result.portPath);
-  captures.forEach((c) => {
-    log(`🔍 ${c.switchName} のポートミラー(${c.viaPortNames.join('/')} → ${c.capturePortName})経由で ${c.captureDeviceName} からこの通信をキャプチャできます`);
+  const seen = new Set();
+  [result.portPath, result.replyPortPath].forEach((path) => {
+    window.NetLogic.findMirrorCaptures(state.devices, state.connections, path).forEach((c) => {
+      const msg = `🔍 ${c.switchName} のポートミラー(${c.viaPortNames.join('/')} → ${c.capturePortName})経由で ${c.captureDeviceName} からこの通信をキャプチャできます`;
+      if (seen.has(msg)) return;
+      seen.add(msg);
+      log(msg);
+    });
   });
 
   animatePing(result.devicePath, result.success);
@@ -362,10 +375,20 @@ function renderDevices() {
     el.style.height = `${def.height}px`;
 
     const showIp = device.type !== 'switch' && device.ports[0] && device.ports[0].ip;
+    let vlanBadge = '';
+    if (device.type === 'pc' || device.type === 'server') {
+      const att = window.NetLogic.attachedSwitchPort(state.devices, state.connections, device.id, device.ports[0].id);
+      if (att) {
+        vlanBadge = att.port.mode === 'trunk'
+          ? '<div class="vlan-badge trunk-badge">trunk</div>'
+          : `<div class="vlan-badge" style="background:${vlanColor(att.port.accessVlan)}">VLAN ${att.port.accessVlan}</div>`;
+      }
+    }
     el.innerHTML = `
       <div class="device-icon">${def.icon}</div>
       <div class="device-label">${escapeHtml(device.name)}</div>
       ${showIp ? `<div class="device-ip">${escapeHtml(device.ports[0].ip)}</div>` : ''}
+      ${vlanBadge}
     `;
 
     device.ports.forEach((port, idx) => {
@@ -376,7 +399,21 @@ function renderDevices() {
       dot.className = 'port-dot' + (connected ? ' connected' : ' unconnected') + (pending ? ' pending' : '');
       dot.style.left = `${offset.x}px`;
       dot.style.top = `${offset.y}px`;
-      dot.title = `${port.name}${port.ip ? ` : ${port.ip}` : ''} ${connected ? '(接続済み)' : '(未接続)'}`;
+      let vlanInfo = '';
+      if (device.type === 'switch') {
+        if (port.mode === 'trunk') {
+          dot.classList.add('trunk-port');
+          vlanInfo = ` [trunk 許可:${port.allowedVlans} native:${port.nativeVlan}]`;
+        } else {
+          if (port.accessVlan !== 1) dot.style.outline = `3px solid ${vlanColor(port.accessVlan)}`;
+          vlanInfo = ` [access VLAN ${port.accessVlan}]`;
+        }
+      }
+      if (device.type === 'router') {
+        const subs = device.subinterfaces.filter((s) => s.parentPort === port.id);
+        if (subs.length > 0) vlanInfo = ` [サブIF: ${subs.map((s) => `.${s.vlan} ${s.ip || ''}`).join(', ')}]`;
+      }
+      dot.title = `${port.name}${port.ip ? ` : ${port.ip}` : ''}${vlanInfo} ${connected ? '(接続済み)' : '(未接続)'}`;
       dot.addEventListener('click', (e) => {
         e.stopPropagation();
         onPortClick(device.id, port.id);
@@ -410,7 +447,15 @@ function renderCables() {
     line.setAttribute('y1', p1.y);
     line.setAttribute('x2', p2.x);
     line.setAttribute('y2', p2.y);
-    line.setAttribute('class', 'cable-line');
+    const isTrunkEnd = (dev, portId) => dev.type === 'switch'
+      && (dev.ports.find((p) => p.id === portId) || {}).mode === 'trunk';
+    const trunk = isTrunkEnd(fromDevice, conn.fromPort) || isTrunkEnd(toDevice, conn.toPort);
+    line.setAttribute('class', trunk ? 'cable-line trunk' : 'cable-line');
+    if (trunk) {
+      const title = document.createElementNS('http://www.w3.org/2000/svg', 'title');
+      title.textContent = 'トランクリンク(802.1Q)';
+      line.appendChild(title);
+    }
     line.style.pointerEvents = mode === 'delete' ? 'stroke' : 'none';
     line.addEventListener('click', (e) => {
       e.stopPropagation();
@@ -457,6 +502,7 @@ function renderConfigPanel() {
         <legend>${port.name} ${isPortConnected(device.id, port.id) ? '🟢' : '⚪'}</legend>
         ${fieldRow(`cfg-port-ip-${port.id}`, 'IPアドレス', port.ip, '192.168.1.1')}
         ${fieldRow(`cfg-port-mask-${port.id}`, 'サブネットマスク', port.mask, '255.255.255.0')}
+        ${renderSubinterfaces(device, port)}
       </fieldset>`;
     });
     html += '<h4>静的ルート</h4>';
@@ -473,11 +519,8 @@ function renderConfigPanel() {
     html += '<button id="cfg-add-route">+ ルートを追加</button>';
   } else if (device.type === 'switch') {
     ensureMirror(device);
-    html += '<h4>ポート状態</h4><ul class="port-list">';
-    device.ports.forEach((port) => {
-      html += `<li>${port.name}: ${isPortConnected(device.id, port.id) ? '🟢 接続済み' : '⚪ 未接続'}</li>`;
-    });
-    html += '</ul>';
+    html += renderVlanDatabase(device);
+    html += renderSwitchports(device);
 
     html += '<h4>ポートミラーリング(Wireshark等でのキャプチャ検証用)</h4>';
     html += '<label>ミラー先ポート(キャプチャ機器を接続するポート)'
@@ -503,6 +546,83 @@ function renderConfigPanel() {
   bindConfigEvents(device);
 }
 
+function vlanOptions(device, current) {
+  let html = '';
+  const vlans = device.vlans.slice().sort((a, b) => a.id - b.id);
+  vlans.forEach((v) => {
+    html += `<option value="${v.id}"${v.id === current ? ' selected' : ''}>${v.id} ${escapeHtml(v.name)}</option>`;
+  });
+  if (!vlans.some((v) => v.id === current)) {
+    html += `<option value="${current}" selected>${current} (未作成・inactive)</option>`;
+  }
+  return html;
+}
+
+function renderVlanDatabase(device) {
+  let html = '<h4>VLANデータベース (show vlan brief)</h4>';
+  html += '<table class="cfg-table"><thead><tr><th>VLAN</th><th>名前</th><th>所属ポート</th><th></th></tr></thead><tbody>';
+  device.vlans.slice().sort((a, b) => a.id - b.id).forEach((v) => {
+    const members = device.ports
+      .filter((p) => p.mode === 'access' && p.accessVlan === v.id)
+      .map((p) => p.name);
+    html += `<tr>
+      <td><span class="vlan-chip" style="background:${vlanColor(v.id)}">${v.id}</span></td>
+      <td>${v.id === 1 ? 'default' : `<input class="vlan-name" data-vlan="${v.id}" value="${escapeHtml(v.name)}">`}</td>
+      <td class="vlan-members">${members.length ? escapeHtml(members.join(', ')) : '-'}</td>
+      <td>${v.id === 1 ? '' : `<button class="vlan-delete row-delete" data-vlan="${v.id}" title="no vlan ${v.id}">×</button>`}</td>
+    </tr>`;
+  });
+  html += '</tbody></table>';
+  html += `<div class="inline-add">
+    <input id="cfg-new-vlan-id" type="number" min="2" max="4094" placeholder="番号 例:10">
+    <input id="cfg-new-vlan-name" placeholder="名前 例:SALES">
+    <button id="cfg-add-vlan" class="add-btn">+ VLAN</button>
+  </div>`;
+  return html;
+}
+
+function renderSwitchports(device) {
+  let html = '<h4>ポート設定 (switchport)</h4>';
+  html += '<table class="cfg-table switchport-table"><thead><tr><th>ポート</th><th>モード</th><th>VLAN</th></tr></thead><tbody>';
+  device.ports.forEach((p) => {
+    const conn = isPortConnected(device.id, p.id) ? '🟢' : '⚪';
+    html += `<tr data-port="${p.id}">
+      <td class="sp-name">${conn} ${p.name}</td>
+      <td><select class="sp-mode">
+        <option value="access"${p.mode === 'access' ? ' selected' : ''}>access</option>
+        <option value="trunk"${p.mode === 'trunk' ? ' selected' : ''}>trunk</option>
+      </select></td><td>`;
+    if (p.mode === 'trunk') {
+      html += `<input class="sp-allowed" value="${escapeHtml(p.allowedVlans)}" placeholder="all" title="許可VLAN (all / 10,20 / 10-30)">
+        <select class="sp-native" title="ネイティブVLAN">${vlanOptions(device, p.nativeVlan)}</select>`;
+    } else {
+      html += `<select class="sp-access-vlan">${vlanOptions(device, p.accessVlan)}</select>`;
+    }
+    html += '</td></tr>';
+  });
+  html += '</tbody></table>';
+  html += '<p class="cfg-note">trunk欄: 上=許可VLAN(all / 10,20 / 10-30)、下=ネイティブVLAN</p>';
+  return html;
+}
+
+function renderSubinterfaces(device, port) {
+  let html = '';
+  device.subinterfaces.filter((s) => s.parentPort === port.id).forEach((s) => {
+    html += `<div class="subif" data-subif="${s.id}">
+      <div class="subif-head">
+        <span>${port.name}.</span>
+        <input class="subif-vlan" type="number" min="1" max="4094" value="${Number.isInteger(s.vlan) ? s.vlan : ''}" title="サブインターフェース番号 = dot1Q VLAN">
+        <span class="subif-note">dot1Q</span>
+        <button class="subif-delete row-delete" title="サブインターフェースを削除">×</button>
+      </div>
+      <input class="subif-ip" value="${escapeHtml(s.ip || '')}" placeholder="IPアドレス 例:192.168.10.1">
+      <input class="subif-mask" value="${escapeHtml(s.mask || '')}" placeholder="マスク 例:255.255.255.0">
+    </div>`;
+  });
+  html += `<button class="subif-add add-btn" data-port="${port.id}">+ サブインターフェース (Router on a Stick)</button>`;
+  return html;
+}
+
 function ensureMirror(device) {
   if (!device.mirror) device.mirror = { destinationPort: null, sourcePorts: [] };
   return device.mirror;
@@ -512,6 +632,104 @@ function validateIpField(inputEl) {
   const v = inputEl.value.trim();
   const ok = v === '' || window.NetLogic.isValidIp(v);
   inputEl.classList.toggle('invalid', !ok);
+}
+
+function bindVlanEvents(device) {
+  const refresh = () => {
+    renderConfigPanel();
+    renderDevices();
+    renderCables();
+    autoSave();
+  };
+
+  document.getElementById('cfg-add-vlan').addEventListener('click', () => {
+    const idInput = document.getElementById('cfg-new-vlan-id');
+    const nameInput = document.getElementById('cfg-new-vlan-name');
+    const id = Number(idInput.value);
+    if (!Number.isInteger(id) || id < 2 || id > 4094) {
+      idInput.classList.add('invalid');
+      log('⚠ VLAN番号は 2〜4094 で入力してください');
+      return;
+    }
+    if (device.vlans.some((v) => v.id === id)) {
+      log(`⚠ VLAN ${id} は既に存在します`);
+      return;
+    }
+    const name = nameInput.value.trim() || `VLAN${String(id).padStart(4, '0')}`;
+    device.vlans.push({ id, name });
+    iosLog(device, `vlan ${id}`, `name ${name}`);
+    refresh();
+  });
+
+  configContentEl.querySelectorAll('.vlan-name').forEach((input) => {
+    input.addEventListener('change', (e) => {
+      const v = device.vlans.find((x) => x.id === Number(e.target.dataset.vlan));
+      if (!v) return;
+      v.name = e.target.value.trim() || v.name;
+      iosLog(device, `vlan ${v.id}`, `name ${v.name}`);
+      autoSave();
+    });
+  });
+
+  configContentEl.querySelectorAll('.vlan-delete').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const id = Number(btn.dataset.vlan);
+      device.vlans = device.vlans.filter((v) => v.id !== id);
+      iosLog(device, `no vlan ${id}`);
+      const orphan = device.ports.filter((p) => p.mode === 'access' && p.accessVlan === id);
+      if (orphan.length) {
+        log(`⚠ ${orphan.map((p) => p.name).join(', ')} はVLAN ${id} が無くなったため通信できなくなります(inactive)`);
+      }
+      refresh();
+    });
+  });
+
+  configContentEl.querySelectorAll('.switchport-table tr[data-port]').forEach((tr) => {
+    const port = device.ports.find((p) => p.id === tr.dataset.port);
+    if (!port) return;
+    const ifCmd = `interface ${port.name}`;
+
+    tr.querySelector('.sp-mode').addEventListener('change', (e) => {
+      port.mode = e.target.value;
+      iosLog(device, ifCmd, `switchport mode ${port.mode}`);
+      refresh();
+    });
+
+    const accessSel = tr.querySelector('.sp-access-vlan');
+    if (accessSel) {
+      accessSel.addEventListener('change', (e) => {
+        port.accessVlan = Number(e.target.value);
+        iosLog(device, ifCmd, 'switchport mode access', `switchport access vlan ${port.accessVlan}`);
+        refresh();
+      });
+    }
+
+    const allowedInput = tr.querySelector('.sp-allowed');
+    if (allowedInput) {
+      allowedInput.addEventListener('input', () => {
+        allowedInput.classList.toggle('invalid', window.NetLogic.parseVlanList(allowedInput.value) === null);
+      });
+      allowedInput.addEventListener('change', (e) => {
+        const text = e.target.value.trim() || 'all';
+        if (window.NetLogic.parseVlanList(text) === null) {
+          log('⚠ 許可VLANは all / 10,20 / 10-30 の形式で入力してください');
+          return;
+        }
+        port.allowedVlans = text.replace(/\s+/g, '');
+        iosLog(device, ifCmd, `switchport trunk allowed vlan ${port.allowedVlans}`);
+        refresh();
+      });
+    }
+
+    const nativeSel = tr.querySelector('.sp-native');
+    if (nativeSel) {
+      nativeSel.addEventListener('change', (e) => {
+        port.nativeVlan = Number(e.target.value);
+        iosLog(device, ifCmd, `switchport trunk native vlan ${port.nativeVlan}`);
+        refresh();
+      });
+    }
+  });
 }
 
 function bindConfigEvents(device) {
@@ -536,8 +754,72 @@ function bindConfigEvents(device) {
       const ipInput = document.getElementById(`cfg-port-ip-${port.id}`);
       const maskInput = document.getElementById(`cfg-port-mask-${port.id}`);
       [ipInput, maskInput].forEach((el) => el.addEventListener('input', () => validateIpField(el)));
-      ipInput.addEventListener('change', (e) => { port.ip = e.target.value.trim(); renderDevices(); autoSave(); });
-      maskInput.addEventListener('change', (e) => { port.mask = e.target.value.trim(); autoSave(); });
+      const logIp = () => {
+        if (window.NetLogic.isValidIp(port.ip) && window.NetLogic.isValidIp(port.mask)) {
+          iosLog(device, `interface ${port.name}`, `ip address ${port.ip} ${port.mask}`, 'no shutdown');
+        }
+      };
+      ipInput.addEventListener('change', (e) => { port.ip = e.target.value.trim(); renderDevices(); autoSave(); logIp(); });
+      maskInput.addEventListener('change', (e) => { port.mask = e.target.value.trim(); autoSave(); logIp(); });
+    });
+
+    configContentEl.querySelectorAll('.subif').forEach((row) => {
+      const sub = device.subinterfaces.find((s) => s.id === row.dataset.subif);
+      if (!sub) return;
+      const parent = device.ports.find((p) => p.id === sub.parentPort);
+      const logSub = () => {
+        if (!Number.isInteger(sub.vlan)) return;
+        const cmds = [`interface ${parent.name}.${sub.vlan}`, `encapsulation dot1Q ${sub.vlan}`];
+        if (window.NetLogic.isValidIp(sub.ip) && window.NetLogic.isValidIp(sub.mask)) cmds.push(`ip address ${sub.ip} ${sub.mask}`);
+        iosLog(device, ...cmds);
+      };
+      row.querySelector('.subif-vlan').addEventListener('change', (e) => {
+        const v = Number(e.target.value);
+        if (!Number.isInteger(v) || v < 1 || v > 4094) {
+          e.target.classList.add('invalid');
+          return;
+        }
+        if (device.subinterfaces.some((s) => s !== sub && s.parentPort === sub.parentPort && s.vlan === v)) {
+          log(`⚠ ${parent.name}.${v} は既に存在します`);
+          e.target.classList.add('invalid');
+          return;
+        }
+        sub.vlan = v;
+        renderConfigPanel();
+        renderDevices();
+        autoSave();
+        logSub();
+      });
+      ['subif-ip', 'subif-mask'].forEach((cls) => {
+        const input = row.querySelector(`.${cls}`);
+        input.addEventListener('input', () => validateIpField(input));
+        input.addEventListener('change', (e) => {
+          if (cls === 'subif-ip') sub.ip = e.target.value.trim();
+          else sub.mask = e.target.value.trim();
+          renderDevices();
+          autoSave();
+          logSub();
+        });
+      });
+      row.querySelector('.subif-delete').addEventListener('click', () => {
+        device.subinterfaces = device.subinterfaces.filter((s) => s !== sub);
+        if (Number.isInteger(sub.vlan)) iosLog(device, `no interface ${parent.name}.${sub.vlan}`);
+        renderConfigPanel();
+        renderDevices();
+        autoSave();
+      });
+    });
+
+    configContentEl.querySelectorAll('.subif-add').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const portId = btn.dataset.port;
+        const used = device.subinterfaces.filter((s) => s.parentPort === portId).map((s) => s.vlan);
+        let v = 10;
+        while (used.includes(v)) v += 10;
+        device.subinterfaces.push({ id: `sub${idCounter++}`, parentPort: portId, vlan: v, ip: '', mask: '255.255.255.0' });
+        renderConfigPanel();
+        autoSave();
+      });
     });
 
     configContentEl.querySelectorAll('.route-network, .route-mask, .route-nexthop').forEach((el) => {
@@ -551,6 +833,9 @@ function bindConfigEvents(device) {
         if (e.target.classList.contains('route-mask')) route.mask = e.target.value.trim();
         if (e.target.classList.contains('route-nexthop')) route.nextHop = e.target.value.trim();
         autoSave();
+        if ([route.network, route.mask, route.nextHop].every((v) => window.NetLogic.isValidIp(v))) {
+          iosLog(device, `ip route ${route.network} ${route.mask} ${route.nextHop}`);
+        }
       });
     });
 
@@ -571,6 +856,7 @@ function bindConfigEvents(device) {
       });
     }
   } else if (device.type === 'switch') {
+    bindVlanEvents(device);
     const mirror = ensureMirror(device);
     const destSelect = document.getElementById('cfg-mirror-dest');
     destSelect.addEventListener('change', (e) => {
@@ -615,6 +901,7 @@ function loadFromStorage() {
     if (!raw) return false;
     const parsed = JSON.parse(raw);
     if (!parsed || !Array.isArray(parsed.devices) || !Array.isArray(parsed.connections)) return false;
+    parsed.devices.forEach(window.NetLogic.normalizeDevice);
     state = parsed;
     recalcIdCounter();
     return true;
@@ -633,6 +920,7 @@ function recalcIdCounter() {
   };
   state.devices.forEach((d) => scan(d.id, 'dev'));
   state.connections.forEach((c) => scan(c.id, 'c'));
+  state.devices.forEach((d) => (d.subinterfaces || []).forEach((s) => scan(s.id, 'sub')));
   idCounter = max + 1;
 }
 
@@ -659,6 +947,7 @@ function importJsonFile(file) {
       if (!parsed || !Array.isArray(parsed.devices) || !Array.isArray(parsed.connections)) {
         throw new Error('invalid format');
       }
+      parsed.devices.forEach(window.NetLogic.normalizeDevice);
       state = parsed;
       selectedDeviceId = null;
       pendingPort = null;

@@ -298,7 +298,7 @@ body[data-mode="delete"] .port-dot:hover {
 
 /* ---- 設定パネル ---- */
 .config-panel {
-  width: 300px;
+  width: 360px;
   flex-shrink: 0;
   background: var(--panel-bg);
   border-left: 1px solid var(--border);
@@ -462,6 +462,147 @@ body[data-mode="delete"] .port-dot:hover {
 .port-list li {
   padding: 4px 0;
   border-bottom: 1px solid #f3f4f6;
+}
+
+/* ---- VLAN ---- */
+.cable-line.trunk {
+  stroke: #ea580c;
+  stroke-width: 5;
+  stroke-dasharray: 10 4;
+}
+
+.port-dot.trunk-port { border-radius: 2px; }
+
+.vlan-badge {
+  position: absolute;
+  top: -9px;
+  right: -10px;
+  white-space: nowrap;
+  padding: 0 5px;
+  border-radius: 8px;
+  font-size: 9px;
+  font-weight: 600;
+  color: #fff;
+  line-height: 14px;
+}
+
+.trunk-badge { background: #ea580c; }
+
+.vlan-chip {
+  display: inline-block;
+  min-width: 26px;
+  padding: 1px 4px;
+  border-radius: 8px;
+  color: #fff;
+  font-size: 11px;
+  font-weight: 600;
+  text-align: center;
+}
+
+.cfg-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 11px;
+  margin-bottom: 6px;
+}
+
+.cfg-table th {
+  text-align: left;
+  font-weight: 500;
+  color: #6b7280;
+  padding: 2px;
+}
+
+.cfg-table td {
+  padding: 2px;
+  border-bottom: 1px solid #f3f4f6;
+  vertical-align: middle;
+}
+
+#config-content .cfg-table input,
+#config-content .cfg-table select {
+  margin-top: 0;
+  font-size: 11px;
+  padding: 3px 4px;
+}
+
+.switchport-table td:first-child { white-space: nowrap; width: 72px; }
+.switchport-table td:nth-child(2) { width: 78px; }
+#config-content .switchport-table .sp-allowed { margin-bottom: 2px; }
+
+.vlan-members { color: #4b5563; word-break: break-all; }
+
+.cfg-note {
+  font-size: 11px;
+  color: #6b7280;
+  margin: 0 0 6px;
+}
+
+.inline-add {
+  display: flex;
+  gap: 4px;
+  margin-bottom: 6px;
+}
+
+#config-content .inline-add input {
+  margin-top: 0;
+  font-size: 12px;
+  padding: 4px 5px;
+  min-width: 0;
+}
+
+#config-content .inline-add input[type="number"] { width: 90px; flex-shrink: 0; }
+
+.row-delete {
+  background: #fee2e2;
+  border: 1px solid #fecaca;
+  border-radius: 4px;
+  cursor: pointer;
+  color: #b91c1c;
+  padding: 2px 6px;
+}
+
+.add-btn {
+  padding: 5px 8px;
+  background: #eff6ff;
+  border: 1px dashed #93c5fd;
+  border-radius: 6px;
+  color: #1d4ed8;
+  cursor: pointer;
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.subif-add { width: 100%; margin-top: 4px; }
+
+.subif {
+  border: 1px solid #fed7aa;
+  background: #fff7ed;
+  border-radius: 6px;
+  padding: 6px;
+  margin-bottom: 6px;
+}
+
+.subif-head {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 12px;
+  font-weight: 600;
+  margin-bottom: 4px;
+}
+
+#config-content .subif-head input {
+  width: 70px;
+  margin-top: 0;
+  padding: 3px 4px;
+}
+
+.subif-note { font-size: 11px; color: #9a3412; font-weight: 400; flex: 1; }
+
+#config-content .subif > input {
+  font-size: 12px;
+  padding: 4px 5px;
 }
 
 .danger-btn {
