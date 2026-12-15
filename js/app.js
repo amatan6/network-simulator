@@ -21,7 +21,23 @@ const DEVICE_TYPES = {
     label: 'ルーター', icon: '📡', width: 100, height: 80,
     portNames: ['Gi0/0', 'Gi0/1', 'Gi0/2', 'Gi0/3'],
   },
+  ws3: {
+    label: 'WS3(衛星端末)', namePrefix: 'WS3-', icon: '📶', width: 104, height: 72,
+    portNames: ['LAN', 'アンテナ'],
+  },
+  satellite: {
+    label: '衛星', icon: '🛰️', width: 96, height: 64,
+    portNames: ['端末側', '地上局側'],
+  },
+  internet: {
+    label: 'インターネット', icon: '☁️', width: 120, height: 72,
+    portNames: ['回線'],
+  },
 };
+
+const SAMPLE_WS3_SSID = 'WS3-SAMPLE';
+const SAMPLE_WS3_PASS = 'sample-pass1';
+const consoleState = {}; // 機器ID -> { lines, history, histIdx, busy } (コマンドプロンプトの表示内容。保存はしない)
 
 let state = { devices: [], connections: [] };
 let mode = 'select'; // select | connect | ping | delete
@@ -64,6 +80,15 @@ function getPortOffset(type, index, def) {
       { x: 0, y: def.height / 2 },
     ];
     return positions[index];
+  }
+  if (type === 'ws3') {
+    return index === 0 ? { x: def.width / 2, y: def.height } : { x: def.width / 2, y: 0 };
+  }
+  if (type === 'satellite') {
+    return index === 0 ? { x: def.width * 0.3, y: def.height } : { x: def.width, y: def.height / 2 };
+  }
+  if (type === 'internet') {
+    return { x: 0, y: def.height / 2 };
   }
   return { x: 0, y: 0 };
 }
@@ -163,18 +188,19 @@ function log(msg) {
 
 function nextDeviceName(type) {
   const count = state.devices.filter((d) => d.type === type).length + 1;
-  return `${DEVICE_TYPES[type].label}${count}`;
+  const def = DEVICE_TYPES[type];
+  return `${def.namePrefix || def.label}${count}`;
 }
 
-function addDevice(type, x, y) {
+// 機器データを作って state に入れる(描画はしない)。x, y は機器の中心
+function createDevice(type, x, y, name) {
   const def = DEVICE_TYPES[type];
-  if (!def) return;
   const id = `dev${idCounter++}`;
-  const ports = def.portNames.map((name, i) => ({ id: `p${i}`, name, ip: '', mask: '' }));
+  const ports = def.portNames.map((pname, i) => ({ id: `p${i}`, name: pname, ip: '', mask: '' }));
   const device = {
     id,
     type,
-    name: nextDeviceName(type),
+    name: name || nextDeviceName(type),
     x: Math.max(0, Math.round(x - def.width / 2)),
     y: Math.max(0, Math.round(y - def.height / 2)),
     ports,
@@ -182,9 +208,47 @@ function addDevice(type, x, y) {
   };
   window.NetLogic.normalizeDevice(device);
   state.devices.push(device);
+  return device;
+}
+
+function addDevice(type, x, y) {
+  if (!DEVICE_TYPES[type]) return;
+  const device = createDevice(type, x, y);
   log(`${device.name} をキャンバスに配置しました`);
+  if (type === 'ws3') log(`${device.name}: アンテナ(上の●)を衛星へ、LAN(下の●)をPC/スイッチへつなぎます。Wi-FiはPC側で接続先SSIDを選びます`);
   render();
   autoSave();
+}
+
+function connectPorts(a, aPort, b, bPort) {
+  state.connections.push({ id: `c${idCounter++}`, fromDevice: a.id, fromPort: aPort, toDevice: b.id, toPort: bPort });
+}
+
+// WS3の練習用サンプル: PC(有線) と ノートPC(Wi-Fi) → WS3 → 衛星 → インターネット(8.8.8.8)
+async function loadWs3Sample() {
+  if (state.devices.length > 0
+    && !(await askConfirm('今のトポロジーを破棄して、WS3(衛星)のサンプル構成を読み込みますか？', 'サンプルを読み込む'))) return;
+  state = { devices: [], connections: [] };
+  idCounter = 1;
+  selectedDeviceId = null;
+  pendingPort = null;
+  pendingPingDevice = null;
+  const inet = createDevice('internet', 720, 120, 'インターネット');
+  const sat = createDevice('satellite', 420, 70, '衛星');
+  const ws3 = createDevice('ws3', 360, 270, 'WS3-1');
+  const pc = createDevice('pc', 240, 440, 'PC1');
+  const note = createDevice('pc', 480, 440, 'ノートPC');
+  pc.ipMode = 'dhcp';
+  note.ipMode = 'dhcp';
+  note.conn = 'wifi';
+  note.wifi = { ssid: SAMPLE_WS3_SSID, password: SAMPLE_WS3_PASS };
+  connectPorts(pc, 'p0', ws3, 'p0');
+  connectPorts(ws3, 'p1', sat, 'p0');
+  connectPorts(sat, 'p1', inet, 'p0');
+  selectedDeviceId = pc.id;
+  setMode('select');
+  autoSave();
+  log('WS3のサンプルを読み込みました。PC1 の設定パネル下の「コマンドプロンプト」で ping 8.8.8.8 や nslookup www.google.com を試してください');
 }
 
 async function deleteDevice(deviceId) {
@@ -217,7 +281,7 @@ function updateModeIndicator() {
   const texts = {
     select: '🖱 選択/移動モード：機器をドラッグで移動、クリックで設定を開きます',
     connect: '🔌 ケーブル接続モード：2つのポート(●)を順にクリックして接続します',
-    ping: '📡 Pingモード：送信元のPC/サーバーをクリック→宛先をクリックすると疎通確認します',
+    ping: '📡 Pingモード：送信元のPC/サーバーをクリック→宛先(PC・ルーター・WS3・インターネット)をクリックすると疎通確認します',
     delete: '🗑 削除モード：機器やケーブル、ポート(●)をクリックして削除します',
   };
   el.textContent = texts[mode] || '';
@@ -295,11 +359,41 @@ function selectDevice(deviceId) {
   render();
 }
 
+function isHostDevice(device) {
+  return device.type === 'pc' || device.type === 'server';
+}
+
+// Pingモードで宛先に機器以外(インターネット/WS3/ルーター)を選んだときのIPアドレス
+function pingTargetIp(src, dst) {
+  if (dst.type === 'internet') {
+    const h = dst.inet.hosts.find((x) => x.dns) || dst.inet.hosts[0];
+    return h ? h.ip : '';
+  }
+  if (dst.type === 'ws3') return src.conn === 'wifi' ? dst.ws3.wlan.ip : dst.ws3.lan.ip;
+  if (dst.type === 'router') {
+    const p = dst.ports.find((x) => window.NetLogic.isValidIp(x.ip));
+    return p ? p.ip : '';
+  }
+  return '';
+}
+
 function onDeviceClickForPing(deviceId) {
   const device = getDevice(deviceId);
   if (!device) return;
-  if (device.type !== 'pc' && device.type !== 'server') {
-    log(`${device.name}: Pingの送信元/宛先に選べるのはPCとサーバーのみです`);
+  if (!pendingPingDevice && !isHostDevice(device)) {
+    log(`${device.name}: Pingの送信元に選べるのはPCとサーバーです`);
+    return;
+  }
+  if (pendingPingDevice && !isHostDevice(device)) {
+    const src = getDevice(pendingPingDevice);
+    const ip = pingTargetIp(src, device);
+    if (!ip) {
+      log(`${device.name}: 宛先に選べるのはPC・サーバー・ルーター・WS3・インターネットです(IPアドレスが必要)`);
+      return;
+    }
+    pendingPingDevice = null;
+    render();
+    runPingIp(src.id, ip);
     return;
   }
   if (!pendingPingDevice) {
@@ -322,7 +416,19 @@ function onDeviceClickForPing(deviceId) {
 // ---- Ping実行とアニメーション ----
 
 function runPing(srcId, dstId) {
-  const result = window.NetLogic.pingCheck(state.devices, state.connections, srcId, dstId);
+  refreshDhcp();
+  showPingResult(window.NetLogic.pingCheck(state.devices, state.connections, srcId, dstId));
+}
+
+function runPingIp(srcId, ip, count) {
+  refreshDhcp();
+  const result = window.NetLogic.pingIp(state.devices, state.connections, srcId, ip, count || 4);
+  log(`📡 ${getDevice(srcId).name} → ping ${ip}`);
+  showPingResult(result);
+  return result;
+}
+
+function showPingResult(result) {
   log((result.success ? '✅ ' : '❌ ') + result.message);
 
   const seen = new Set();
@@ -349,6 +455,7 @@ function animatePing(devicePath, success) {
   marker.style.top = `${points[0].y}px`;
   canvasEl.appendChild(marker);
 
+  const types = devicePath.map((id) => (getDevice(id) || {}).type);
   let i = 0;
   function step() {
     if (i >= points.length - 1) {
@@ -357,11 +464,15 @@ function animatePing(devicePath, success) {
       return;
     }
     const to = points[i + 1];
-    marker.style.transition = 'left 0.45s linear, top 0.45s linear';
+    // 衛星区間は遅延が大きいので、ゆっくり動かす
+    const slow = types[i] === 'satellite' || types[i + 1] === 'satellite';
+    const sec = slow ? 1.3 : 0.45;
+    marker.classList.toggle('ping-sat', slow);
+    marker.style.transition = `left ${sec}s linear, top ${sec}s linear`;
     marker.style.left = `${to.x}px`;
     marker.style.top = `${to.y}px`;
     i++;
-    setTimeout(step, 470);
+    setTimeout(step, sec * 1000 + 20);
   }
   setTimeout(step, 60);
 }
@@ -407,7 +518,49 @@ function render() {
   renderConfigPanel();
 }
 
+// DHCPの機器にWS3からアドレスを割り当て直す(構成が変わるたびに呼ぶ)
+function refreshDhcp() {
+  window.NetLogic.applyDhcp(state.devices, state.connections);
+}
+
+// 機器アイコンの下に出す1行
+function deviceSubLabel(device) {
+  if (device.type === 'ws3') return device.ws3.lan.ip;
+  if (device.type === 'satellite') return `RTT 約${device.sat.rttMs}ms`;
+  if (device.type === 'internet') {
+    const h = device.inet.hosts[0];
+    return h ? `${h.ip} ほか` : '';
+  }
+  if (device.type === 'switch') return '';
+  return device.ports[0] ? device.ports[0].ip : '';
+}
+
+function deviceBadge(device) {
+  if (isHostDevice(device)) {
+    if (device.conn === 'wifi') {
+      const a = window.NetLogic.wifiAssociate(state.devices, device);
+      return a && a.ok
+        ? '<div class="vlan-badge wifi-badge">📶 Wi-Fi</div>'
+        : '<div class="vlan-badge wifi-badge ng" title="Wi-Fi未接続">📶 未接続</div>';
+    }
+    const att = window.NetLogic.attachedSwitchPort(state.devices, state.connections, device.id, device.ports[0].id);
+    if (att) {
+      return att.port.mode === 'trunk'
+        ? '<div class="vlan-badge trunk-badge">trunk</div>'
+        : `<div class="vlan-badge" style="background:${vlanColor(att.port.accessVlan)}">VLAN ${att.port.accessVlan}</div>`;
+    }
+  }
+  if (device.type === 'ws3') {
+    const st = window.NetLogic.ws3Status(state.devices, state.connections, device);
+    return st.uplink.ok
+      ? '<div class="vlan-badge ws3-badge ok" title="衛星回線 接続中">📡 接続中</div>'
+      : `<div class="vlan-badge ws3-badge ng" title="${escapeHtml(st.uplink.message)}">📡 未接続</div>`;
+  }
+  return '';
+}
+
 function renderDevices() {
+  refreshDhcp();
   canvasEl.querySelectorAll('.device').forEach((el) => el.remove());
   state.devices.forEach((device) => {
     const def = DEVICE_TYPES[device.type];
@@ -421,21 +574,12 @@ function renderDevices() {
     el.style.width = `${def.width}px`;
     el.style.height = `${def.height}px`;
 
-    const showIp = device.type !== 'switch' && device.ports[0] && device.ports[0].ip;
-    let vlanBadge = '';
-    if (device.type === 'pc' || device.type === 'server') {
-      const att = window.NetLogic.attachedSwitchPort(state.devices, state.connections, device.id, device.ports[0].id);
-      if (att) {
-        vlanBadge = att.port.mode === 'trunk'
-          ? '<div class="vlan-badge trunk-badge">trunk</div>'
-          : `<div class="vlan-badge" style="background:${vlanColor(att.port.accessVlan)}">VLAN ${att.port.accessVlan}</div>`;
-      }
-    }
+    const sub = deviceSubLabel(device);
     el.innerHTML = `
       <div class="device-icon">${def.icon}</div>
       <div class="device-label">${escapeHtml(device.name)}</div>
-      ${showIp ? `<div class="device-ip">${escapeHtml(device.ports[0].ip)}</div>` : ''}
-      ${vlanBadge}
+      ${sub ? `<div class="device-ip">${escapeHtml(sub)}</div>` : ''}
+      ${deviceBadge(device)}
     `;
 
     device.ports.forEach((port, idx) => {
@@ -460,6 +604,7 @@ function renderDevices() {
         const subs = device.subinterfaces.filter((s) => s.parentPort === port.id);
         if (subs.length > 0) vlanInfo = ` [サブIF: ${subs.map((s) => `.${s.vlan} ${s.ip || ''}`).join(', ')}]`;
       }
+      if (isHostDevice(device) && device.conn === 'wifi') dot.classList.add('wifi-off');
       dot.title = `${port.name}${port.ip ? ` : ${port.ip}` : ''}${vlanInfo} ${connected ? '(接続済み)' : '(未接続)'}`;
       dot.addEventListener('click', (e) => {
         e.stopPropagation();
@@ -497,10 +642,17 @@ function renderCables() {
     const isTrunkEnd = (dev, portId) => dev.type === 'switch'
       && (dev.ports.find((p) => p.id === portId) || {}).mode === 'trunk';
     const trunk = isTrunkEnd(fromDevice, conn.fromPort) || isTrunkEnd(toDevice, conn.toPort);
-    line.setAttribute('class', trunk ? 'cable-line trunk' : 'cable-line');
-    if (trunk) {
+    const radio = fromDevice.type === 'satellite' || toDevice.type === 'satellite';
+    const unused = (isHostDevice(fromDevice) && fromDevice.conn === 'wifi') || (isHostDevice(toDevice) && toDevice.conn === 'wifi');
+    let cls = 'cable-line';
+    let tip = '';
+    if (radio) { cls += ' radio'; tip = '衛星回線(電波)'; }
+    else if (trunk) { cls += ' trunk'; tip = 'トランクリンク(802.1Q)'; }
+    if (unused) { cls += ' unused'; tip = 'Wi-Fi接続中のため、このケーブルは使われていません'; }
+    line.setAttribute('class', cls);
+    if (tip) {
       const title = document.createElementNS('http://www.w3.org/2000/svg', 'title');
-      title.textContent = 'トランクリンク(802.1Q)';
+      title.textContent = tip;
       line.appendChild(title);
     }
     line.style.pointerEvents = mode === 'delete' ? 'stroke' : 'none';
@@ -508,6 +660,24 @@ function renderCables() {
       e.stopPropagation();
       if (mode === 'delete') deleteConnection(conn.id);
     });
+    svgEl.appendChild(line);
+  });
+
+  // Wi-Fiの接続(ケーブルではないので点線で表示)
+  state.devices.filter((d) => isHostDevice(d) && d.conn === 'wifi').forEach((host) => {
+    const a = window.NetLogic.wifiAssociate(state.devices, host);
+    if (!a || !a.ok) return;
+    const p1 = centerOf(host);
+    const p2 = centerOf(a.ws3);
+    const line = document.createElementNS('http://www.w3.org/2000/svg', 'line');
+    line.setAttribute('x1', p1.x);
+    line.setAttribute('y1', p1.y);
+    line.setAttribute('x2', p2.x);
+    line.setAttribute('y2', p2.y);
+    line.setAttribute('class', 'wifi-link');
+    const title = document.createElementNS('http://www.w3.org/2000/svg', 'title');
+    title.textContent = `Wi-Fi: ${host.name} → ${a.ws3.name} (SSID ${host.wifi.ssid})`;
+    line.appendChild(title);
     svgEl.appendChild(line);
   });
 }
@@ -537,11 +707,16 @@ function renderConfigPanel() {
   html += `<p class="device-type-label">種別: ${def.label}</p>`;
 
   if (device.type === 'pc' || device.type === 'server') {
-    const port = device.ports[0];
-    html += fieldRow('cfg-ip', 'IPアドレス', port.ip, '192.168.1.10');
-    html += fieldRow('cfg-mask', 'サブネットマスク', port.mask, '255.255.255.0');
-    html += fieldRow('cfg-gw', 'デフォルトゲートウェイ', device.gateway, '192.168.1.1');
-    html += `<p class="port-status">ポート状態: ${isPortConnected(device.id, port.id) ? '🟢 接続済み' : '⚪ 未接続'}</p>`;
+    html += renderHostConfig(device);
+  } else if (device.type === 'ws3') {
+    html += renderWs3Config(device);
+  } else if (device.type === 'satellite') {
+    html += '<h4>衛星回線</h4>';
+    html += `<label>往復遅延(RTT, ミリ秒)${pathInput(device, 'sat.rttMs', '600', { num: true, check: 'rtt' })}</label>`;
+    html += '<p class="cfg-note">静止軌道の衛星は 地上→衛星→地上 で約36,000km×2を往復するため、ping の応答時間が数百ms〜1秒近くになります。'
+      + '左下の●(端末側)をWS3のアンテナへ、右の●(地上局側)をインターネットへつなぎます。</p>';
+  } else if (device.type === 'internet') {
+    html += renderInternetConfig(device);
   } else if (device.type === 'router') {
     html += '<h4>インターフェース設定</h4>';
     device.ports.forEach((port) => {
@@ -591,6 +766,519 @@ function renderConfigPanel() {
   html += '<button id="cfg-delete-device" class="danger-btn">この機器を削除</button>';
   configContentEl.innerHTML = html;
   bindConfigEvents(device);
+}
+
+// ---- 設定パネルの部品(data-path の入力欄は bindPathInputs でまとめて保存する) ----
+
+function getPath(obj, path) {
+  return path.split('.').reduce((o, k) => (o == null ? undefined : o[k]), obj);
+}
+
+function setPath(obj, path, value) {
+  const keys = path.split('.');
+  const last = keys.pop();
+  const target = keys.reduce((o, k) => o[k], obj);
+  target[last] = value;
+}
+
+function pathAttrs(opts) {
+  return (opts.ip ? ' data-ip' : '')
+    + (opts.num ? ' data-num' : '')
+    + (opts.rerender ? ' data-rerender' : '')
+    + (opts.check ? ` data-check="${opts.check}"` : '')
+    + (opts.attrs ? ` ${opts.attrs}` : '');
+}
+
+function pathInput(device, path, placeholder, opts = {}) {
+  let v = getPath(device, path);
+  if (v == null || (opts.blankZero && v === 0)) v = '';
+  return `<input data-path="${path}" value="${escapeHtml(v)}" placeholder="${escapeHtml(placeholder || '')}"${pathAttrs(opts)}>`;
+}
+
+function pathSelect(device, path, options, opts = {}) {
+  const cur = String(getPath(device, path));
+  const html = options.map(([v, label]) => `<option value="${escapeHtml(v)}"${String(v) === cur ? ' selected' : ''}>${escapeHtml(label)}</option>`).join('');
+  return `<select data-path="${path}"${pathAttrs(opts)}>${html}</select>`;
+}
+
+function pathCheck(device, path, label) {
+  return `<label class="check-label"><input type="checkbox" data-path="${path}" data-rerender${getPath(device, path) ? ' checked' : ''}> ${label}</label>`;
+}
+
+const PATH_CHECKS = {
+  ssid: (v) => (!v ? 'SSIDを入力してください' : v.length > 32 ? 'SSIDは32文字以内で入力してください' : ''),
+  wpa2pass: (v) => (v.length < 8 || v.length > 63 ? 'WPA2のパスワードは8〜63文字で入力してください' : ''),
+  rtt: (v) => (v < 1 || v > 5000 ? 'RTTは 1〜5000 ms で入力してください' : ''),
+  port: (v) => (v < 0 || v > 65535 || !Number.isInteger(v) ? 'ポート番号は 1〜65535 で入力してください' : ''),
+};
+
+function afterConfigChange(rerenderPanel) {
+  renderDevices();
+  renderCables();
+  if (rerenderPanel) renderConfigPanel();
+  autoSave();
+}
+
+function bindPathInputs(device) {
+  configContentEl.querySelectorAll('[data-path]').forEach((el) => {
+    if ('ip' in el.dataset) el.addEventListener('input', () => validateIpField(el));
+    el.addEventListener('change', () => {
+      let v = el.type === 'checkbox' ? el.checked : el.value.trim();
+      if ('num' in el.dataset) {
+        v = v === '' ? 0 : Number(v);
+        if (!Number.isFinite(v)) {
+          el.classList.add('invalid');
+          log('⚠ 数字で入力してください');
+          return;
+        }
+      }
+      if ('ip' in el.dataset && v !== '' && !window.NetLogic.isValidIp(v)) {
+        el.classList.add('invalid');
+        log('⚠ IPアドレスの形式が正しくありません(例: 192.168.0.1)');
+        return;
+      }
+      const check = el.dataset.check && PATH_CHECKS[el.dataset.check];
+      const msg = check ? check(v, device) : '';
+      if (msg) {
+        el.classList.add('invalid');
+        log(`⚠ ${msg}`);
+        return;
+      }
+      el.classList.remove('invalid');
+      setPath(device, el.dataset.path, v);
+      afterConfigChange('rerender' in el.dataset);
+    });
+  });
+}
+
+// ---- PC/サーバーの設定 ----
+
+function renderHostConfig(device) {
+  const port = device.ports[0];
+  let html = '<h4>ネットワーク接続</h4>';
+  html += `<label>接続方法${pathSelect(device, 'conn', [['wired', '有線(LANケーブル)'], ['wifi', 'Wi-Fi']], { rerender: true })}</label>`;
+  if (device.conn === 'wifi') {
+    const ssids = [...new Set(state.devices
+      .filter((d) => d.type === 'ws3' && d.ws3.wifi.enabled && d.ws3.wifi.broadcast)
+      .map((d) => d.ws3.wifi.ssid))];
+    html += `<label>接続先SSID${pathInput(device, 'wifi.ssid', '一覧から選ぶか入力', { rerender: true, attrs: 'list="ssid-list" autocomplete="off"' })}</label>`;
+    html += `<datalist id="ssid-list">${ssids.map((s) => `<option value="${escapeHtml(s)}">`).join('')}</datalist>`;
+    html += `<label>Wi-Fiパスワード${pathInput(device, 'wifi.password', 'WPA2のパスワード', { rerender: true })}</label>`;
+    const a = window.NetLogic.wifiAssociate(state.devices, device);
+    html += a.ok
+      ? `<p class="port-status">🟢 ${escapeHtml(a.ws3.name)} のWi-Fiに接続中</p>`
+      : `<p class="port-status warn">⚠ ${escapeHtml(a.message)}</p>`;
+    if (ssids.length === 0) html += '<p class="cfg-note">見えるSSIDがありません(SSIDを通知しないWS3は直接入力)</p>';
+  } else {
+    html += `<p class="port-status">ポート状態: ${isPortConnected(device.id, port.id) ? '🟢 接続済み' : '⚪ 未接続'}</p>`;
+  }
+
+  html += '<h4>IPアドレス (IPv4)</h4>';
+  html += `<label>取得方法${pathSelect(device, 'ipMode', [['static', '手動で設定(固定)'], ['dhcp', '自動で取得(DHCP)']], { rerender: true })}</label>`;
+  if (device.ipMode === 'dhcp') {
+    const info = device.dhcpInfo || {};
+    html += info.ok
+      ? `<p class="port-status">🟢 ${escapeHtml(info.server)} からDHCPで取得</p>`
+      : `<p class="port-status warn">⚠ DHCPで取得できません: ${escapeHtml(info.message || '')}</p>`;
+    html += `<table class="cfg-table kv-table">
+      <tr><th>IPアドレス</th><td>${escapeHtml(port.ip)}</td></tr>
+      <tr><th>サブネットマスク</th><td>${escapeHtml(port.mask)}</td></tr>
+      <tr><th>デフォルトゲートウェイ</th><td>${escapeHtml(device.gateway || '-')}</td></tr>
+      <tr><th>DNSサーバー</th><td>${escapeHtml(window.NetLogic.hostDnsServer(device) || '-')}</td></tr>
+    </table>`;
+  } else {
+    html += `<label>IPアドレス${pathInput(device, 'ports.0.ip', '192.168.1.10', { ip: true })}</label>`;
+    html += `<label>サブネットマスク${pathInput(device, 'ports.0.mask', '255.255.255.0', { ip: true })}</label>`;
+    html += `<label>デフォルトゲートウェイ${pathInput(device, 'gateway', '192.168.1.1', { ip: true })}</label>`;
+    html += `<label>DNSサーバー${pathInput(device, 'dns', '例: 192.168.0.1 (WS3) や 8.8.8.8', { ip: true })}</label>`;
+  }
+  html += `<p class="cfg-note">MACアドレス: ${escapeHtml(device.mac)}</p>`;
+  html += renderConsole(device);
+  return html;
+}
+
+// ---- WS3(衛星端末)の設定 (項目の並びはWS3の設定ツールを参考にしている) ----
+
+function renderWs3Config(device) {
+  const w = device.ws3;
+  const st = window.NetLogic.ws3Status(state.devices, state.connections, device);
+  let html = '<h4>状態</h4>';
+  html += `<table class="cfg-table kv-table">
+    <tr><th>SIM</th><td>${w.sim ? '🟢 正常' : '❌ SIMカードが挿入されていないか、または無効です'}</td></tr>
+    <tr><th>衛星</th><td>${w.satellite ? '🟢 捕捉中' : '❌ 圏外(捕捉できません)'}</td></tr>
+    <tr><th>回線</th><td>${st.uplink.ok ? `🟢 ${escapeHtml(w.apn)} 接続中` : `⚠ ${escapeHtml(st.uplink.message)}`}</td></tr>
+    <tr><th>Wi-Fi接続端末</th><td>${escapeHtml(st.wifiClients.join(', ') || 'なし')}</td></tr>
+  </table>`;
+  html += pathCheck(device, 'ws3.sim', 'SIMカードを挿入');
+  html += pathCheck(device, 'ws3.satellite', '衛星を捕捉(屋外・空が見える場所)');
+
+  html += '<h4>APN設定</h4>';
+  html += `<label>接続先APN${pathSelect(device, 'ws3.apn', [['moperaU', 'mopera U'], ['spmode', 'spモード'], ['', '(未設定)']], { rerender: true })}</label>`;
+  html += pathCheck(device, 'ws3.autoConnect', '自動接続');
+  if (!w.autoConnect) {
+    html += `<button id="ws3-apn-toggle" class="add-btn">${w.apnConnected ? '⏹ 切断する' : '▶ 接続する'}</button>`;
+  }
+
+  html += '<h4>IPアドレス設定 (IPv4)</h4>';
+  [['lan', 'LAN(有線)'], ['wlan', 'Wi-Fi']].forEach(([k, label]) => {
+    html += `<fieldset class="iface-fieldset"><legend>${label}</legend>
+      <label>IPアドレス${pathInput(device, `ws3.${k}.ip`, '', { ip: true, rerender: true })}</label>
+      <label>サブネットマスク${pathInput(device, `ws3.${k}.mask`, '255.255.255.0', { ip: true, rerender: true })}</label>
+      <label>DHCPで配るアドレス範囲</label>
+      <div class="range-row">${pathInput(device, `ws3.${k}.dhcpStart`, '開始', { ip: true, rerender: true })}<span>〜</span>${pathInput(device, `ws3.${k}.dhcpEnd`, '終了', { ip: true, rerender: true })}</div>
+    </fieldset>`;
+  });
+
+  html += '<h4>DNS設定</h4>';
+  html += `<label>プライマリDNS${pathInput(device, 'ws3.dns.primary', '空欄 = APNから自動取得', { ip: true })}</label>`;
+  html += `<label>セカンダリDNS${pathInput(device, 'ws3.dns.secondary', '空欄 = APNから自動取得', { ip: true })}</label>`;
+  html += '<p class="cfg-note">DHCPのPCはDNSサーバーとしてWS3(LAN/Wi-FiのIPアドレス)を使い、WS3がここのDNSサーバーへ問い合わせを中継します。</p>';
+
+  html += '<h4>Wi-Fi設定</h4>';
+  html += pathCheck(device, 'ws3.wifi.enabled', 'Wi-Fiを使用する');
+  html += '<label>規格<input value="IEEE 802.11n" disabled></label>';
+  html += `<label>帯域幅${pathSelect(device, 'ws3.wifi.width', [['20', '20MHz'], ['40', '40MHz']])}</label>`;
+  const channels = [['0', '自動']];
+  for (let c = 100; c <= 140; c += 4) channels.push([String(c), `${c}ch`]);
+  html += `<label>チャネル${pathSelect(device, 'ws3.wifi.channel', channels)}</label>`;
+  html += `<label>SSID${pathInput(device, 'ws3.wifi.ssid', 'SSID', { check: 'ssid', rerender: true })}</label>`;
+  html += `<label>セキュリティ${pathSelect(device, 'ws3.wifi.security', [['none', 'なし'], ['wpa2', 'WPA2-PSK(AES)']], { rerender: true })}</label>`;
+  if (w.wifi.security === 'wpa2') {
+    html += `<label>パスワード(8〜63文字)${pathInput(device, 'ws3.wifi.password', '', { check: 'wpa2pass', rerender: true })}</label>`;
+  }
+  html += pathCheck(device, 'ws3.wifi.broadcast', 'SSIDを通知する(ステルスにしない)');
+
+  html += '<h4>ファイアウォール</h4>';
+  html += pathCheck(device, 'ws3.firewall.enabled', 'ファイアウォールを有効にする');
+  html += '<p class="cfg-note">LAN/Wi-Fi側の端末からインターネット側への通信を制限します。上のルールから順に照合し、最初に一致したルールを適用(どれにも一致しなければ許可)。対象はTCP/UDPだけなので、ping(ICMP)は止まりません。空欄の項目は「すべて」。</p>';
+  w.firewall.rules.forEach((r, i) => {
+    const base = `ws3.firewall.rules.${i}`;
+    html += `<div class="fw-rule">
+      <div class="fw-head"><b>ルール${i + 1}</b>
+        ${pathSelect(device, `${base}.protocol`, [['TCP', 'TCP'], ['UDP', 'UDP']])}
+        ${pathSelect(device, `${base}.action`, [['deny', '拒否'], ['allow', '許可']])}
+        <button class="fw-delete row-delete" data-idx="${i}" title="ルールを削除">×</button>
+      </div>
+      <label>送信元IP</label><div class="range-row">${pathInput(device, `${base}.srcStart`, '開始', { ip: true })}<span>〜</span>${pathInput(device, `${base}.srcEnd`, '終了', { ip: true })}</div>
+      <label>宛先IP</label><div class="range-row">${pathInput(device, `${base}.dstStart`, '開始', { ip: true })}<span>〜</span>${pathInput(device, `${base}.dstEnd`, '終了', { ip: true })}</div>
+      <label>宛先ポート</label><div class="range-row">${pathInput(device, `${base}.portStart`, '例: 53', { num: true, blankZero: true, check: 'port' })}<span>〜</span>${pathInput(device, `${base}.portEnd`, '', { num: true, blankZero: true, check: 'port' })}</div>
+    </div>`;
+  });
+  html += '<button id="ws3-fw-add" class="add-btn">+ ルールを追加</button>';
+
+  html += '<h4>MACアドレスフィルタ (Wi-Fi)</h4>';
+  html += `<label>動作${pathSelect(device, 'ws3.macFilter.mode', [['off', 'OFF'], ['allow', '登録した端末だけ許可'], ['deny', '登録した端末を拒否']], { rerender: true })}</label>`;
+  html += `<label>MACアドレス(1行に1つ)<textarea id="ws3-mac-list" rows="3" placeholder="02:00:12:34:56:78">${escapeHtml(w.macFilter.list.join('\n'))}</textarea></label>`;
+  html += '<p class="cfg-note">1件も登録しないとフィルタは働きません。</p>';
+  const wifiHosts = state.devices.filter((d) => isHostDevice(d) && d.conn === 'wifi');
+  if (wifiHosts.length > 0) {
+    html += '<div class="mac-hints">';
+    wifiHosts.forEach((h) => {
+      html += `<button class="mac-add add-btn" data-mac="${escapeHtml(h.mac)}" title="${escapeHtml(h.mac)}">+ ${escapeHtml(h.name)}</button>`;
+    });
+    html += '</div>';
+  }
+  return html;
+}
+
+function bindWs3Events(device) {
+  const w = device.ws3;
+  const toggle = document.getElementById('ws3-apn-toggle');
+  if (toggle) {
+    toggle.addEventListener('click', () => {
+      w.apnConnected = !w.apnConnected;
+      log(`${device.name}: APN「${w.apn}」を${w.apnConnected ? '接続' : '切断'}しました`);
+      afterConfigChange(true);
+    });
+  }
+  document.getElementById('ws3-fw-add').addEventListener('click', () => {
+    w.firewall.rules.push({ protocol: 'TCP', action: 'deny', srcStart: '', srcEnd: '', dstStart: '', dstEnd: '', portStart: 0, portEnd: 0 });
+    afterConfigChange(true);
+  });
+  configContentEl.querySelectorAll('.fw-delete').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      w.firewall.rules.splice(Number(btn.dataset.idx), 1);
+      afterConfigChange(true);
+    });
+  });
+  const macRe = /^([0-9a-f]{2}[:-]){5}[0-9a-f]{2}$/i;
+  document.getElementById('ws3-mac-list').addEventListener('change', (e) => {
+    const lines = e.target.value.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+    const bad = lines.filter((s) => !macRe.test(s));
+    if (bad.length) log(`⚠ MACアドレスの形式が正しくないため無視しました: ${bad.join(', ')}`);
+    w.macFilter.list = [...new Set(lines.filter((s) => macRe.test(s)).map(window.NetLogic.normalizeMac))];
+    afterConfigChange(true);
+  });
+  configContentEl.querySelectorAll('.mac-add').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const mac = window.NetLogic.normalizeMac(btn.dataset.mac);
+      if (!w.macFilter.list.includes(mac)) w.macFilter.list.push(mac);
+      afterConfigChange(true);
+    });
+  });
+}
+
+// ---- インターネット(衛星の地上局の先)の設定 ----
+
+function renderInternetConfig(device) {
+  let html = '<h4>インターネット上のホスト(pingの応答先)</h4>';
+  html += '<table class="cfg-table"><thead><tr><th>IPアドレス</th><th>名前</th><th>DNS</th><th></th></tr></thead><tbody>';
+  device.inet.hosts.forEach((h, i) => {
+    html += `<tr>
+      <td>${pathInput(device, `inet.hosts.${i}.ip`, '8.8.8.8', { ip: true, rerender: true })}</td>
+      <td>${pathInput(device, `inet.hosts.${i}.name`, 'dns.google')}</td>
+      <td><input type="checkbox" data-path="inet.hosts.${i}.dns" title="DNSサーバーとして応答する"${h.dns ? ' checked' : ''}></td>
+      <td><button class="inet-host-delete row-delete" data-idx="${i}">×</button></td>
+    </tr>`;
+  });
+  html += '</tbody></table><button id="inet-host-add" class="add-btn">+ ホストを追加</button>';
+
+  html += '<h4>DNSレコード(名前 → IPアドレス)</h4>';
+  html += '<table class="cfg-table"><thead><tr><th>名前</th><th>IPアドレス</th><th></th></tr></thead><tbody>';
+  device.inet.records.forEach((r, i) => {
+    html += `<tr>
+      <td>${pathInput(device, `inet.records.${i}.name`, 'www.example.com')}</td>
+      <td>${pathInput(device, `inet.records.${i}.ip`, '93.184.216.34', { ip: true })}</td>
+      <td><button class="inet-rec-delete row-delete" data-idx="${i}">×</button></td>
+    </tr>`;
+  });
+  html += '</tbody></table><button id="inet-rec-add" class="add-btn">+ レコードを追加</button>';
+  html += '<p class="cfg-note">ping は「ホスト」に登録したIPアドレスにだけ応答が返ります。nslookup は「DNS」にチェックしたホストが、DNSレコードを使って答えます。左の●を衛星の地上局側につなぎます。</p>';
+  return html;
+}
+
+function bindInternetEvents(device) {
+  const inet = device.inet;
+  document.getElementById('inet-host-add').addEventListener('click', () => {
+    inet.hosts.push({ ip: '', name: '', dns: false });
+    afterConfigChange(true);
+  });
+  document.getElementById('inet-rec-add').addEventListener('click', () => {
+    inet.records.push({ name: '', ip: '' });
+    afterConfigChange(true);
+  });
+  configContentEl.querySelectorAll('.inet-host-delete').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      inet.hosts.splice(Number(btn.dataset.idx), 1);
+      afterConfigChange(true);
+    });
+  });
+  configContentEl.querySelectorAll('.inet-rec-delete').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      inet.records.splice(Number(btn.dataset.idx), 1);
+      afterConfigChange(true);
+    });
+  });
+}
+
+// ---- コマンドプロンプト(ping / nslookup / ipconfig) ----
+
+function getConsole(device) {
+  if (!consoleState[device.id]) {
+    consoleState[device.id] = {
+      lines: ['コマンドプロンプト(シミュレーション)  help でコマンド一覧', ''],
+      history: [],
+      histIdx: 0,
+      busy: false,
+    };
+  }
+  return consoleState[device.id];
+}
+
+function renderConsole(device) {
+  const quick = ['ping 8.8.8.8', 'nslookup www.google.com', 'ipconfig /all'];
+  return `<h4>コマンドプロンプト</h4>
+    <pre id="cmd-out" class="cmd-out"></pre>
+    <div class="cmd-line"><span>C:\\&gt;</span><input id="cmd-input" autocomplete="off" spellcheck="false" placeholder="ping 8.8.8.8"></div>
+    <div class="cmd-quick">${quick.map((c) => `<button class="cmd-quick-btn" data-cmd="${c}">${c}</button>`).join('')}</div>`;
+}
+
+function paintConsole(device) {
+  if (selectedDeviceId !== device.id) return;
+  const out = document.getElementById('cmd-out');
+  const input = document.getElementById('cmd-input');
+  if (!out || !input) return;
+  const cs = getConsole(device);
+  out.textContent = cs.lines.join('\n');
+  out.scrollTop = out.scrollHeight;
+  input.disabled = cs.busy;
+}
+
+function bindConsole(device) {
+  const input = document.getElementById('cmd-input');
+  const cs = getConsole(device);
+  paintConsole(device);
+  input.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      const cmd = input.value;
+      input.value = '';
+      runCommand(device, cmd);
+    } else if (e.key === 'ArrowUp' && cs.history.length) {
+      cs.histIdx = Math.max(0, cs.histIdx - 1);
+      input.value = cs.history[cs.histIdx];
+      e.preventDefault();
+    } else if (e.key === 'ArrowDown' && cs.history.length) {
+      cs.histIdx = Math.min(cs.history.length, cs.histIdx + 1);
+      input.value = cs.history[cs.histIdx] || '';
+      e.preventDefault();
+    }
+  });
+  configContentEl.querySelectorAll('.cmd-quick-btn').forEach((btn) => {
+    btn.addEventListener('click', () => runCommand(device, btn.dataset.cmd));
+  });
+}
+
+function sleep(ms) {
+  return new Promise((r) => setTimeout(r, ms));
+}
+
+// lines: [{ text, delay }] を順番に表示する(pingの応答が1行ずつ返ってくる感じを出す)
+async function printLines(device, items) {
+  const cs = getConsole(device);
+  for (const it of items) {
+    if (it.delay) await sleep(it.delay);
+    cs.lines.push(it.text);
+    if (cs.lines.length > 400) cs.lines.splice(0, cs.lines.length - 400);
+    paintConsole(device);
+  }
+}
+
+function pingLineDelay(text) {
+  const m = text.match(/時間 =(\d+)ms/);
+  if (m) return Math.min(1500, Math.max(300, Number(m[1])));
+  if (text.includes('時間 <1ms')) return 300;
+  if (text.includes('タイムアウト') || text.includes('転送に失敗')) return 900;
+  return 0;
+}
+
+const HELP_LINES = [
+  '使えるコマンド:',
+  '  ping <IPアドレス|ホスト名> [-n 回数]   疎通確認 (例: ping 8.8.8.8 / ping dns.google)',
+  '  nslookup <ホスト名> [DNSサーバー]      名前解決 (例: nslookup www.google.com)',
+  '  ipconfig [/all]                       IPアドレスの確認',
+  '  cls                                   画面をクリア',
+];
+
+function ipconfigLines(device, all) {
+  const p = device.ports[0];
+  const wifi = device.conn === 'wifi';
+  const lines = ['', 'Windows IP 構成', '', wifi ? 'Wireless LAN adapter Wi-Fi:' : 'イーサネット アダプター イーサネット:', ''];
+  const a = wifi ? window.NetLogic.wifiAssociate(state.devices, device) : null;
+  const linked = wifi ? a && a.ok : isPortConnected(device.id, p.id);
+  if (!linked) {
+    lines.push('   メディアの状態. . . . . . . . . . . .: メディアは接続されていません');
+    return lines;
+  }
+  if (all) {
+    lines.push(`   説明. . . . . . . . . . . . . . . . .: ${wifi ? 'Wi-Fi アダプター' : 'イーサネット アダプター'}`);
+    lines.push(`   物理アドレス. . . . . . . . . . . . .: ${device.mac.toUpperCase().replace(/:/g, '-')}`);
+    lines.push(`   DHCP 有効 . . . . . . . . . . . . . .: ${device.ipMode === 'dhcp' ? 'はい' : 'いいえ'}`);
+  }
+  const auto = device.ipMode === 'dhcp' && !(device.dhcpInfo && device.dhcpInfo.ok);
+  lines.push(`   ${auto ? '自動構成 IPv4 アドレス. . . . . . . .' : 'IPv4 アドレス . . . . . . . . . . . .'}: ${p.ip || ''}`);
+  lines.push(`   サブネット マスク . . . . . . . . . .: ${p.mask || ''}`);
+  lines.push(`   デフォルト ゲートウェイ . . . . . . .: ${device.gateway || ''}`);
+  if (all) {
+    if (device.ipMode === 'dhcp' && device.dhcpInfo && device.dhcpInfo.ok) {
+      lines.push(`   DHCP サーバー . . . . . . . . . . . .: ${device.gateway}`);
+    }
+    lines.push(`   DNS サーバー. . . . . . . . . . . . .: ${window.NetLogic.hostDnsServer(device) || ''}`);
+  }
+  return lines;
+}
+
+async function cmdPing(device, args) {
+  let count = 4;
+  let target = '';
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i].toLowerCase();
+    if (a === '-n' || a === '/n') count = Math.min(10, Math.max(1, Number(args[++i]) || 4));
+    else if (!a.startsWith('-') && !a.startsWith('/')) target = args[i];
+  }
+  if (!target) {
+    await printLines(device, [{ text: '使い方: ping <IPアドレス|ホスト名> [-n 回数]' }]);
+    return;
+  }
+  refreshDhcp();
+  let ip = target;
+  let label = target;
+  if (!window.NetLogic.isValidIp(target)) {
+    const r = window.NetLogic.nslookup(state.devices, state.connections, device.id, target);
+    if (!r.success) {
+      log(`❌ ${device.name}: ${target} の名前解決に失敗 — ${r.message}`);
+      animatePing(r.devicePath, false);
+      await printLines(device, [{ text: `ping 要求ではホスト ${target} が見つかりませんでした。ホスト名を確認してもう一度実行してください。`, delay: 800 }]);
+      return;
+    }
+    log(`🔎 名前解決: ${r.message}`);
+    ip = r.ip;
+    label = `${target} [${ip}]`;
+  }
+  const result = runPingIp(device.id, ip, count);
+  const lines = result.lines.slice();
+  lines[0] = `${label} に ping を送信しています 32 バイトのデータ:`;
+  await printLines(device, lines.map((t) => ({ text: t, delay: pingLineDelay(t) })));
+}
+
+async function cmdNslookup(device, args) {
+  const name = args[0];
+  if (!name) {
+    await printLines(device, [{ text: '使い方: nslookup <ホスト名> [DNSサーバー]' }]);
+    return;
+  }
+  refreshDhcp();
+  const r = window.NetLogic.nslookup(state.devices, state.connections, device.id, name, args[1]);
+  log(`${r.success ? '✅' : '❌'} nslookup ${name}: ${r.message}`);
+  animatePing(r.devicePath, r.success);
+  await printLines(device, r.lines.map((t, i) => ({ text: t, delay: i === 0 ? 700 : 0 })));
+}
+
+async function runCommand(device, raw) {
+  const cs = getConsole(device);
+  if (cs.busy) return;
+  const line = raw.trim();
+  cs.lines.push(`C:\\>${line}`);
+  if (!line) {
+    paintConsole(device);
+    return;
+  }
+  cs.history.push(line);
+  cs.histIdx = cs.history.length;
+  const [cmd, ...args] = line.split(/\s+/);
+  cs.busy = true;
+  paintConsole(device);
+  try {
+    switch (cmd.toLowerCase()) {
+      case 'help':
+      case '?':
+        await printLines(device, HELP_LINES.map((text) => ({ text })));
+        break;
+      case 'cls':
+        cs.lines = [];
+        break;
+      case 'ipconfig':
+        refreshDhcp();
+        await printLines(device, ipconfigLines(device, args.some((a) => a.toLowerCase() === '/all')).map((text) => ({ text })));
+        break;
+      case 'ping':
+        await cmdPing(device, args);
+        break;
+      case 'nslookup':
+        await cmdNslookup(device, args);
+        break;
+      default:
+        await printLines(device, [
+          { text: `'${cmd}' は、内部コマンドまたは外部コマンド、` },
+          { text: '操作可能なプログラムまたはバッチ ファイルとして認識されていません。(help でコマンド一覧)' },
+        ]);
+    }
+  } finally {
+    if (cs.lines.length) cs.lines.push('');
+    cs.busy = false;
+    paintConsole(device);
+    const input = document.getElementById('cmd-input');
+    if (input && selectedDeviceId === device.id) input.focus();
+  }
 }
 
 function vlanOptions(device, current) {
@@ -787,15 +1475,14 @@ function bindConfigEvents(device) {
     autoSave();
   });
 
+  bindPathInputs(device);
+
   if (device.type === 'pc' || device.type === 'server') {
-    const port = device.ports[0];
-    const ipInput = document.getElementById('cfg-ip');
-    const maskInput = document.getElementById('cfg-mask');
-    const gwInput = document.getElementById('cfg-gw');
-    [ipInput, maskInput, gwInput].forEach((el) => el.addEventListener('input', () => validateIpField(el)));
-    ipInput.addEventListener('change', (e) => { port.ip = e.target.value.trim(); renderDevices(); autoSave(); });
-    maskInput.addEventListener('change', (e) => { port.mask = e.target.value.trim(); autoSave(); });
-    gwInput.addEventListener('change', (e) => { device.gateway = e.target.value.trim(); autoSave(); });
+    bindConsole(device);
+  } else if (device.type === 'ws3') {
+    bindWs3Events(device);
+  } else if (device.type === 'internet') {
+    bindInternetEvents(device);
   } else if (device.type === 'router') {
     device.ports.forEach((port) => {
       const ipInput = document.getElementById(`cfg-port-ip-${port.id}`);
@@ -1083,6 +1770,7 @@ function initToolbar() {
     log('ブラウザに保存しました(localStorage)');
   });
   document.getElementById('btn-export').addEventListener('click', exportJson);
+  document.getElementById('btn-sample-ws3').addEventListener('click', loadWs3Sample);
   document.getElementById('btn-import').addEventListener('click', () => {
     document.getElementById('file-import').click();
   });

@@ -676,3 +676,155 @@ body[data-mode="delete"] .port-dot:hover {
 }
 
 .danger-btn:hover { background: #fee2e2; }
+
+/* ---- WS3(衛星端末)・衛星・インターネット ---- */
+.device-ws3 { border-color: #0891b2; }
+.device-satellite { border-color: #4f46e5; background: #eef2ff; }
+.device-internet { border-color: #0284c7; background: #f0f9ff; border-radius: 28px; }
+
+.cable-line.radio {
+  stroke: #6366f1;
+  stroke-width: 3;
+  stroke-dasharray: 2 6;
+  stroke-linecap: round;
+}
+
+.cable-line.unused { stroke: #d1d5db; stroke-dasharray: 4 4; }
+
+.wifi-link {
+  stroke: #0891b2;
+  stroke-width: 2;
+  stroke-dasharray: 6 5;
+  pointer-events: none;
+}
+
+.port-dot.wifi-off { opacity: 0.35; }
+
+.wifi-badge { background: #0891b2; }
+.wifi-badge.ng { background: #9ca3af; }
+.ws3-badge.ok { background: #059669; }
+.ws3-badge.ng { background: #dc2626; }
+
+.ping-marker.ping-sat {
+  background: #6366f1;
+  box-shadow: 0 0 10px rgba(99, 102, 241, 0.9);
+}
+
+.port-status.warn { color: #b45309; }
+
+.kv-table th { width: 40%; }
+.kv-table td { word-break: break-all; }
+
+#config-content .check-label {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  margin-bottom: 6px;
+  color: #374151;
+}
+
+.range-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  margin-bottom: 8px;
+}
+
+#config-content .range-row input {
+  margin-top: 0;
+  min-width: 0;
+  font-size: 12px;
+  padding: 4px 5px;
+}
+
+.range-row span { font-size: 12px; color: #6b7280; }
+
+.fw-rule {
+  border: 1px solid var(--border);
+  border-left: 3px solid #0891b2;
+  border-radius: 6px;
+  padding: 6px 8px 2px;
+  margin-bottom: 8px;
+}
+
+.fw-rule label { margin-bottom: 2px !important; }
+
+.fw-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 6px;
+  font-size: 12px;
+}
+
+#config-content .fw-head select {
+  margin-top: 0;
+  width: auto;
+  flex: 1;
+  padding: 3px 4px;
+  font-size: 12px;
+}
+
+#config-content textarea {
+  display: block;
+  width: 100%;
+  margin-top: 3px;
+  padding: 5px 6px;
+  font-size: 12px;
+  font-family: Consolas, monospace;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+}
+
+.mac-hints { display: flex; flex-wrap: wrap; gap: 4px; margin-bottom: 8px; }
+
+.cmd-out {
+  background: #0c0c0c;
+  color: #e5e7eb;
+  font-family: Consolas, "MS Gothic", monospace;
+  font-size: 11px;
+  line-height: 1.45;
+  height: 220px;
+  overflow: auto;
+  margin: 0;
+  padding: 6px 8px;
+  border-radius: 6px 6px 0 0;
+  white-space: pre-wrap;
+  word-break: break-all;
+}
+
+.cmd-line {
+  display: flex;
+  align-items: center;
+  background: #0c0c0c;
+  border-radius: 0 0 6px 6px;
+  padding: 0 8px 6px;
+  font-family: Consolas, monospace;
+  font-size: 12px;
+  color: #e5e7eb;
+}
+
+#config-content .cmd-line input {
+  margin: 0 0 0 2px;
+  background: transparent;
+  color: #fff;
+  border: none;
+  outline: none;
+  font-family: Consolas, monospace;
+  font-size: 12px;
+  padding: 2px;
+}
+
+.cmd-quick { display: flex; flex-wrap: wrap; gap: 4px; margin: 6px 0 10px; }
+
+.cmd-quick-btn {
+  font-size: 11px;
+  font-family: Consolas, monospace;
+  padding: 2px 6px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: #f9fafb;
+  cursor: pointer;
+}
+
+.cmd-quick-btn:hover { background: #e5e7eb; }
