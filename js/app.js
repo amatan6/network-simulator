@@ -94,6 +94,53 @@ function findConnectionByPort(deviceId, portId) {
   ) || null;
 }
 
+// 画面内ダイアログ(埋め込み環境では confirm() やダウンロードが使えないため自前で出す)
+// buttons: [{ label, value, kind: 'primary'|'danger', action }]。action が true を返すと閉じずに残る
+function showModal({ message, text, buttons }) {
+  const modalEl = document.getElementById('modal');
+  const textEl = document.getElementById('modal-text');
+  const actionsEl = document.getElementById('modal-actions');
+  document.getElementById('modal-message').textContent = message;
+  textEl.hidden = text == null;
+  textEl.value = text == null ? '' : text;
+  actionsEl.innerHTML = '';
+
+  return new Promise((resolve) => {
+    const close = (value) => {
+      modalEl.classList.add('hidden');
+      document.removeEventListener('keydown', onKey);
+      resolve(value);
+    };
+    const onKey = (e) => {
+      if (e.key === 'Escape') close(false);
+    };
+    buttons.forEach((b) => {
+      const btn = document.createElement('button');
+      btn.textContent = b.label;
+      if (b.kind) btn.className = b.kind;
+      btn.addEventListener('click', async () => {
+        if (b.action && (await b.action(btn))) return;
+        close(b.value);
+      });
+      actionsEl.appendChild(btn);
+    });
+    document.addEventListener('keydown', onKey);
+    modalEl.classList.remove('hidden');
+    const focusBtn = actionsEl.querySelector('.primary, .danger') || actionsEl.lastChild;
+    if (focusBtn) focusBtn.focus();
+  });
+}
+
+function askConfirm(message, okLabel) {
+  return showModal({
+    message,
+    buttons: [
+      { label: 'キャンセル', value: false },
+      { label: okLabel, value: true, kind: 'danger' },
+    ],
+  });
+}
+
 // 設定変更に対応するCisco IOSコマンドをログに出す(CCNAのコマンド学習用)
 function iosLog(device, ...commands) {
   log(`⌨ [${device.name}] ${commands.join(' ; ')}`);
@@ -140,10 +187,10 @@ function addDevice(type, x, y) {
   autoSave();
 }
 
-function deleteDevice(deviceId) {
+async function deleteDevice(deviceId) {
   const device = getDevice(deviceId);
   if (!device) return;
-  if (!confirm(`${device.name} を削除しますか？接続されているケーブルも削除されます。`)) return;
+  if (!(await askConfirm(`${device.name} を削除しますか？接続されているケーブルも削除されます。`, '削除する'))) return;
   state.connections = state.connections.filter(
     (c) => c.fromDevice !== deviceId && c.toDevice !== deviceId
   );
@@ -924,8 +971,8 @@ function recalcIdCounter() {
   idCounter = max + 1;
 }
 
-function exportJson() {
-  const blob = new Blob([JSON.stringify(state, null, 2)], { type: 'application/json' });
+function downloadJson(json) {
+  const blob = new Blob([json], { type: 'application/json' });
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   const now = new Date();
@@ -936,7 +983,43 @@ function exportJson() {
   a.click();
   document.body.removeChild(a);
   URL.revokeObjectURL(url);
-  log('トポロジーをJSONファイルに書き出しました');
+}
+
+// ダウンロードが禁止された埋め込み環境でも使えるよう、コピーとファイル保存の両方を出す
+function exportJson() {
+  const json = JSON.stringify(state, null, 2);
+  showModal({
+    message: 'トポロジーのJSONです。コピーしてテキストファイル(.json)に保存するか、ファイルに保存してください。「⬆ 読み込み」で復元できます。',
+    text: json,
+    buttons: [
+      {
+        label: 'コピー',
+        kind: 'primary',
+        action: async (btn) => {
+          try {
+            await navigator.clipboard.writeText(json);
+            btn.textContent = 'コピーしました';
+            log('トポロジーのJSONをクリップボードにコピーしました');
+          } catch (e) {
+            const textEl = document.getElementById('modal-text');
+            textEl.focus();
+            textEl.select();
+            btn.textContent = '選択したので Ctrl+C でコピー';
+          }
+          return true;
+        },
+      },
+      {
+        label: 'ファイルに保存',
+        action: () => {
+          downloadJson(json);
+          log('トポロジーをJSONファイルに書き出しました');
+          return true;
+        },
+      },
+      { label: '閉じる', value: false },
+    ],
+  });
 }
 
 function importJsonFile(file) {
@@ -1008,8 +1091,8 @@ function initToolbar() {
     if (file) importJsonFile(file);
     e.target.value = '';
   });
-  document.getElementById('btn-clear').addEventListener('click', () => {
-    if (!confirm('現在のトポロジーを破棄して新規作成しますか？')) return;
+  document.getElementById('btn-clear').addEventListener('click', async () => {
+    if (!(await askConfirm('現在のトポロジーを破棄して新規作成しますか？', '破棄して新規作成'))) return;
     state = { devices: [], connections: [] };
     selectedDeviceId = null;
     pendingPort = null;
