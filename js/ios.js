@@ -9,7 +9,7 @@
  */
 
 const IOS_QUICK = {
-  router: ['enable', 'configure terminal', 'show ip interface brief', 'show ip route', 'show running-config', 'show cdp neighbors', 'show arp', 'end'],
+  router: ['enable', 'configure terminal', 'show ip interface brief', 'show ip route', 'show ip ospf neighbor', 'show running-config', 'show cdp neighbors', 'end'],
   switch: ['enable', 'configure terminal', 'show vlan brief', 'show interfaces trunk', 'show interfaces status', 'show mac address-table', 'show running-config', 'end'],
 };
 
@@ -20,10 +20,12 @@ const IOS_MODE_SUFFIX = {
   if: '(config-if)#',
   range: '(config-if-range)#',
   subif: '(config-subif)#',
+  svi: '(config-if)#',
   vlan: '(config-vlan)#',
+  router: '(config-router)#',
 };
 
-const IOS_SUB_MODES = ['if', 'range', 'subif', 'vlan'];
+const IOS_SUB_MODES = ['if', 'range', 'subif', 'svi', 'vlan', 'router'];
 
 // [入力の先頭, 機器上の略称, 正式名]
 const IF_TYPES = [
@@ -152,6 +154,18 @@ function iosCurPorts(c) {
   return c.st.ports.map((id) => iosPortById(c.device, id)).filter(Boolean);
 }
 
+function iosCurSvi(c) {
+  return (c.device.svis || []).find((v) => v.vlan === c.st.sviVlan);
+}
+
+// "vlan10" "Vlan 10" -> 10
+function parseSviToken(text) {
+  const m = String(text).replace(/\s+/g, '').match(/^vlan(\d+)$/i);
+  if (!m) return null;
+  const n = Number(m[1]);
+  return n >= 1 && n <= 4094 ? n : null;
+}
+
 function iosCurSub(c) {
   return (c.device.subinterfaces || []).find((s) => s.id === c.st.subId);
 }
@@ -209,6 +223,15 @@ function iosShowTree(device, priv) {
     k.monitor = { h: 'SPAN(ポートミラーリング)', run: showMonitor, k: { session: { h: 'セッション番号', arg: '<1-66>', run: showMonitor } } };
   } else {
     k.ip.k.route = { h: 'ルーティングテーブル', run: showIpRoute };
+    k.ip.k.ospf = {
+      h: 'OSPFの情報',
+      run: showIpOspf,
+      k: {
+        neighbor: { h: 'OSPFのネイバー', run: showOspfNeighbor },
+        interface: { h: 'OSPFが動いているインターフェース', run: showOspfInterface, k: { brief: { h: '一覧', run: showOspfInterface } } },
+      },
+    };
+    k.ip.k.protocols = { h: '動いているルーティングプロトコル', run: showIpProtocols };
     k.arp = { h: 'ARPテーブル', run: showArp };
   }
   if (priv) {
@@ -273,12 +296,17 @@ function iosConfigTree(device) {
     k.vlan = { h: 'VLANを作る/設定する', arg: '<VLAN番号 例: 10 / 10,20>', run: cfgVlan };
     k.monitor = { h: 'SPAN(ポートミラーリング)', k: { session: { h: 'セッション', arg: '<1> source|destination interface <ポート>', run: cfgMonitor } } };
     k.no.k.vlan = { h: 'VLANを消す', arg: '<VLAN番号>', run: cfgNoVlan };
+    k.ip.k['default-gateway'] = { h: '管理用のデフォルトゲートウェイ', arg: '<IPアドレス>', run: cfgDefaultGateway };
+    k.no.k.ip.k['default-gateway'] = { h: 'デフォルトゲートウェイを消す', arg: '<IPアドレス>', run: cfgNoDefaultGateway };
+    k.no.k.interface = { h: 'SVI(interface vlan)を消す', arg: '<vlan 番号>', run: cfgNoInterface };
     k.no.k.monitor = { h: 'SPANを消す', k: { session: { h: 'セッション', arg: '<1>', run: cfgNoMonitor } } };
   } else {
     k.ip.k.route = { h: '静的ルート', arg: '<宛先> <マスク> <ネクストホップ>', run: cfgIpRoute };
     k.ip.k.routing = { h: 'ルーティングを有効にする(既定でON)', run: () => Promise.resolve() };
     k.no.k.ip.k.route = { h: '静的ルートを消す', arg: '<宛先> <マスク> [ネクストホップ]', run: cfgNoIpRoute };
     k.no.k.interface = { h: 'サブインターフェースを消す', arg: '<名前 例: g0/0.10>', run: cfgNoInterface };
+    k.router = { h: 'ルーティングプロトコルの設定', k: { ospf: { h: 'OSPF', arg: '<プロセスID 例: 1>', run: cfgRouterOspf } } };
+    k.no.k.router = { h: 'ルーティングプロトコルを消す', k: { ospf: { h: 'OSPF', arg: '<プロセスID>', run: cfgNoRouterOspf } } };
   }
   return { k };
 }
@@ -301,7 +329,10 @@ function iosInterfaceTree(device, mode) {
     },
     ...iosCommonConfigKeys(),
   };
-  if (sw) {
+  if (sw && mode === 'svi') {
+    k.ip = { h: 'IPの設定', k: { address: { h: '管理用のIPアドレス', arg: '<IPアドレス> <サブネットマスク>', run: ifIpAddress } } };
+    k.no.k.ip = { h: 'IPの設定', k: { address: { h: 'IPアドレスを消す', arg: '<IPアドレス> <マスク>', run: ifNoIpAddress } } };
+  } else if (sw) {
     k.switchport = {
       h: 'スイッチポートの設定',
       k: {
@@ -360,11 +391,35 @@ function iosVlanTree() {
   };
 }
 
+function iosRouterTree() {
+  return {
+    k: {
+      network: { h: 'OSPFを動かすネットワーク', arg: '<アドレス> <ワイルドカード> area <エリア>', run: ospfNetwork },
+      'router-id': { h: 'ルーターID', arg: '<A.B.C.D>', run: ospfRouterIdCmd },
+      'passive-interface': { h: 'Helloを送らないインターフェース', arg: '<インターフェース名>', run: (c) => ospfPassive(c, true) },
+      'default-information': { h: 'デフォルトルートを配る', k: { originate: { h: '自分のデフォルトルートをOSPFで配る', run: (c) => ospfDefaultOriginate(c, true) } } },
+      'log-adjacency-changes': { h: 'ネイバーの変化をログに出す(既定でON)', run: ifNoop },
+      'auto-cost': { h: '参照帯域幅(この画面では変化なし)', arg: '<reference-bandwidth 値>', run: ifNoop },
+      no: {
+        h: '設定を取り消す',
+        k: {
+          network: { h: 'network を消す', arg: '<アドレス> <ワイルドカード> area <エリア>', run: ospfNoNetwork },
+          'router-id': { h: 'ルーターIDを自動に戻す', arg: '<A.B.C.D>', run: ospfNoRouterId },
+          'passive-interface': { h: 'passive を解除', arg: '<インターフェース名>', run: (c) => ospfPassive(c, false) },
+          'default-information': { h: 'デフォルトルートを配らない', k: { originate: { h: '配らない', run: (c) => ospfDefaultOriginate(c, false) } } },
+        },
+      },
+      ...iosCommonConfigKeys(),
+    },
+  };
+}
+
 function iosTree(device, mode) {
   if (mode === 'user') return iosExecTree(device, false);
   if (mode === 'priv') return iosExecTree(device, true);
   if (mode === 'config') return iosConfigTree(device);
   if (mode === 'vlan') return iosVlanTree(device);
+  if (mode === 'router') return iosRouterTree(device);
   return iosInterfaceTree(device, mode);
 }
 
@@ -601,8 +656,11 @@ async function runIosCommand(device, raw) {
   cs.busy = true;
   cs.stop = false;
   paintConsole(device);
+  const ospfBefore = iosOspfSnapshot(device);
   try {
     await iosExecute(device, line, textWidth(prompt));
+    const adj = iosOspfDiff(device, ospfBefore);
+    if (adj.length) cs.lines.push(...adj);
   } finally {
     if (cs.lines.length > 600) cs.lines.splice(0, cs.lines.length - 600);
     cs.busy = false;
@@ -715,13 +773,8 @@ async function iosPing(c) {
   }
   await iosOut(device, 'Type escape sequence to abort.', `Sending ${t.count}, 100-byte ICMP Echos to ${t.ip}, timeout is 2 seconds:`);
 
-  let r;
-  if (device.type === 'switch') {
-    r = { success: false, message: `${device.name} はL2スイッチでIPアドレスを持たないため、ping を送れません(SVI = interface vlan は未対応)`, devicePath: [device.id] };
-  } else {
-    refreshDhcp();
-    r = window.NetLogic.routerPing(state.devices, state.connections, device.id, t.ip);
-  }
+  refreshDhcp();
+  const r = window.NetLogic.routerPing(state.devices, state.connections, device.id, t.ip);
   log(`📡 ${device.name}# ping ${t.ip}`);
   showPingResult(r);
 
@@ -764,13 +817,8 @@ async function iosTraceroute(c) {
     return;
   }
   await iosOut(device, 'Type escape sequence to abort.', `Tracing the route to ${t.ip}`, 'VRF info: (vrf in name/id, vrf out name/id)');
-  let r;
-  if (device.type === 'switch') {
-    r = { success: false, hops: [], message: `${device.name} はL2スイッチのため traceroute できません`, devicePath: [device.id] };
-  } else {
-    refreshDhcp();
-    r = window.NetLogic.routerPing(state.devices, state.connections, device.id, t.ip);
-  }
+  refreshDhcp();
+  const r = window.NetLogic.routerPing(state.devices, state.connections, device.id, t.ip);
   log(`🧭 ${device.name}# traceroute ${t.ip}: ${r.hops.map((h) => `${h.name}(${h.ip})`).join(' → ') || '(応答なし)'}`);
   if (!r.success) log(`❌ ${r.message}`);
   animatePing(r.devicePath, r.success);
@@ -824,7 +872,14 @@ async function showIpIntBrief(c) {
         });
     }
   });
-  if (device.type === 'switch') lines.push(row('Vlan1', 'unassigned', 'unset', 'administratively down', 'down'));
+  if (device.type === 'switch') {
+    device.svis.forEach((v) => {
+      const s = N.sviStatus(state.devices, state.connections, device, v);
+      const [st, pr] = s === 'admin' ? ['administratively down', 'down'] : s === 'up' ? ['up', 'up'] : s === 'updown' ? ['up', 'down'] : ['down', 'down'];
+      const ok = N.isValidIp(v.ip);
+      lines.push(row(`Vlan${v.vlan}`, ok ? v.ip : 'unassigned', ok ? 'manual' : 'unset', st, pr));
+    });
+  }
   await iosOut(device, ...lines);
 }
 
@@ -840,17 +895,22 @@ async function showIpRoute(c) {
   const { device } = c;
   const N = window.NetLogic;
   const entries = N.routingTable(state.devices, state.connections, device.id);
-  const def = entries.find((e) => e.code === 'S*');
+  const def = entries.find((e) => e.code === 'S*') || entries.find((e) => e.code === 'O*E2');
   const lines = [
     'Codes: L - local, C - connected, S - static, R - RIP, M - mobile, B - BGP',
     '       D - EIGRP, EX - EIGRP external, O - OSPF, IA - OSPF inter area',
+    '       E1 - OSPF external type 1, E2 - OSPF external type 2',
     '       * - candidate default, U - per-user static route, o - ODR',
     '',
     def ? `Gateway of last resort is ${def.nextHop} to network 0.0.0.0` : 'Gateway of last resort is not set',
     '',
   ];
-  const text = (e) => (e.code === 'C' || e.code === 'L' ? `is directly connected, ${fullIfName(e.iface)}` : `[1/0] via ${e.nextHop}`);
-  if (def) lines.push(`${'S*'.padEnd(6)}0.0.0.0/0 ${text(def)}`);
+  const text = (e) => {
+    if (e.code === 'C' || e.code === 'L') return `is directly connected, ${fullIfName(e.iface)}`;
+    if (e.ad === 110) return `[110/${e.metric}] via ${e.nextHop}, 00:00:${String(10 + (N.ipToInt(e.network) % 50)).padStart(2, '0')}, ${fullIfName(e.iface)}`;
+    return `[1/0] via ${e.nextHop}`;
+  };
+  if (def) lines.push(`${def.code.padEnd(6)}0.0.0.0/0 ${text(def)}`);
   const groups = new Map();
   entries.filter((e) => e !== def).forEach((e) => {
     const cf = classfulOf(e.network);
@@ -876,7 +936,7 @@ async function showIpRoute(c) {
       list.forEach((e) => lines.push(`${e.code.padEnd(9)}${e.network}/${N.maskLength(e.mask)} ${text(e)}`));
     });
   const missing = (device.staticRoutes || []).filter((rt) => [rt.network, rt.mask, rt.nextHop].every(N.isValidIp)
-    && !entries.some((e) => e.nextHop === rt.nextHop && e.network === rt.network && e.mask === rt.mask));
+    && !entries.some((e) => e.ad === 1 && e.nextHop === rt.nextHop && e.network === rt.network && e.mask === rt.mask));
   if (missing.length) {
     lines.push('', `※ ip route ${missing[0].network} ${missing[0].mask} ${missing[0].nextHop} などはテーブルに載っていません(ネクストホップが、up しているインターフェースのセグメントにありません)`);
   }
@@ -937,6 +997,24 @@ async function showInterfaces(c) {
   const N = window.NetLogic;
   let ports = device.ports;
   let sub = null;
+  const vlanNo = device.type === 'switch' && c.rest.length ? parseSviToken(c.rest.join('')) : null;
+  if (vlanNo) {
+    const v = device.svis.find((x) => x.vlan === vlanNo);
+    if (!v) {
+      await iosOut(device, `% Vlan${vlanNo} はありません(interface vlan ${vlanNo} で作ります)`);
+      return;
+    }
+    const s = N.sviStatus(state.devices, state.connections, device, v);
+    const head = s === 'admin' ? 'is administratively down, line protocol is down'
+      : s === 'up' ? 'is up, line protocol is up' : s === 'updown' ? 'is up, line protocol is down' : 'is down, line protocol is down';
+    const mac = ciscoMac(N.ifaceMac(device.id, `vlan${vlanNo}`));
+    const lines = [`Vlan${vlanNo} ${head}`, `  Hardware is EtherSVI, address is ${mac} (bia ${mac})`];
+    if (v.description) lines.push(`  Description: ${v.description}`);
+    if (N.isValidIp(v.ip) && N.isValidIp(v.mask)) lines.push(`  Internet address is ${v.ip}/${N.maskLength(v.mask)}`);
+    lines.push('  MTU 1500 bytes, BW 1000000 Kbit/sec, DLY 10 usec,');
+    await iosOut(device, ...lines);
+    return;
+  }
   if (c.rest.length) {
     const r = parseIfToken(device, c.rest.join(''));
     if (!r || (r.sub != null && device.type !== 'router')) {
@@ -1087,6 +1165,16 @@ function iosRunningConfig(device) {
           L.push('!');
         });
     });
+    const o = device.ospf;
+    if (o) {
+      L.push(`router ospf ${o.pid}`);
+      if (N.isValidIp(o.routerId)) L.push(` router-id ${o.routerId}`);
+      L.push(' log-adjacency-changes');
+      (o.passive || []).forEach((n) => L.push(` passive-interface ${fullIfName(n)}`));
+      (o.networks || []).forEach((n) => L.push(` network ${n.network} ${n.wildcard} area ${n.area}`));
+      if (o.defaultOriginate) L.push(' default-information originate');
+      L.push('!');
+    }
     L.push('ip classless');
     (device.staticRoutes || []).filter((r) => [r.network, r.mask, r.nextHop].every(N.isValidIp))
       .forEach((r) => L.push(`ip route ${r.network} ${r.mask} ${r.nextHop}`));
@@ -1105,7 +1193,14 @@ function iosRunningConfig(device) {
       if (p.shutdown) L.push(' shutdown');
       L.push('!');
     });
-    L.push('interface Vlan1', ' no ip address', ' shutdown', '!');
+    device.svis.forEach((v) => {
+      L.push(`interface Vlan${v.vlan}`);
+      if (v.description) L.push(` description ${v.description}`);
+      L.push(N.isValidIp(v.ip) && N.isValidIp(v.mask) ? ` ip address ${v.ip} ${v.mask}` : ' no ip address');
+      if (v.shutdown) L.push(' shutdown');
+      L.push('!');
+    });
+    if (N.isValidIp(device.ios.defaultGateway)) L.push(`ip default-gateway ${device.ios.defaultGateway}`, '!');
     const m = ensureMirror(device);
     const name = (id) => (iosPortById(device, id) || {}).name;
     if (m.sourcePorts.length) L.push(`monitor session 1 source interface ${m.sourcePorts.map(name).filter(Boolean).join(' , ')}`);
@@ -1160,6 +1255,20 @@ async function cfgInterface(c) {
     await iosOut(device, '% Incomplete command.');
     return;
   }
+  const vlanNo = device.type === 'switch' ? parseSviToken(c.rest.join('')) : null;
+  if (vlanNo) {
+    let v = device.svis.find((x) => x.vlan === vlanNo);
+    if (!v) {
+      v = { vlan: vlanNo, ip: '', mask: '', shutdown: false };
+      device.svis.push(v);
+      device.svis.sort((a, b) => a.vlan - b.vlan);
+      iosApplied();
+    }
+    st.mode = 'svi';
+    st.sviVlan = vlanNo;
+    st.ports = [];
+    return;
+  }
   const r = parseIfToken(device, c.rest.join(''));
   if (!r || (r.sub != null && device.type !== 'router')) {
     await iosBad(c, 0);
@@ -1197,6 +1306,16 @@ async function cfgIfRange(c) {
 }
 
 async function cfgNoInterface(c) {
+  const vlanNo = c.device.type === 'switch' ? parseSviToken(c.rest.join('')) : null;
+  if (vlanNo) {
+    if (vlanNo === 1) {
+      Object.assign(c.device.svis.find((x) => x.vlan === 1), { ip: '', mask: '', shutdown: true });
+    } else {
+      c.device.svis = c.device.svis.filter((x) => x.vlan !== vlanNo);
+    }
+    iosApplied();
+    return;
+  }
   const r = parseIfToken(c.device, c.rest.join(''));
   if (!r) {
     await iosBad(c, 0);
@@ -1379,6 +1498,7 @@ async function cfgNoMonitor(c) {
 async function ifNoop() {}
 
 async function ifDescription(c) {
+  if (c.st.mode === 'svi') iosCurSvi(c).description = c.rest.join(' ');
   iosCurPorts(c).forEach((p) => {
     p.description = c.rest.join(' ');
   });
@@ -1386,6 +1506,7 @@ async function ifDescription(c) {
 }
 
 async function ifNoDescription(c) {
+  if (c.st.mode === 'svi') iosCurSvi(c).description = '';
   iosCurPorts(c).forEach((p) => {
     p.description = '';
   });
@@ -1396,6 +1517,22 @@ async function ifShutdown(c, down) {
   const { device } = c;
   if (c.st.mode === 'subif') {
     await iosOut(device, '※ サブインターフェースの shutdown は未対応です(親のインターフェースで shutdown してください)');
+    return;
+  }
+  if (c.st.mode === 'svi') {
+    const v = iosCurSvi(c);
+    const was = v.shutdown;
+    v.shutdown = down;
+    iosApplied();
+    const name = `Vlan${v.vlan}`;
+    if (down && !was) await iosOut(device, '', `%LINK-5-CHANGED: Interface ${name}, changed state to administratively down`);
+    if (!down && was) {
+      const st = window.NetLogic.sviStatus(state.devices, state.connections, device, v);
+      const lines = ['', `%LINK-5-CHANGED: Interface ${name}, changed state to up`];
+      if (st === 'up') lines.push(`%LINEPROTO-5-UPDOWN: Line protocol on Interface ${name}, changed state to up`);
+      await iosOut(device, ...lines);
+      if (st !== 'up') log(`💡 ${device.name} ${name}: VLAN ${v.vlan} ${st === 'down' ? 'が作られていない' : 'に up しているポートが無い'}ため、line protocol は down のままです`);
+    }
     return;
   }
   const msgs = [];
@@ -1435,6 +1572,19 @@ async function ifIpAddress(c) {
   const host = (N.ipToInt(ip) & (~N.ipToInt(mask) >>> 0)) >>> 0;
   if (len < 31 && (host === 0 || host === (~N.ipToInt(mask) >>> 0))) {
     await iosOut(device, `Bad mask /${len} for address ${ip}`);
+    return;
+  }
+  if (st.mode === 'svi') {
+    const v = iosCurSvi(c);
+    const clash = device.svis.find((x) => x !== v && N.isValidIp(x.ip) && N.isValidIp(x.mask) && (N.sameSubnet(x.ip, x.mask, ip) || N.sameSubnet(ip, mask, x.ip)));
+    if (clash) {
+      await iosOut(device, `% ${N.intToIp((N.ipToInt(ip) & N.ipToInt(mask)) >>> 0)} overlaps with Vlan${clash.vlan}`);
+      return;
+    }
+    v.ip = ip;
+    v.mask = mask;
+    iosApplied();
+    if (v.shutdown) log(`💡 ${device.name} Vlan${v.vlan} は shutdown 中です。no shutdown で使えるようになります(Vlan1 は最初 shutdown)`);
     return;
   }
   const sub = st.mode === 'subif' ? iosCurSub(c) : null;
@@ -1478,7 +1628,7 @@ async function ifIpAddress(c) {
 
 async function ifNoIpAddress(c) {
   const sub = c.st.mode === 'subif' ? iosCurSub(c) : null;
-  const target = sub || iosCurPorts(c)[0];
+  const target = c.st.mode === 'svi' ? iosCurSvi(c) : sub || iosCurPorts(c)[0];
   target.ip = '';
   target.mask = '';
   iosApplied();
@@ -1626,4 +1776,205 @@ async function vlanNoName(c) {
     v.name = `VLAN${String(v.id).padStart(4, '0')}`;
   });
   iosApplied();
+}
+
+// ---- スイッチの管理IP ----
+
+async function cfgDefaultGateway(c) {
+  const ip = c.rest[0];
+  if (!ip) return iosOut(c.device, '% Incomplete command.');
+  if (!window.NetLogic.isValidIp(ip)) return iosBad(c, 0);
+  c.device.ios.defaultGateway = ip;
+  iosApplied();
+}
+
+async function cfgNoDefaultGateway(c) {
+  c.device.ios.defaultGateway = '';
+  iosApplied();
+}
+
+// ---- OSPF ----
+
+async function cfgRouterOspf(c) {
+  const { device, st } = c;
+  if (!c.rest.length) return iosOut(device, '% Incomplete command.');
+  const pid = Number(c.rest[0]);
+  if (!Number.isInteger(pid) || pid < 1 || pid > 65535) return iosBad(c, 0);
+  if (!device.ospf) {
+    device.ospf = { pid, routerId: '', networks: [], passive: [], defaultOriginate: false };
+    iosApplied();
+  } else if (device.ospf.pid !== pid) {
+    await iosOut(device, `※ このシミュレーターは OSPF プロセスを1つだけ扱います。既存の router ospf ${device.ospf.pid} を設定します`);
+  }
+  st.mode = 'router';
+}
+
+async function cfgNoRouterOspf(c) {
+  const pid = Number(c.rest[0]);
+  if (!c.device.ospf) return;
+  if (c.rest.length && pid !== c.device.ospf.pid) return;
+  delete c.device.ospf;
+  iosApplied();
+}
+
+function iosOspf(c) {
+  return c.device.ospf;
+}
+
+async function ospfNetwork(c) {
+  const N = window.NetLogic;
+  const [addr, wc, areaKw, area] = c.rest;
+  if (!addr || !wc || !areaKw || !area) {
+    await iosOut(c.device, '% Incomplete command.  (例: network 192.168.1.0 0.0.0.255 area 0)');
+    return;
+  }
+  if (!N.isValidIp(addr)) return iosBad(c, 0);
+  if (!N.isValidIp(wc)) return iosBad(c, 1);
+  if (!'area'.startsWith(areaKw.toLowerCase())) return iosBad(c, 2);
+  if (!(/^\d+$/.test(area) && Number(area) <= 4294967295) && !N.isValidIp(area)) return iosBad(c, 3);
+  const o = iosOspf(c);
+  const same = o.networks.find((n) => n.network === addr && n.wildcard === wc);
+  if (same) {
+    if (String(same.area) !== area) await iosOut(c.device, `% OSPF: "network ${addr} ${wc}" is already configured in area ${same.area}`);
+    return;
+  }
+  o.networks.push({ network: addr, wildcard: wc, area });
+  iosApplied();
+  if (((N.ipToInt(wc) + 1) & N.ipToInt(wc)) !== 0) log(`💡 ワイルドカード ${wc} は連続していない形です(よく使うのは 0.0.0.255 や 0.0.0.3。サブネットマスクを反転したもの)`);
+}
+
+async function ospfNoNetwork(c) {
+  const [addr, wc] = c.rest;
+  if (!addr || !wc) return iosOut(c.device, '% Incomplete command.');
+  const o = iosOspf(c);
+  const before = o.networks.length;
+  o.networks = o.networks.filter((n) => !(n.network === addr && n.wildcard === wc));
+  if (before !== o.networks.length) iosApplied();
+}
+
+async function ospfRouterIdCmd(c) {
+  const ip = c.rest[0];
+  if (!ip) return iosOut(c.device, '% Incomplete command.');
+  if (!window.NetLogic.isValidIp(ip)) return iosBad(c, 0);
+  const hadNbrs = window.NetLogic.ospfInfo(state.devices, state.connections, c.device.id).neighbors.length > 0;
+  iosOspf(c).routerId = ip;
+  iosApplied();
+  if (hadNbrs) await iosOut(c.device, '※ 実機ではネイバーがいると clear ip ospf process まで反映されません(シミュレーターはすぐ反映します)');
+}
+
+async function ospfNoRouterId(c) {
+  iosOspf(c).routerId = '';
+  iosApplied();
+}
+
+async function ospfPassive(c, on) {
+  if (!c.rest.length) return iosOut(c.device, '% Incomplete command.');
+  if (c.rest[0].toLowerCase() === 'default') {
+    await iosOut(c.device, '※ passive-interface default はこのシミュレーターでは未対応です(インターフェースごとに指定してください)');
+    return;
+  }
+  const r = parseIfToken(c.device, c.rest.join(''));
+  if (!r) return iosBad(c, 0);
+  const name = r.sub != null ? `${r.port.name}.${r.sub}` : r.port.name;
+  const o = iosOspf(c);
+  o.passive = (o.passive || []).filter((n) => n !== name);
+  if (on) o.passive.push(name);
+  iosApplied();
+}
+
+async function ospfDefaultOriginate(c, on) {
+  iosOspf(c).defaultOriginate = on;
+  iosApplied();
+  const hasDefault = (c.device.staticRoutes || []).some((r) => r.network === '0.0.0.0' && r.mask === '0.0.0.0');
+  if (on && !hasDefault) log(`💡 ${c.device.name}: デフォルトルート(ip route 0.0.0.0 0.0.0.0 ...)が無いと、default-information originate しても配られません`);
+}
+
+function iosNoOspf(c) {
+  return iosOut(c.device, '(OSPF は動いていません。router ospf 1 で設定します)');
+}
+
+async function showIpOspf(c) {
+  const o = c.device.ospf;
+  if (!o) return iosNoOspf(c);
+  const info = window.NetLogic.ospfInfo(state.devices, state.connections, c.device.id);
+  const areas = new Map();
+  info.interfaces.forEach((i) => areas.set(i.area, (areas.get(i.area) || 0) + 1));
+  const lines = [` Routing Process "ospf ${o.pid}" with ID ${info.routerId}`, ' Reference bandwidth unit is 100 mbps', ` Number of areas in this router is ${areas.size}. ${areas.size} normal 0 stub 0 nssa`];
+  areas.forEach((n, a) => {
+    lines.push(`    Area ${String(a) === '0' || a === '0.0.0.0' ? 'BACKBONE(0)' : a}`, `        Number of interfaces in this area is ${n}`);
+  });
+  await iosOut(c.device, ...lines);
+}
+
+async function showOspfNeighbor(c) {
+  if (!c.device.ospf) return iosNoOspf(c);
+  const info = window.NetLogic.ospfInfo(state.devices, state.connections, c.device.id);
+  const lines = ['', 'Neighbor ID     Pri   State           Dead Time   Address         Interface'];
+  info.neighbors.forEach((n) => {
+    lines.push(`${n.rid.padEnd(16)}${'1'.padStart(3)}   ${`FULL/${n.role}`.padEnd(16)}${'00:00:3' + (n.ip.length % 10)}    ${n.ip.padEnd(16)}${fullIfName(n.ifName)}`);
+  });
+  if (!info.neighbors.length) lines.push('', '※ ネイバーがいません。相手も OSPF を設定し、同じセグメント・同じエリア・同じマスクにする必要があります');
+  info.issues.forEach((t) => lines.push(`※ ${t}`));
+  await iosOut(c.device, ...lines);
+}
+
+async function showOspfInterface(c) {
+  if (!c.device.ospf) return iosNoOspf(c);
+  const N = window.NetLogic;
+  const info = window.NetLogic.ospfInfo(state.devices, state.connections, c.device.id);
+  const lines = [`${'Interface'.padEnd(13)}${'PID'.padEnd(6)}${'Area'.padEnd(16)}${'IP Address/Mask'.padEnd(19)}${'Cost'.padEnd(6)}${'State'.padEnd(6)}Nbrs F/C`];
+  info.interfaces.forEach((i) => {
+    lines.push(`${i.ifName.padEnd(13)}${String(c.device.ospf.pid).padEnd(6)}${String(i.area).padEnd(16)}${`${i.ip}/${N.maskLength(i.mask)}`.padEnd(19)}${'1'.padEnd(6)}${i.role.padEnd(6)}${i.nbrs}/${i.nbrs}`);
+  });
+  if (!info.interfaces.length) lines.push('', '※ network コマンドに一致するインターフェースがありません(IPアドレスとワイルドカードを確認)');
+  await iosOut(c.device, ...lines);
+}
+
+async function showIpProtocols(c) {
+  const o = c.device.ospf;
+  if (!o) {
+    await iosOut(c.device, '(動いているルーティングプロトコルはありません。静的ルートだけです)');
+    return;
+  }
+  const info = window.NetLogic.ospfInfo(state.devices, state.connections, c.device.id);
+  const lines = [
+    `Routing Protocol is "ospf ${o.pid}"`,
+    '  Outgoing update filter list for all interfaces is not set',
+    '  Incoming update filter list for all interfaces is not set',
+    `  Router ID ${info.routerId}`,
+    '  Maximum path: 4',
+    '  Routing for Networks:',
+    ...o.networks.map((n) => `    ${n.network} ${n.wildcard} area ${n.area}`),
+  ];
+  if ((o.passive || []).length) lines.push('  Passive Interface(s):', ...o.passive.map((n) => `    ${fullIfName(n)}`));
+  lines.push('  Routing Information Sources:', '    Gateway         Distance      Last Update');
+  [...new Set(info.neighbors.map((n) => n.rid))].forEach((rid) => lines.push(`    ${rid.padEnd(16)}${'110'.padStart(8)}      00:00:12`));
+  lines.push('  Distance: (default is 110)');
+  await iosOut(c.device, ...lines);
+}
+
+// OSPF のネイバーの変化(コマンドの前後で比べて、実機と同じログを出す)
+function iosOspfSnapshot(device) {
+  if (device.type !== 'router') return null;
+  const info = window.NetLogic.ospfInfo(state.devices, state.connections, device.id);
+  return { nbrs: new Map(info.neighbors.map((n) => [`${n.rid}|${n.ifName}`, n])), issues: info.issues };
+}
+
+function iosOspfDiff(device, before) {
+  if (!before) return [];
+  const after = iosOspfSnapshot(device);
+  const pid = device.ospf ? device.ospf.pid : 1;
+  const lines = [];
+  after.nbrs.forEach((n, key) => {
+    if (before.nbrs.has(key)) return;
+    lines.push(`%OSPF-5-ADJCHG: Process ${pid}, Nbr ${n.rid} on ${fullIfName(n.ifName)} from LOADING to FULL, Loading Done`);
+    log(`🤝 OSPF: ${device.name} と ${n.name}(${n.rid}) がネイバー(FULL)になりました`);
+  });
+  before.nbrs.forEach((n, key) => {
+    if (after.nbrs.has(key)) return;
+    lines.push(`%OSPF-5-ADJCHG: Process ${pid}, Nbr ${n.rid} on ${fullIfName(n.ifName)} from FULL to DOWN, Neighbor Down: Interface down or detached`);
+    log(`💔 OSPF: ${device.name} と ${n.name}(${n.rid}) のネイバーが切れました`);
+  });
+  after.issues.filter((t) => !before.issues.includes(t)).forEach((t) => log(`⚠ OSPF: ${t}`));
+  return lines;
 }

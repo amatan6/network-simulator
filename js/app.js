@@ -374,6 +374,10 @@ function pingTargetIp(src, dst) {
     const p = dst.ports.find((x) => window.NetLogic.isValidIp(x.ip));
     return p ? p.ip : '';
   }
+  if (dst.type === 'switch') {
+    const v = (dst.svis || []).find((x) => !x.shutdown && window.NetLogic.isValidIp(x.ip));
+    return v ? v.ip : '';
+  }
   return '';
 }
 
@@ -388,7 +392,7 @@ function onDeviceClickForPing(deviceId) {
     const src = getDevice(pendingPingDevice);
     const ip = pingTargetIp(src, device);
     if (!ip) {
-      log(`${device.name}: 宛先に選べるのはPC・サーバー・ルーター・WS3・インターネットです(IPアドレスが必要)`);
+      log(`${device.name}: 宛先に選べるのはPC・サーバー・ルーター・WS3・インターネット・管理IPのあるスイッチです(IPアドレスが必要)`);
       return;
     }
     pendingPingDevice = null;
@@ -532,7 +536,10 @@ function deviceSubLabel(device) {
     const h = device.inet.hosts[0];
     return h ? `${h.ip} ほか` : '';
   }
-  if (device.type === 'switch') return '';
+  if (device.type === 'switch') {
+    const v = (device.svis || []).find((x) => !x.shutdown && window.NetLogic.isValidIp(x.ip));
+    return v ? v.ip : '';
+  }
   return device.ports[0] ? device.ports[0].ip : '';
 }
 
@@ -754,11 +761,13 @@ function renderConfigPanel() {
     });
     html += '</tbody></table>';
     html += '<button id="cfg-add-route">+ ルートを追加</button>';
+    html += renderOspfSummary(device);
     html += renderConsole(device);
   } else if (device.type === 'switch') {
     ensureMirror(device);
     html += renderVlanDatabase(device);
     html += renderSwitchports(device);
+    html += renderSvis(device);
 
     html += '<h4>ポートミラーリング(Wireshark等でのキャプチャ検証用)</h4>';
     html += '<label>ミラー先ポート(キャプチャ機器を接続するポート)'
@@ -1169,6 +1178,97 @@ function renderSubinterfaces(device, port) {
   return html;
 }
 
+// スイッチの管理IP(SVI = interface vlan)
+function renderSvis(device) {
+  let html = '<h4>管理IP (interface vlan)</h4>';
+  html += '<table class="cfg-table svi-table"><thead><tr><th>SVI</th><th>IPアドレス</th><th>マスク</th><th>停止</th><th></th></tr></thead><tbody>';
+  device.svis.forEach((v) => {
+    html += `<tr data-vlan="${v.vlan}">
+      <td>Vlan${v.vlan}</td>
+      <td><input class="svi-ip" value="${escapeHtml(v.ip || '')}" placeholder="192.168.1.2"></td>
+      <td><input class="svi-mask" value="${escapeHtml(v.mask || '')}" placeholder="255.255.255.0"></td>
+      <td><input type="checkbox" class="svi-shut" title="shutdown"${v.shutdown ? ' checked' : ''}></td>
+      <td>${v.vlan === 1 ? '' : '<button class="svi-delete row-delete" title="no interface vlan">×</button>'}</td>
+    </tr>`;
+  });
+  html += '</tbody></table>';
+  html += `<div class="inline-add"><input id="cfg-new-svi" type="number" min="1" max="4094" placeholder="VLAN番号"><button id="cfg-add-svi" class="add-btn">+ SVI</button></div>`;
+  html += `<label>デフォルトゲートウェイ (ip default-gateway)${pathInput(device, 'ios.defaultGateway', '例: 192.168.1.1', { ip: true })}</label>`;
+  html += '<p class="cfg-note">スイッチ自身に ping・リモート管理するためのIP。Vlan1 は最初 shutdown なので、使うときは「停止」を外します(no shutdown)。'
+    + 'そのVLANにつながったポートが無いと line protocol は down のままです。</p>';
+  return html;
+}
+
+function bindSviEvents(device) {
+  const N = window.NetLogic;
+  configContentEl.querySelectorAll('.svi-table tr[data-vlan]').forEach((tr) => {
+    const v = device.svis.find((x) => x.vlan === Number(tr.dataset.vlan));
+    if (!v) return;
+    const logIp = () => {
+      if (N.isValidIp(v.ip) && N.isValidIp(v.mask)) iosLog(device, `interface vlan ${v.vlan}`, `ip address ${v.ip} ${v.mask}`);
+    };
+    ['svi-ip', 'svi-mask'].forEach((cls) => {
+      const input = tr.querySelector(`.${cls}`);
+      input.addEventListener('input', () => validateIpField(input));
+      input.addEventListener('change', () => {
+        const val = input.value.trim();
+        if (val && !N.isValidIp(val)) return;
+        if (cls === 'svi-ip') v.ip = val;
+        else v.mask = val;
+        afterConfigChange(false);
+        logIp();
+      });
+    });
+    tr.querySelector('.svi-shut').addEventListener('change', (e) => {
+      v.shutdown = e.target.checked;
+      iosLog(device, `interface vlan ${v.vlan}`, v.shutdown ? 'shutdown' : 'no shutdown');
+      afterConfigChange(true);
+    });
+    const del = tr.querySelector('.svi-delete');
+    if (del) {
+      del.addEventListener('click', () => {
+        device.svis = device.svis.filter((x) => x !== v);
+        iosLog(device, `no interface vlan ${v.vlan}`);
+        afterConfigChange(true);
+      });
+    }
+  });
+  document.getElementById('cfg-add-svi').addEventListener('click', () => {
+    const input = document.getElementById('cfg-new-svi');
+    const n = Number(input.value);
+    if (!Number.isInteger(n) || n < 1 || n > 4094) {
+      input.classList.add('invalid');
+      log('⚠ VLAN番号は 1〜4094 で入力してください');
+      return;
+    }
+    if (!device.svis.some((x) => x.vlan === n)) {
+      device.svis.push({ vlan: n, ip: '', mask: '', shutdown: false });
+      device.svis.sort((a, b) => a.vlan - b.vlan);
+      iosLog(device, `interface vlan ${n}`);
+    }
+    afterConfigChange(true);
+  });
+}
+
+// OSPF の状態(設定は CLI で行う)
+function renderOspfSummary(device) {
+  let html = '<h4>OSPF</h4>';
+  if (!device.ospf) {
+    return `${html}<p class="cfg-note">未設定。CLI で <code>router ospf 1</code> → <code>network 192.168.1.0 0.0.0.255 area 0</code> のように設定します。</p>`;
+  }
+  const o = device.ospf;
+  const info = window.NetLogic.ospfInfo(state.devices, state.connections, device.id);
+  html += `<p class="cfg-note">router ospf ${o.pid} / ルーターID ${escapeHtml(info.routerId)}${o.routerId ? '' : '(自動)'}</p>`;
+  html += '<ul class="ospf-list">';
+  o.networks.forEach((n) => { html += `<li>network ${escapeHtml(n.network)} ${escapeHtml(n.wildcard)} area ${escapeHtml(n.area)}</li>`; });
+  html += '</ul>';
+  html += info.neighbors.length
+    ? `<p class="cfg-note">ネイバー: ${info.neighbors.map((n) => `${escapeHtml(n.name)}(${n.rid}, ${n.ifName}, FULL/${n.role})`).join('、')}</p>`
+    : '<p class="cfg-note">ネイバー: なし</p>';
+  info.issues.forEach((t) => { html += `<p class="cfg-note warn">⚠ ${escapeHtml(t)}</p>`; });
+  return html;
+}
+
 function ensureMirror(device) {
   if (!device.mirror) device.mirror = { destinationPort: null, sourcePorts: [] };
   return device.mirror;
@@ -1412,6 +1512,7 @@ function bindConfigEvents(device) {
   } else if (device.type === 'switch') {
     bindConsole(device);
     bindVlanEvents(device);
+    bindSviEvents(device);
     const mirror = ensureMirror(device);
     const destSelect = document.getElementById('cfg-mirror-dest');
     destSelect.addEventListener('change', (e) => {

@@ -941,3 +941,9 @@ body[data-mode="delete"] .port-dot:hover {
 
 .console.docked .cmd-line,
 .console.docked .cmd-line input { font-size: 13px; }
+
+/* ---- OSPF / SVI ---- */
+.ospf-list { margin: 2px 0 4px 18px; padding: 0; font-family: "BIZ UDGothic", "MS Gothic", monospace; font-size: 12px; }
+.cfg-note.warn { color: #b45309; }
+.svi-table input[type="checkbox"] { width: auto; }
+.svi-table th { white-space: nowrap; }
