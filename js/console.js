@@ -1,0 +1,781 @@
+/*
+ * console.js
+ * PC/サーバーのコマンドプロンプト (Windows のコマンドを真似たシミュレーション)
+ * 設定パネルの中と、画面下の大きいウィンドウ(ドック)のどちらにも出せる
+ * app.js の state / log / animatePing / showPingResult / refreshDhcp などを使う
+ */
+
+const consoleState = {}; // 機器ID -> { lines, history, histIdx, busy, stop, seen } (保存はしない)
+let dockDeviceId = null; // 大きいウィンドウで開いている機器
+
+const QUICK_COMMANDS = [
+  'ping 8.8.8.8',
+  'tracert 8.8.8.8',
+  'nslookup www.google.com',
+  'ipconfig /all',
+  'Test-NetConnection 8.8.8.8 -Port 443',
+  'netsh wlan show interfaces',
+  'arp -a',
+];
+
+const HELP_LINES = [
+  '使えるコマンド (大文字・小文字はどちらでもOK)',
+  '',
+  '  ping <IP|名前> [-n 回数] [-t]           疎通確認。-t は止めるまで続ける(Ctrl+C か ■停止)',
+  '  tracert <IP|名前>                       経由するルーターを順に表示',
+  '  nslookup <名前> [DNSサーバー]           名前解決',
+  '  ipconfig [/all | /release | /renew]     IPアドレスの確認・DHCPの解放/再取得',
+  '  arp -a                                  IPアドレスとMACアドレスの対応表',
+  '  route print                             PCのルーティングテーブル',
+  '  netsh wlan show interfaces              Wi-Fiの接続状態(SSID・チャネル・認証)',
+  '  netsh wlan show networks [mode=bssid]   見えているWi-Fiの一覧',
+  '  Test-NetConnection <IP|名前> -Port <番号>   TCPのポートにつながるか(tnc でもOK)',
+  '  getmac / hostname / ver / cls / exit',
+];
+
+const COMMON_TCP_PORTS = { HTTP: 80, RDP: 3389, SMB: 445, WINRM: 5985 };
+
+function getConsole(device) {
+  if (!consoleState[device.id]) {
+    consoleState[device.id] = {
+      lines: ['コマンドプロンプト(シミュレーション)  help でコマンド一覧', ''],
+      history: [],
+      histIdx: 0,
+      busy: false,
+      stop: false,
+      seen: new Set(),
+    };
+  }
+  return consoleState[device.id];
+}
+
+// ---- 表示 ----
+
+function consoleLineClass(t) {
+  if (/^C:\\>/.test(t) || t === '^C') return 'c-prompt';
+  if (/タイムアウト|失敗|エラー|見つかりません|見つけられません|認識されていません|解決できません|拒否|failed|: False|警告|切断されました|接続されていません|Non-existent|使用していません/.test(t)) return 'c-err';
+  if (/からの応答|: True|トレースを完了|権限のない回答|接続されました|^名前:|^Address:/.test(t)) return 'c-ok';
+  return '';
+}
+
+function consoleBodyHtml(device, docked) {
+  const quick = QUICK_COMMANDS.map((c) => `<button class="cmd-quick-btn" data-cmd="${escapeHtml(c)}">${escapeHtml(c)}</button>`).join('');
+  return `<div class="console${docked ? ' docked' : ''}" data-dev="${device.id}">
+    <div class="cmd-bar">
+      ${docked ? '' : '<button class="cmd-big" title="画面の下に大きく開く">⤢ 大きく開く</button>'}
+      <button class="cmd-stop" title="実行中のコマンドを止める (Ctrl+C)">■ 停止</button>
+      <button class="cmd-clear" title="画面をクリア (cls)">クリア</button>
+    </div>
+    <pre class="cmd-out"></pre>
+    <div class="cmd-line"><span class="cmd-prompt">C:\\&gt;</span><input class="cmd-input" autocomplete="off" spellcheck="false" placeholder="help でコマンド一覧"></div>
+    <div class="cmd-quick">${quick}</div>
+  </div>`;
+}
+
+// 設定パネルに出す部分 (大きいウィンドウで開いているときは案内だけ)
+function renderConsole(device) {
+  if (dockDeviceId === device.id) {
+    return `<h4>コマンドプロンプト</h4>
+      <p class="cfg-note">画面下の大きいウィンドウで開いています。</p>
+      <button class="cmd-undock add-btn">⤡ パネルに戻す</button>`;
+  }
+  return `<h4>コマンドプロンプト</h4>${consoleBodyHtml(device, false)}`;
+}
+
+function paintConsole(device) {
+  const cs = getConsole(device);
+  const html = cs.lines.map((t) => {
+    const c = consoleLineClass(t);
+    return c ? `<span class="${c}">${escapeHtml(t)}</span>` : escapeHtml(t);
+  }).join('\n');
+  document.querySelectorAll(`.console[data-dev="${device.id}"]`).forEach((el) => {
+    const out = el.querySelector('.cmd-out');
+    out.innerHTML = html;
+    out.scrollTop = out.scrollHeight;
+    el.querySelector('.cmd-stop').disabled = !cs.busy;
+    el.classList.toggle('busy', cs.busy);
+  });
+}
+
+function bindConsoleIn(root, device) {
+  const el = root.querySelector(`.console[data-dev="${device.id}"]`);
+  if (!el) return;
+  const cs = getConsole(device);
+  const input = el.querySelector('.cmd-input');
+  input.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      if (cs.busy) return;
+      const cmd = input.value;
+      input.value = '';
+      runCommand(device, cmd);
+    } else if ((e.key === 'c' || e.key === 'C') && e.ctrlKey && cs.busy && input.selectionStart === input.selectionEnd) {
+      cs.stop = true;
+      e.preventDefault();
+    } else if (e.key === 'ArrowUp' && cs.history.length) {
+      cs.histIdx = Math.max(0, cs.histIdx - 1);
+      input.value = cs.history[cs.histIdx];
+      e.preventDefault();
+    } else if (e.key === 'ArrowDown' && cs.history.length) {
+      cs.histIdx = Math.min(cs.history.length, cs.histIdx + 1);
+      input.value = cs.history[cs.histIdx] || '';
+      e.preventDefault();
+    }
+  });
+  el.querySelectorAll('.cmd-quick-btn').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      if (!cs.busy) runCommand(device, btn.dataset.cmd);
+    });
+  });
+  el.querySelector('.cmd-stop').addEventListener('click', () => { cs.stop = true; });
+  el.querySelector('.cmd-clear').addEventListener('click', () => {
+    cs.lines = [];
+    paintConsole(device);
+  });
+  const big = el.querySelector('.cmd-big');
+  if (big) big.addEventListener('click', () => openDock(device));
+  paintConsole(device);
+}
+
+// app.js の bindConfigEvents から呼ばれる
+function bindConsole(device) {
+  bindConsoleIn(configContentEl, device);
+  const undock = configContentEl.querySelector('.cmd-undock');
+  if (undock) undock.addEventListener('click', closeDock);
+}
+
+function focusConsole(device) {
+  const dock = document.getElementById('console-dock');
+  const scope = dockDeviceId === device.id ? dock : configContentEl;
+  const input = scope && scope.querySelector(`.console[data-dev="${device.id}"] .cmd-input`);
+  if (input) input.focus();
+}
+
+// ---- 大きいウィンドウ(ドック) ----
+
+function openDock(device) {
+  dockDeviceId = device.id;
+  const dock = document.getElementById('console-dock');
+  document.getElementById('dock-body').innerHTML = consoleBodyHtml(device, true);
+  document.getElementById('dock-title').textContent = `${device.name} - コマンドプロンプト`;
+  dock.classList.remove('hidden');
+  bindConsoleIn(dock, device);
+  renderConfigPanel();
+  focusConsole(device);
+}
+
+function closeDock() {
+  dockDeviceId = null;
+  document.getElementById('console-dock').classList.add('hidden');
+  document.getElementById('dock-body').innerHTML = '';
+  renderConfigPanel();
+}
+
+// app.js の render() から呼ばれる(機器の削除・名前変更に追従)
+function updateDock() {
+  if (!dockDeviceId) return;
+  const device = getDevice(dockDeviceId);
+  if (!device || !isHostDevice(device)) {
+    closeDock();
+    return;
+  }
+  document.getElementById('dock-title').textContent = `${device.name} - コマンドプロンプト`;
+}
+
+function initDock() {
+  const dock = document.getElementById('console-dock');
+  document.getElementById('dock-back').addEventListener('click', closeDock);
+  document.getElementById('dock-close').addEventListener('click', closeDock);
+  const handle = dock.querySelector('.dock-resize');
+  handle.addEventListener('mousedown', (e) => {
+    e.preventDefault();
+    const startY = e.clientY;
+    const startH = dock.getBoundingClientRect().height;
+    const onMove = (ev) => {
+      const h = Math.min(window.innerHeight * 0.85, Math.max(140, startH + (startY - ev.clientY)));
+      dock.style.height = `${h}px`;
+    };
+    const onUp = () => {
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+    };
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+  });
+}
+
+document.addEventListener('DOMContentLoaded', initDock);
+
+// ---- 出力の補助 ----
+
+function sleep(ms) {
+  return new Promise((r) => setTimeout(r, ms));
+}
+
+// 停止(Ctrl+C)されたら早めに抜ける sleep
+async function waitOrStop(cs, ms) {
+  const end = Date.now() + ms;
+  while (Date.now() < end) {
+    if (cs.stop) return true;
+    await sleep(Math.min(100, end - Date.now()));
+  }
+  return cs.stop;
+}
+
+async function printLines(device, items) {
+  const cs = getConsole(device);
+  for (const it of items) {
+    if (it.delay && (await waitOrStop(cs, it.delay))) return;
+    cs.lines.push(it.text);
+    if (cs.lines.length > 600) cs.lines.splice(0, cs.lines.length - 600);
+    paintConsole(device);
+  }
+}
+
+function say(device, ...texts) {
+  return printLines(device, texts.map((text) => ({ text })));
+}
+
+function pingLineDelay(text) {
+  const m = text.match(/時間 =(\d+)ms/);
+  if (m) return Math.min(1500, Math.max(300, Number(m[1])));
+  if (text.includes('時間 <1ms')) return 300;
+  if (text.includes('タイムアウト') || text.includes('転送に失敗')) return 900;
+  return 0;
+}
+
+function pingStats(ip, sent, rtts) {
+  const recv = rtts.length;
+  const lost = sent - recv;
+  const lines = [
+    '',
+    `${ip} の ping 統計:`,
+    `    パケット数: 送信 = ${sent}、受信 = ${recv}、損失 = ${lost} (${sent ? Math.round((lost / sent) * 100) : 0}% の損失)、`,
+  ];
+  if (recv > 0) {
+    const avg = Math.round(rtts.reduce((a, b) => a + b, 0) / recv);
+    lines.push('ラウンド トリップの概算時間 (ミリ秒):', `    最小 = ${Math.min(...rtts)}ms、最大 = ${Math.max(...rtts)}ms、平均 = ${avg}ms`);
+  }
+  return lines;
+}
+
+// 全角文字を2文字分として数えて右寄せする(列をそろえるため)
+function textWidth(s) {
+  let w = 0;
+  for (const ch of String(s)) w += /[\u0000-\u00ff\uff61-\uff9f]/.test(ch) ? 1 : 2;
+  return w;
+}
+
+function padW(s, width) {
+  return ' '.repeat(Math.max(1, width - textWidth(s))) + s;
+}
+
+function padEndW(s, width) {
+  return s + ' '.repeat(Math.max(1, width - textWidth(s)));
+}
+
+function dashedMac(mac) {
+  return String(mac).toLowerCase().replace(/:/g, '-');
+}
+
+function adapterName(device) {
+  return device.conn === 'wifi' ? 'Wi-Fi' : 'イーサネット';
+}
+
+// 通信した相手を覚えておく(arp -a に出すため)
+function markContact(device, ip) {
+  const cs = getConsole(device);
+  const p = device.ports[0];
+  if (window.NetLogic.sameSubnet(p.ip, p.mask, ip)) cs.seen.add(ip);
+  else if (device.gateway) cs.seen.add(device.gateway);
+}
+
+// 名前ならDNSで引く。{ ok, ip, label, message }
+function resolveTarget(device, target) {
+  if (window.NetLogic.isValidIp(target)) return { ok: true, ip: target, label: target, byName: false };
+  const r = window.NetLogic.nslookup(state.devices, state.connections, device.id, target);
+  if (!r.success) {
+    log(`❌ ${device.name}: ${target} の名前解決に失敗 — ${r.message}`);
+    animatePing(r.devicePath, false);
+    return { ok: false, message: r.message };
+  }
+  log(`🔎 名前解決: ${r.message}`);
+  const dns = window.NetLogic.hostDnsServer(device);
+  if (dns) markContact(device, dns);
+  return { ok: true, ip: r.ip, label: `${target} [${r.ip}]`, byName: true };
+}
+
+// ---- 各コマンド ----
+
+function ipconfigLines(device, all) {
+  const p = device.ports[0];
+  const wifi = device.conn === 'wifi';
+  const lines = ['', 'Windows IP 構成', ''];
+  if (all) {
+    lines.push(`   ホスト名. . . . . . . . . . . . . . .: ${device.name}`, '');
+  }
+  lines.push(wifi ? 'Wireless LAN adapter Wi-Fi:' : 'イーサネット アダプター イーサネット:', '');
+  const a = wifi ? window.NetLogic.wifiAssociate(state.devices, device) : null;
+  const linked = wifi ? a && a.ok : isPortConnected(device.id, p.id);
+  if (!linked) {
+    lines.push('   メディアの状態. . . . . . . . . . . .: メディアは接続されていません');
+    return lines;
+  }
+  if (all) {
+    lines.push(`   説明. . . . . . . . . . . . . . . . .: ${wifi ? 'Wi-Fi アダプター' : 'イーサネット アダプター'}`);
+    lines.push(`   物理アドレス. . . . . . . . . . . . .: ${dashedMac(device.mac).toUpperCase()}`);
+    lines.push(`   DHCP 有効 . . . . . . . . . . . . . .: ${device.ipMode === 'dhcp' ? 'はい' : 'いいえ'}`);
+  }
+  const auto = device.ipMode === 'dhcp' && !(device.dhcpInfo && device.dhcpInfo.ok) && !device.dhcpReleased;
+  lines.push(`   ${auto ? '自動構成 IPv4 アドレス. . . . . . . .' : 'IPv4 アドレス . . . . . . . . . . . .'}: ${p.ip || ''}`);
+  lines.push(`   サブネット マスク . . . . . . . . . .: ${p.mask || ''}`);
+  lines.push(`   デフォルト ゲートウェイ . . . . . . .: ${device.gateway || ''}`);
+  if (all) {
+    if (device.ipMode === 'dhcp' && device.dhcpInfo && device.dhcpInfo.ok) {
+      lines.push(`   DHCP サーバー . . . . . . . . . . . .: ${device.gateway}`);
+    }
+    lines.push(`   DNS サーバー. . . . . . . . . . . . .: ${window.NetLogic.hostDnsServer(device) || ''}`);
+  }
+  return lines;
+}
+
+function refreshAfterDhcpChange() {
+  renderDevices();
+  renderCables();
+  renderConfigPanel();
+  autoSave();
+}
+
+async function cmdIpconfig(device, args) {
+  const opt = (args[0] || '').toLowerCase();
+  refreshDhcp();
+  if (opt === '/release' || opt === '/renew') {
+    if (device.ipMode !== 'dhcp') {
+      await say(device, '', `アダプター ${adapterName(device)} で操作を実行中にエラーが発生しました: このアダプターでは DHCP が有効になっていません。`);
+      return;
+    }
+    if (opt === '/release') {
+      device.dhcpReleased = true;
+      refreshAfterDhcpChange();
+      log(`${device.name}: ipconfig /release — DHCPで借りていたIPアドレスを返しました(DHCP Release)`);
+      await printLines(device, ipconfigLines(device, false).map((text, i) => ({ text, delay: i === 0 ? 400 : 0 })));
+      return;
+    }
+    device.dhcpReleased = false;
+    refreshDhcp();
+    const info = device.dhcpInfo || {};
+    refreshAfterDhcpChange();
+    if (info.ok) {
+      log(`${device.name}: ipconfig /renew — ${info.server} から Discover→Offer→Request→Ack で ${device.ports[0].ip} を取得`);
+      await printLines(device, ipconfigLines(device, false).map((text, i) => ({ text, delay: i === 0 ? 1200 : 0 })));
+    } else {
+      log(`❌ ${device.name}: ipconfig /renew 失敗 — ${info.message || ''}`);
+      await printLines(device, [
+        { text: '', delay: 2500 },
+        { text: `アダプター ${adapterName(device)} の更新中にエラーが発生しました: DHCP サーバーに接続中にエラーが発生しました。要求がタイムアウトしました。` },
+        ...ipconfigLines(device, false).map((text) => ({ text })),
+      ]);
+    }
+    return;
+  }
+  await say(device, ...ipconfigLines(device, opt === '/all'));
+}
+
+async function cmdPing(device, args) {
+  const cs = getConsole(device);
+  let count = 4;
+  let forever = false;
+  let target = '';
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i].toLowerCase();
+    if (a === '-n' || a === '/n') count = Math.min(100, Math.max(1, Number(args[++i]) || 4));
+    else if (a === '-t' || a === '/t') forever = true;
+    else if (!a.startsWith('-') && !a.startsWith('/')) target = args[i];
+  }
+  if (!target) {
+    await say(device, '使い方: ping <IPアドレス|ホスト名> [-n 回数] [-t]');
+    return;
+  }
+  refreshDhcp();
+  const t = resolveTarget(device, target);
+  if (!t.ok) {
+    await printLines(device, [{ text: `ping 要求ではホスト ${target} が見つかりませんでした。ホスト名を確認してもう一度実行してください。`, delay: 800 }]);
+    return;
+  }
+  markContact(device, t.ip);
+  await say(device, '', `${t.label} に ping を送信しています 32 バイトのデータ:`);
+  log(`📡 ${device.name} → ping ${t.label}${forever ? ' -t (止めるまで続けます)' : ''}`);
+
+  const rtts = [];
+  let sent = 0;
+  let prevOk = null;
+  for (let i = 0; forever || i < count; i++) {
+    if (cs.stop) break;
+    refreshDhcp();
+    const r = window.NetLogic.pingIp(state.devices, state.connections, device.id, t.ip, 1);
+    if (prevOk !== r.success) showPingResult(r); // 結果が変わったときだけログに出す
+    else animatePing(r.devicePath, r.success);
+    prevOk = r.success;
+    const line = r.lines[1];
+    if (await waitOrStop(cs, pingLineDelay(line))) break;
+    sent++;
+    const m = line.match(/時間 [=<](\d+)ms/);
+    if (r.success && m) rtts.push(Number(m[1]));
+    cs.lines.push(line);
+    paintConsole(device);
+    if (forever && r.success && (await waitOrStop(cs, 700))) break;
+  }
+  const stats = pingStats(t.ip, sent, rtts);
+  if (cs.stop) stats.push('Control-C', '^C');
+  await say(device, ...stats);
+}
+
+function fmtHopTime(rtt) {
+  if (rtt <= 1) return '<1 ms'.padStart(7);
+  const v = Math.max(2, Math.round(rtt + Math.random() * 60 - 20));
+  return `${v} ms`.padStart(7);
+}
+
+async function cmdTracert(device, args) {
+  const cs = getConsole(device);
+  const target = args.find((a) => !a.startsWith('-') && !a.startsWith('/'));
+  if (!target) {
+    await say(device, '使い方: tracert <IPアドレス|ホスト名>');
+    return;
+  }
+  refreshDhcp();
+  const t = resolveTarget(device, target);
+  if (!t.ok) {
+    await printLines(device, [{ text: `ターゲット システム名 ${target} を解決できません。`, delay: 800 }]);
+    return;
+  }
+  markContact(device, t.ip);
+  const tr = window.NetLogic.traceRoute(state.devices, state.connections, device.id, t.ip);
+  await say(device, '', `${t.label} へのルートをトレースしています`, '経由するホップ数は最大 30 です:', '');
+  if (tr.problem) {
+    log(`❌ tracert: ${tr.message}`);
+    await say(device, '転送に失敗しました。一般エラーです。');
+    return;
+  }
+  log(`🧭 ${device.name} → tracert ${t.label}: ${tr.hops.map((h) => `${h.name}(${h.ip})`).join(' → ') || '(1ホップ目から応答なし)'}`);
+  if (!tr.success) log(`❌ ${tr.message}`);
+  animatePing(tr.devicePath, tr.success);
+
+  let n = 0;
+  for (const h of tr.hops) {
+    n++;
+    if (await waitOrStop(cs, Math.min(2000, Math.max(350, h.rtt * 3)))) break;
+    const name = h.dst && t.byName ? t.label : h.ip;
+    cs.lines.push(`  ${String(n).padStart(2)}  ${fmtHopTime(h.rtt)}  ${fmtHopTime(h.rtt)}  ${fmtHopTime(h.rtt)}  ${name}`);
+    paintConsole(device);
+  }
+  if (!tr.success && !cs.stop) {
+    for (let k = 0; k < 3; k++) {
+      n++;
+      if (await waitOrStop(cs, 1200)) break;
+      cs.lines.push(`  ${String(n).padStart(2)}      *        *        *     要求がタイムアウトしました。`);
+      paintConsole(device);
+    }
+    if (!cs.stop) cs.lines.push('  (この先も 30 ホップまでタイムアウトが続くため省略)');
+  }
+  await say(device, '', cs.stop ? '^C' : 'トレースを完了しました。');
+}
+
+async function cmdNslookup(device, args) {
+  const name = args[0];
+  if (!name) {
+    await say(device, '使い方: nslookup <ホスト名> [DNSサーバー]');
+    return;
+  }
+  refreshDhcp();
+  const r = window.NetLogic.nslookup(state.devices, state.connections, device.id, name, args[1]);
+  log(`${r.success ? '✅' : '❌'} nslookup ${name}: ${r.message}`);
+  animatePing(r.devicePath, r.success);
+  const dns = args[1] || window.NetLogic.hostDnsServer(device);
+  if (window.NetLogic.isValidIp(dns)) markContact(device, dns);
+  await printLines(device, r.lines.map((t, i) => ({ text: t, delay: i === 0 ? 700 : 0 })));
+}
+
+async function cmdArp(device, args) {
+  if (!args.some((a) => /^[-/][ag]$/i.test(a))) {
+    await say(device, '使い方: arp -a');
+    return;
+  }
+  refreshDhcp();
+  const p = device.ports[0];
+  const N = window.NetLogic;
+  if (!N.isValidIp(p.ip) || p.ip === '0.0.0.0' || !N.isValidIp(p.mask)) {
+    await say(device, 'ARP エントリが見つかりませんでした。');
+    return;
+  }
+  const cs = getConsole(device);
+  const neighbors = N.arpNeighbors(state.devices, state.connections, device.id)
+    .filter((x) => x.isGateway || cs.seen.has(x.ip));
+  const bcast = N.intToIp((N.ipToInt(p.ip) & N.ipToInt(p.mask)) | (~N.ipToInt(p.mask) >>> 0));
+  const row = (ip, mac, type) => `  ${padEndW(ip, 25)}${padEndW(mac, 22)}${type}`;
+  const lines = ['', `インターフェイス: ${p.ip} --- 0x5`, row('インターネット アドレス', '物理アドレス', '種類')];
+  neighbors.forEach((x) => lines.push(row(x.ip, dashedMac(x.mac), '動的')));
+  lines.push(row(bcast, 'ff-ff-ff-ff-ff-ff', '静的'));
+  lines.push(row('224.0.0.22', '01-00-5e-00-00-16', '静的'));
+  lines.push(row('224.0.0.251', '01-00-5e-00-00-fb', '静的'));
+  lines.push(row('255.255.255.255', 'ff-ff-ff-ff-ff-ff', '静的'));
+  if (neighbors.length === 0) lines.push('', '  ※ まだ誰とも通信していないので「動的」のエントリがありません(ping 等をすると増えます)');
+  await say(device, ...lines);
+}
+
+async function cmdRoute(device, args) {
+  const sub = (args[0] || '').toLowerCase();
+  if (sub !== 'print') {
+    await say(device, '使い方: route print');
+    return;
+  }
+  refreshDhcp();
+  const N = window.NetLogic;
+  const p = device.ports[0];
+  const sep = '='.repeat(75);
+  const col = (a, b, c, d, e) => `${padW(a, 17)}${padW(b, 17)}${padW(c, 17)}${padW(d, 16)}${padW(String(e), 11)}`;
+  const lines = [
+    sep,
+    'インターフェイス一覧',
+    `  5...${dashedMac(device.mac).replace(/-/g, ' ')} ......${device.conn === 'wifi' ? 'Wi-Fi アダプター' : 'イーサネット アダプター'}`,
+    '  1...........................Software Loopback Interface 1',
+    sep,
+    '',
+    'IPv4 ルート テーブル',
+    sep,
+    'アクティブ ルート:',
+    col('ネットワーク宛先', 'ネットマスク', 'ゲートウェイ', 'インターフェイス', 'メトリック'),
+  ];
+  const valid = N.isValidIp(p.ip) && p.ip !== '0.0.0.0' && N.isValidIp(p.mask);
+  if (valid && N.isValidIp(device.gateway)) lines.push(col('0.0.0.0', '0.0.0.0', device.gateway, p.ip, 25));
+  lines.push(col('127.0.0.0', '255.0.0.0', 'リンク上', '127.0.0.1', 331));
+  lines.push(col('127.0.0.1', '255.255.255.255', 'リンク上', '127.0.0.1', 331));
+  if (valid) {
+    const net = N.intToIp(N.ipToInt(p.ip) & N.ipToInt(p.mask));
+    const bcast = N.intToIp((N.ipToInt(p.ip) & N.ipToInt(p.mask)) | (~N.ipToInt(p.mask) >>> 0));
+    lines.push(col(net, p.mask, 'リンク上', p.ip, 281));
+    lines.push(col(p.ip, '255.255.255.255', 'リンク上', p.ip, 281));
+    lines.push(col(bcast, '255.255.255.255', 'リンク上', p.ip, 281));
+  }
+  lines.push(sep);
+  if (!valid || !N.isValidIp(device.gateway)) {
+    lines.push('', '※ デフォルトゲートウェイが無いので、別のセグメントへは送れません(0.0.0.0 のルートがありません)');
+  }
+  await say(device, ...lines);
+}
+
+function wifiAuthLabel(ws3) {
+  return ws3.ws3.wifi.security === 'wpa2' ? ['WPA2-パーソナル', 'CCMP'] : ['オープン', 'なし'];
+}
+
+async function cmdNetsh(device, args) {
+  const a = args.map((x) => x.toLowerCase());
+  if (a[0] !== 'wlan' || a[1] !== 'show' || !['interfaces', 'interface', 'networks', 'network'].includes(a[2])) {
+    await say(device, '使い方: netsh wlan show interfaces  /  netsh wlan show networks [mode=bssid]');
+    return;
+  }
+  const N = window.NetLogic;
+  if (a[2].startsWith('network')) {
+    const bssid = a.includes('mode=bssid');
+    const aps = state.devices.filter((d) => d.type === 'ws3' && d.ws3.wifi.enabled);
+    const lines = ['', 'インターフェイス名 : Wi-Fi', `現在 ${aps.length} 個のネットワークが見えています。`];
+    aps.forEach((ap, i) => {
+      const [auth, enc] = wifiAuthLabel(ap);
+      lines.push('', `SSID ${i + 1} : ${ap.ws3.wifi.broadcast ? ap.ws3.wifi.ssid : ''}`);
+      lines.push('    ネットワークの種類      : インフラストラクチャ', `    認証                    : ${auth}`, `    暗号化                  : ${enc}`);
+      if (bssid) {
+        lines.push(`    BSSID 1                 : ${N.ifaceMac(ap.id, 'wlan')}`);
+        lines.push('         シグナル           : 88%', '         無線の種類         : 802.11n', '         バンド             : 5 GHz');
+        lines.push(`         チャネル           : ${N.wifiChannel(ap)}`);
+      }
+    });
+    if (aps.some((ap) => !ap.ws3.wifi.broadcast)) lines.push('', '※ SSIDが空欄のものは「SSIDを通知しない(ステルス)」設定のWS3です。接続するにはSSIDを手入力します');
+    await say(device, ...lines);
+    return;
+  }
+  if (device.conn !== 'wifi') {
+    await say(device, '', '※ この機器はWi-Fiを使用していません(接続方法が「有線」)。設定パネルで Wi-Fi に切り替えられます');
+    return;
+  }
+  const assoc = N.wifiAssociate(state.devices, device);
+  const lines = ['', 'システムに 1 インターフェイスがあります:', ''];
+  lines.push('    名前                   : Wi-Fi', '    説明                   : Wi-Fi アダプター');
+  lines.push(`    物理アドレス           : ${device.mac}`);
+  if (!assoc || !assoc.ok) {
+    lines.push('    状態                   : 切断されました');
+    if (assoc) lines.push(`    (理由: ${assoc.message})`);
+    await say(device, ...lines);
+    return;
+  }
+  const ap = assoc.ws3;
+  const [auth, enc] = wifiAuthLabel(ap);
+  const speed = ap.ws3.wifi.width === '40' ? 150 : 72;
+  lines.push(
+    '    状態                   : 接続されました',
+    `    SSID                   : ${ap.ws3.wifi.ssid}`,
+    `    BSSID                  : ${N.ifaceMac(ap.id, 'wlan')}`,
+    '    ネットワークの種類     : インフラストラクチャ',
+    '    無線の種類             : 802.11n',
+    `    認証                   : ${auth}`,
+    `    暗号                   : ${enc}`,
+    '    接続モード             : プロファイル',
+    '    バンド                 : 5 GHz',
+    `    チャネル               : ${N.wifiChannel(ap)}${ap.ws3.wifi.channel === '0' ? ' (WS3側は「自動」)' : ''}`,
+    `    受信速度 (Mbps)        : ${speed}`,
+    `    送信速度 (Mbps)        : ${speed}`,
+    '    シグナル               : 88%',
+    `    プロファイル           : ${ap.ws3.wifi.ssid}`,
+  );
+  await say(device, ...lines);
+}
+
+async function cmdTestNetConnection(device, args) {
+  let target = '';
+  let port = 0;
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i].toLowerCase();
+    if (a === '-port' || a === '-p') port = Number(args[++i]) || 0;
+    else if (a === '-commontcpport') port = COMMON_TCP_PORTS[(args[++i] || '').toUpperCase()] || 0;
+    else if (a === '-computername') target = args[++i] || '';
+    else if (a.startsWith('-')) { /* -InformationLevel など他のオプションは無視 */ }
+    else if (!target) target = args[i];
+  }
+  if (!target) {
+    await say(device, '使い方: Test-NetConnection <IPアドレス|ホスト名> -Port <番号>   (例: tnc 8.8.8.8 -Port 443)');
+    return;
+  }
+  if (port && (port < 1 || port > 65535)) {
+    await say(device, 'ポート番号は 1〜65535 で指定してください');
+    return;
+  }
+  refreshDhcp();
+  const t = resolveTarget(device, target);
+  if (!t.ok) {
+    await printLines(device, [{ text: `警告: Name resolution of ${target} failed`, delay: 800 }]);
+    return;
+  }
+  markContact(device, t.ip);
+  const head = [`ComputerName     : ${target}`, `RemoteAddress    : ${t.ip}`];
+  const src = `SourceAddress    : ${device.ports[0].ip}`;
+  const ifname = `InterfaceAlias   : ${adapterName(device)}`;
+
+  if (!port) {
+    const r = window.NetLogic.pingIp(state.devices, state.connections, device.id, t.ip, 1);
+    showPingResult(r);
+    const m = r.lines[1].match(/時間 [=<](\d+)ms/);
+    const lines = [];
+    if (!r.success) lines.push(`警告: Ping to ${t.ip} failed with status: TimedOut`, '');
+    lines.push(...head, ifname, src, `PingSucceeded    : ${r.success ? 'True' : 'False'}`);
+    if (r.success && m) lines.push(`PingReplyDetails (RTT) : ${m[1]} ms`);
+    await printLines(device, lines.map((text, i) => ({ text, delay: i === 0 ? 900 : 0 })));
+    return;
+  }
+
+  const r = window.NetLogic.tcpTest(state.devices, state.connections, device.id, t.ip, port);
+  log(`${r.success ? '✅' : '❌'} TCP/${port} 接続確認 ${t.label}: ${r.message}`);
+  animatePing(r.devicePath, r.success);
+  const lines = [];
+  if (!r.success) {
+    lines.push(`警告: TCP connect to (${t.ip} : ${port}) failed`);
+    if (!r.pingOk) lines.push(`警告: Ping to ${t.ip} failed with status: TimedOut`);
+    lines.push('');
+  }
+  lines.push(...head, `RemotePort       : ${port}`, ifname, src);
+  if (!r.success) lines.push(`PingSucceeded    : ${r.pingOk ? 'True' : 'False'}`);
+  lines.push(`TcpTestSucceeded : ${r.success ? 'True' : 'False'}`);
+  await printLines(device, lines.map((text, i) => ({ text, delay: i === 0 ? (r.success ? 900 : 2000) : 0 })));
+}
+
+async function cmdGetmac(device) {
+  const linked = device.conn === 'wifi'
+    ? (window.NetLogic.wifiAssociate(state.devices, device) || {}).ok
+    : isPortConnected(device.id, device.ports[0].id);
+  await say(
+    device,
+    '',
+    '物理アドレス        トランスポート名',
+    '=================== ==========================================================',
+    `${dashedMac(device.mac).toUpperCase().padEnd(20)}${linked ? `\\Device\\Tcpip_{${adapterName(device)}}` : 'メディアは接続されていません'}`,
+  );
+}
+
+async function runCommand(device, raw) {
+  const cs = getConsole(device);
+  if (cs.busy) return;
+  const line = raw.trim();
+  cs.lines.push(`C:\\>${line}`);
+  if (!line) {
+    paintConsole(device);
+    return;
+  }
+  cs.history.push(line);
+  cs.histIdx = cs.history.length;
+  const [cmd, ...args] = line.split(/\s+/);
+  cs.busy = true;
+  cs.stop = false;
+  paintConsole(device);
+  try {
+    switch (cmd.toLowerCase()) {
+      case 'help':
+      case '?':
+        await say(device, ...HELP_LINES);
+        break;
+      case 'cls':
+        cs.lines = [];
+        break;
+      case 'ipconfig':
+        await cmdIpconfig(device, args);
+        break;
+      case 'ping':
+        await cmdPing(device, args);
+        break;
+      case 'tracert':
+      case 'traceroute':
+        await cmdTracert(device, args);
+        break;
+      case 'nslookup':
+        await cmdNslookup(device, args);
+        break;
+      case 'arp':
+        await cmdArp(device, args);
+        break;
+      case 'route':
+        await cmdRoute(device, args);
+        break;
+      case 'netstat':
+        if (args.some((a) => a.toLowerCase() === '-r')) await cmdRoute(device, ['print']);
+        else await say(device, '使い方: netstat -r');
+        break;
+      case 'netsh':
+        await cmdNetsh(device, args);
+        break;
+      case 'test-netconnection':
+      case 'tnc':
+        await cmdTestNetConnection(device, args);
+        break;
+      case 'getmac':
+        await cmdGetmac(device);
+        break;
+      case 'hostname':
+        await say(device, device.name);
+        break;
+      case 'ver':
+        await say(device, '', 'NetSim コマンドプロンプト [Version 1.2] (Windows のコマンドを真似たシミュレーション)');
+        break;
+      case 'exit':
+        if (dockDeviceId === device.id) closeDock();
+        break;
+      default:
+        await say(
+          device,
+          `'${cmd}' は、内部コマンドまたは外部コマンド、`,
+          '操作可能なプログラムまたはバッチ ファイルとして認識されていません。(help でコマンド一覧)',
+        );
+    }
+  } finally {
+    if (cs.lines.length) cs.lines.push('');
+    cs.busy = false;
+    cs.stop = false;
+    paintConsole(device);
+    focusConsole(device);
+  }
+}

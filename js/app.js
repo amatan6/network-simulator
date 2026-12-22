@@ -37,7 +37,7 @@ const DEVICE_TYPES = {
 
 const SAMPLE_WS3_SSID = 'WS3-SAMPLE';
 const SAMPLE_WS3_PASS = 'sample-pass1';
-const consoleState = {}; // 機器ID -> { lines, history, histIdx, busy } (コマンドプロンプトの表示内容。保存はしない)
+// コマンドプロンプトは js/console.js
 
 let state = { devices: [], connections: [] };
 let mode = 'select'; // select | connect | ping | delete
@@ -516,6 +516,7 @@ function render() {
   renderDevices();
   renderCables();
   renderConfigPanel();
+  updateDock();
 }
 
 // DHCPの機器にWS3からアドレスを割り当て直す(構成が変わるたびに呼ぶ)
@@ -713,6 +714,7 @@ function renderConfigPanel() {
   } else if (device.type === 'satellite') {
     html += '<h4>衛星回線</h4>';
     html += `<label>往復遅延(RTT, ミリ秒)${pathInput(device, 'sat.rttMs', '600', { num: true, check: 'rtt' })}</label>`;
+    html += `<label>地上局ゲートウェイのIP(tracert の2ホップ目に出る)${pathInput(device, 'sat.groundIp', '100.64.0.1', { ip: true })}</label>`;
     html += '<p class="cfg-note">静止軌道の衛星は 地上→衛星→地上 で約36,000km×2を往復するため、ping の応答時間が数百ms〜1秒近くになります。'
       + '左下の●(端末側)をWS3のアンテナへ、右の●(地上局側)をインターネットへつなぎます。</p>';
   } else if (device.type === 'internet') {
@@ -893,6 +895,8 @@ function renderHostConfig(device) {
     html += `<label>DNSサーバー${pathInput(device, 'dns', '例: 192.168.0.1 (WS3) や 8.8.8.8', { ip: true })}</label>`;
   }
   html += `<p class="cfg-note">MACアドレス: ${escapeHtml(device.mac)}</p>`;
+  html += `<label>待ち受けポート(TCP)${pathInput(device, 'openPorts', '例: 80,443 (空欄=なし)')}</label>`;
+  html += '<p class="cfg-note">他の機器から Test-NetConnection -Port で確かめるときの、開いているポートです。</p>';
   html += renderConsole(device);
   return html;
 }
@@ -1022,11 +1026,12 @@ function bindWs3Events(device) {
 
 function renderInternetConfig(device) {
   let html = '<h4>インターネット上のホスト(pingの応答先)</h4>';
-  html += '<table class="cfg-table"><thead><tr><th>IPアドレス</th><th>名前</th><th>DNS</th><th></th></tr></thead><tbody>';
+  html += '<table class="cfg-table"><thead><tr><th>IPアドレス</th><th>名前</th><th>TCPポート</th><th>DNS</th><th></th></tr></thead><tbody>';
   device.inet.hosts.forEach((h, i) => {
     html += `<tr>
       <td>${pathInput(device, `inet.hosts.${i}.ip`, '8.8.8.8', { ip: true, rerender: true })}</td>
       <td>${pathInput(device, `inet.hosts.${i}.name`, 'dns.google')}</td>
+      <td>${pathInput(device, `inet.hosts.${i}.ports`, '80,443')}</td>
       <td><input type="checkbox" data-path="inet.hosts.${i}.dns" title="DNSサーバーとして応答する"${h.dns ? ' checked' : ''}></td>
       <td><button class="inet-host-delete row-delete" data-idx="${i}">×</button></td>
     </tr>`;
@@ -1043,14 +1048,14 @@ function renderInternetConfig(device) {
     </tr>`;
   });
   html += '</tbody></table><button id="inet-rec-add" class="add-btn">+ レコードを追加</button>';
-  html += '<p class="cfg-note">ping は「ホスト」に登録したIPアドレスにだけ応答が返ります。nslookup は「DNS」にチェックしたホストが、DNSレコードを使って答えます。左の●を衛星の地上局側につなぎます。</p>';
+  html += '<p class="cfg-note">ping は「ホスト」に登録したIPアドレスにだけ応答が返ります。nslookup は「DNS」にチェックしたホストが、DNSレコードを使って答えます。TCPポートは Test-NetConnection -Port でつながるポートです。左の●を衛星の地上局側につなぎます。</p>';
   return html;
 }
 
 function bindInternetEvents(device) {
   const inet = device.inet;
   document.getElementById('inet-host-add').addEventListener('click', () => {
-    inet.hosts.push({ ip: '', name: '', dns: false });
+    inet.hosts.push({ ip: '', name: '', dns: false, ports: '80,443' });
     afterConfigChange(true);
   });
   document.getElementById('inet-rec-add').addEventListener('click', () => {
@@ -1069,216 +1074,6 @@ function bindInternetEvents(device) {
       afterConfigChange(true);
     });
   });
-}
-
-// ---- コマンドプロンプト(ping / nslookup / ipconfig) ----
-
-function getConsole(device) {
-  if (!consoleState[device.id]) {
-    consoleState[device.id] = {
-      lines: ['コマンドプロンプト(シミュレーション)  help でコマンド一覧', ''],
-      history: [],
-      histIdx: 0,
-      busy: false,
-    };
-  }
-  return consoleState[device.id];
-}
-
-function renderConsole(device) {
-  const quick = ['ping 8.8.8.8', 'nslookup www.google.com', 'ipconfig /all'];
-  return `<h4>コマンドプロンプト</h4>
-    <pre id="cmd-out" class="cmd-out"></pre>
-    <div class="cmd-line"><span>C:\\&gt;</span><input id="cmd-input" autocomplete="off" spellcheck="false" placeholder="ping 8.8.8.8"></div>
-    <div class="cmd-quick">${quick.map((c) => `<button class="cmd-quick-btn" data-cmd="${c}">${c}</button>`).join('')}</div>`;
-}
-
-function paintConsole(device) {
-  if (selectedDeviceId !== device.id) return;
-  const out = document.getElementById('cmd-out');
-  const input = document.getElementById('cmd-input');
-  if (!out || !input) return;
-  const cs = getConsole(device);
-  out.textContent = cs.lines.join('\n');
-  out.scrollTop = out.scrollHeight;
-  input.disabled = cs.busy;
-}
-
-function bindConsole(device) {
-  const input = document.getElementById('cmd-input');
-  const cs = getConsole(device);
-  paintConsole(device);
-  input.addEventListener('keydown', (e) => {
-    if (e.key === 'Enter') {
-      const cmd = input.value;
-      input.value = '';
-      runCommand(device, cmd);
-    } else if (e.key === 'ArrowUp' && cs.history.length) {
-      cs.histIdx = Math.max(0, cs.histIdx - 1);
-      input.value = cs.history[cs.histIdx];
-      e.preventDefault();
-    } else if (e.key === 'ArrowDown' && cs.history.length) {
-      cs.histIdx = Math.min(cs.history.length, cs.histIdx + 1);
-      input.value = cs.history[cs.histIdx] || '';
-      e.preventDefault();
-    }
-  });
-  configContentEl.querySelectorAll('.cmd-quick-btn').forEach((btn) => {
-    btn.addEventListener('click', () => runCommand(device, btn.dataset.cmd));
-  });
-}
-
-function sleep(ms) {
-  return new Promise((r) => setTimeout(r, ms));
-}
-
-// lines: [{ text, delay }] を順番に表示する(pingの応答が1行ずつ返ってくる感じを出す)
-async function printLines(device, items) {
-  const cs = getConsole(device);
-  for (const it of items) {
-    if (it.delay) await sleep(it.delay);
-    cs.lines.push(it.text);
-    if (cs.lines.length > 400) cs.lines.splice(0, cs.lines.length - 400);
-    paintConsole(device);
-  }
-}
-
-function pingLineDelay(text) {
-  const m = text.match(/時間 =(\d+)ms/);
-  if (m) return Math.min(1500, Math.max(300, Number(m[1])));
-  if (text.includes('時間 <1ms')) return 300;
-  if (text.includes('タイムアウト') || text.includes('転送に失敗')) return 900;
-  return 0;
-}
-
-const HELP_LINES = [
-  '使えるコマンド:',
-  '  ping <IPアドレス|ホスト名> [-n 回数]   疎通確認 (例: ping 8.8.8.8 / ping dns.google)',
-  '  nslookup <ホスト名> [DNSサーバー]      名前解決 (例: nslookup www.google.com)',
-  '  ipconfig [/all]                       IPアドレスの確認',
-  '  cls                                   画面をクリア',
-];
-
-function ipconfigLines(device, all) {
-  const p = device.ports[0];
-  const wifi = device.conn === 'wifi';
-  const lines = ['', 'Windows IP 構成', '', wifi ? 'Wireless LAN adapter Wi-Fi:' : 'イーサネット アダプター イーサネット:', ''];
-  const a = wifi ? window.NetLogic.wifiAssociate(state.devices, device) : null;
-  const linked = wifi ? a && a.ok : isPortConnected(device.id, p.id);
-  if (!linked) {
-    lines.push('   メディアの状態. . . . . . . . . . . .: メディアは接続されていません');
-    return lines;
-  }
-  if (all) {
-    lines.push(`   説明. . . . . . . . . . . . . . . . .: ${wifi ? 'Wi-Fi アダプター' : 'イーサネット アダプター'}`);
-    lines.push(`   物理アドレス. . . . . . . . . . . . .: ${device.mac.toUpperCase().replace(/:/g, '-')}`);
-    lines.push(`   DHCP 有効 . . . . . . . . . . . . . .: ${device.ipMode === 'dhcp' ? 'はい' : 'いいえ'}`);
-  }
-  const auto = device.ipMode === 'dhcp' && !(device.dhcpInfo && device.dhcpInfo.ok);
-  lines.push(`   ${auto ? '自動構成 IPv4 アドレス. . . . . . . .' : 'IPv4 アドレス . . . . . . . . . . . .'}: ${p.ip || ''}`);
-  lines.push(`   サブネット マスク . . . . . . . . . .: ${p.mask || ''}`);
-  lines.push(`   デフォルト ゲートウェイ . . . . . . .: ${device.gateway || ''}`);
-  if (all) {
-    if (device.ipMode === 'dhcp' && device.dhcpInfo && device.dhcpInfo.ok) {
-      lines.push(`   DHCP サーバー . . . . . . . . . . . .: ${device.gateway}`);
-    }
-    lines.push(`   DNS サーバー. . . . . . . . . . . . .: ${window.NetLogic.hostDnsServer(device) || ''}`);
-  }
-  return lines;
-}
-
-async function cmdPing(device, args) {
-  let count = 4;
-  let target = '';
-  for (let i = 0; i < args.length; i++) {
-    const a = args[i].toLowerCase();
-    if (a === '-n' || a === '/n') count = Math.min(10, Math.max(1, Number(args[++i]) || 4));
-    else if (!a.startsWith('-') && !a.startsWith('/')) target = args[i];
-  }
-  if (!target) {
-    await printLines(device, [{ text: '使い方: ping <IPアドレス|ホスト名> [-n 回数]' }]);
-    return;
-  }
-  refreshDhcp();
-  let ip = target;
-  let label = target;
-  if (!window.NetLogic.isValidIp(target)) {
-    const r = window.NetLogic.nslookup(state.devices, state.connections, device.id, target);
-    if (!r.success) {
-      log(`❌ ${device.name}: ${target} の名前解決に失敗 — ${r.message}`);
-      animatePing(r.devicePath, false);
-      await printLines(device, [{ text: `ping 要求ではホスト ${target} が見つかりませんでした。ホスト名を確認してもう一度実行してください。`, delay: 800 }]);
-      return;
-    }
-    log(`🔎 名前解決: ${r.message}`);
-    ip = r.ip;
-    label = `${target} [${ip}]`;
-  }
-  const result = runPingIp(device.id, ip, count);
-  const lines = result.lines.slice();
-  lines[0] = `${label} に ping を送信しています 32 バイトのデータ:`;
-  await printLines(device, lines.map((t) => ({ text: t, delay: pingLineDelay(t) })));
-}
-
-async function cmdNslookup(device, args) {
-  const name = args[0];
-  if (!name) {
-    await printLines(device, [{ text: '使い方: nslookup <ホスト名> [DNSサーバー]' }]);
-    return;
-  }
-  refreshDhcp();
-  const r = window.NetLogic.nslookup(state.devices, state.connections, device.id, name, args[1]);
-  log(`${r.success ? '✅' : '❌'} nslookup ${name}: ${r.message}`);
-  animatePing(r.devicePath, r.success);
-  await printLines(device, r.lines.map((t, i) => ({ text: t, delay: i === 0 ? 700 : 0 })));
-}
-
-async function runCommand(device, raw) {
-  const cs = getConsole(device);
-  if (cs.busy) return;
-  const line = raw.trim();
-  cs.lines.push(`C:\\>${line}`);
-  if (!line) {
-    paintConsole(device);
-    return;
-  }
-  cs.history.push(line);
-  cs.histIdx = cs.history.length;
-  const [cmd, ...args] = line.split(/\s+/);
-  cs.busy = true;
-  paintConsole(device);
-  try {
-    switch (cmd.toLowerCase()) {
-      case 'help':
-      case '?':
-        await printLines(device, HELP_LINES.map((text) => ({ text })));
-        break;
-      case 'cls':
-        cs.lines = [];
-        break;
-      case 'ipconfig':
-        refreshDhcp();
-        await printLines(device, ipconfigLines(device, args.some((a) => a.toLowerCase() === '/all')).map((text) => ({ text })));
-        break;
-      case 'ping':
-        await cmdPing(device, args);
-        break;
-      case 'nslookup':
-        await cmdNslookup(device, args);
-        break;
-      default:
-        await printLines(device, [
-          { text: `'${cmd}' は、内部コマンドまたは外部コマンド、` },
-          { text: '操作可能なプログラムまたはバッチ ファイルとして認識されていません。(help でコマンド一覧)' },
-        ]);
-    }
-  } finally {
-    if (cs.lines.length) cs.lines.push('');
-    cs.busy = false;
-    paintConsole(device);
-    const input = document.getElementById('cmd-input');
-    if (input && selectedDeviceId === device.id) input.focus();
-  }
 }
 
 function vlanOptions(device, current) {

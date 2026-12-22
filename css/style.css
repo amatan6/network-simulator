@@ -778,53 +778,162 @@ body[data-mode="delete"] .port-dot:hover {
 
 .mac-hints { display: flex; flex-wrap: wrap; gap: 4px; margin-bottom: 8px; }
 
-.cmd-out {
+/* ---- コマンドプロンプト ---- */
+.console {
   background: #0c0c0c;
-  color: #e5e7eb;
-  font-family: Consolas, "MS Gothic", monospace;
+  border-radius: 6px;
+  overflow: hidden;
+  margin-bottom: 6px;
+}
+
+.cmd-bar {
+  display: flex;
+  gap: 4px;
+  padding: 4px 6px;
+  background: #1f2937;
+}
+
+.cmd-bar button {
   font-size: 11px;
-  line-height: 1.45;
-  height: 220px;
+  padding: 2px 8px;
+  border: 1px solid #4b5563;
+  border-radius: 4px;
+  background: #374151;
+  color: #e5e7eb;
+  cursor: pointer;
+}
+
+.cmd-bar button:hover:not(:disabled) { background: #4b5563; }
+.cmd-bar .cmd-stop:not(:disabled) { background: #b91c1c; border-color: #dc2626; color: #fff; }
+.cmd-bar button:disabled { opacity: 0.4; cursor: default; }
+
+/* 折り返さずに横スクロール(ipconfig などの列がそろう) */
+.cmd-out {
+  color: #d1d5db;
+  font-family: "BIZ UDGothic", "MS Gothic", "Osaka-Mono", "Noto Sans Mono CJK JP", monospace;
+  font-size: 12px;
+  line-height: 1.5;
+  height: 240px;
   overflow: auto;
   margin: 0;
   padding: 6px 8px;
-  border-radius: 6px 6px 0 0;
-  white-space: pre-wrap;
-  word-break: break-all;
+  white-space: pre;
+  tab-size: 4;
 }
+
+.cmd-out .c-prompt { color: #4ade80; }
+.cmd-out .c-err { color: #f87171; }
+.cmd-out .c-ok { color: #f9fafb; font-weight: 600; }
 
 .cmd-line {
   display: flex;
   align-items: center;
-  background: #0c0c0c;
-  border-radius: 0 0 6px 6px;
-  padding: 0 8px 6px;
+  padding: 2px 8px 6px;
   font-family: Consolas, monospace;
   font-size: 12px;
-  color: #e5e7eb;
+  color: #4ade80;
+  border-top: 1px solid #1f2937;
 }
 
-#config-content .cmd-line input {
-  margin: 0 0 0 2px;
+#config-content .cmd-line input,
+.console-dock .cmd-line input {
+  flex: 1;
+  margin: 0 0 0 4px;
   background: transparent;
   color: #fff;
   border: none;
   outline: none;
   font-family: Consolas, monospace;
   font-size: 12px;
-  padding: 2px;
+  padding: 3px 2px;
 }
 
-.cmd-quick { display: flex; flex-wrap: wrap; gap: 4px; margin: 6px 0 10px; }
+.console.busy .cmd-prompt { opacity: 0.4; }
+
+.cmd-quick {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding: 6px;
+  background: #111827;
+}
 
 .cmd-quick-btn {
   font-size: 11px;
   font-family: Consolas, monospace;
   padding: 2px 6px;
-  border: 1px solid var(--border);
+  border: 1px solid #374151;
   border-radius: 4px;
-  background: #f9fafb;
+  background: #1f2937;
+  color: #d1d5db;
   cursor: pointer;
 }
 
-.cmd-quick-btn:hover { background: #e5e7eb; }
+.cmd-quick-btn:hover { background: #374151; color: #fff; }
+
+/* 画面下の大きいウィンドウ */
+.console-dock {
+  flex-shrink: 0;
+  height: 340px;
+  display: flex;
+  flex-direction: column;
+  background: #0c0c0c;
+  border-top: 2px solid #2563eb;
+  position: relative;
+}
+
+.console-dock.hidden { display: none; }
+
+.dock-resize {
+  position: absolute;
+  top: -5px;
+  left: 0;
+  right: 0;
+  height: 8px;
+  cursor: ns-resize;
+  z-index: 2;
+}
+
+.dock-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 4px 10px;
+  background: #111827;
+  color: #e5e7eb;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.dock-actions { display: flex; gap: 6px; }
+
+.dock-actions button {
+  font-size: 11px;
+  padding: 2px 8px;
+  border: 1px solid #4b5563;
+  border-radius: 4px;
+  background: #374151;
+  color: #e5e7eb;
+  cursor: pointer;
+}
+
+.dock-body { flex: 1; min-height: 0; display: flex; }
+
+.console.docked {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  border-radius: 0;
+  margin: 0;
+  min-width: 0;
+}
+
+.console.docked .cmd-out {
+  flex: 1;
+  height: auto;
+  font-size: 13px;
+  padding: 8px 12px;
+}
+
+.console.docked .cmd-line,
+.console.docked .cmd-line input { font-size: 13px; }

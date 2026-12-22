@@ -106,10 +106,13 @@ function defaultWs3() {
 
 function defaultInternet() {
   return {
+    // ports: TCPで待ち受けているポート(Test-NetConnection 用)
     hosts: [
-      { ip: '8.8.8.8', name: 'dns.google', dns: true },
-      { ip: '8.8.4.4', name: 'dns.google', dns: true },
-      { ip: '1.1.1.1', name: 'one.one.one.one', dns: true },
+      { ip: '8.8.8.8', name: 'dns.google', dns: true, ports: '53,443,853' },
+      { ip: '8.8.4.4', name: 'dns.google', dns: true, ports: '53,443,853' },
+      { ip: '1.1.1.1', name: 'one.one.one.one', dns: true, ports: '53,443,853' },
+      { ip: '142.250.196.100', name: 'www.google.com', dns: false, ports: '80,443' },
+      { ip: '203.138.75.4', name: 'www.docomo.ne.jp', dns: false, ports: '80,443' },
     ],
     records: [
       { name: 'dns.google', ip: '8.8.8.8' },
@@ -142,6 +145,8 @@ function normalizeDevice(device) {
     if (device.ipMode !== 'dhcp') device.ipMode = 'static';
     if (typeof device.dns !== 'string') device.dns = '';
     if (!device.mac) device.mac = macFromId(device.id);
+    if (typeof device.openPorts !== 'string') device.openPorts = device.type === 'server' ? '80,443' : '';
+    device.dhcpReleased = Boolean(device.dhcpReleased);
   }
   if (device.type === 'ws3') {
     const d = defaultWs3();
@@ -156,10 +161,14 @@ function normalizeDevice(device) {
     });
   }
   if (device.type === 'satellite') {
-    device.sat = Object.assign({ rttMs: 600 }, device.sat);
+    // groundIp: 地上局(キャリア側ゲートウェイ)のIP。tracert の2ホップ目に出る(共用アドレス 100.64.0.0/10 を例に使う)
+    device.sat = Object.assign({ rttMs: 600, groundIp: '100.64.0.1' }, device.sat);
   }
   if (device.type === 'internet') {
     device.inet = Object.assign(defaultInternet(), device.inet);
+    device.inet.hosts.forEach((h) => {
+      if (typeof h.ports !== 'string') h.ports = h.dns ? '53,443,853' : '80,443';
+    });
   }
   return device;
 }
@@ -544,6 +553,15 @@ function applyDhcp(devices, connections) {
     const port = host.ports[0];
     let server = null;
 
+    // ipconfig /release 済み(/renew するまでアドレスなし)
+    if (host.dhcpReleased) {
+      port.ip = '0.0.0.0';
+      port.mask = '0.0.0.0';
+      host.gateway = '';
+      host.dhcpInfo = { ok: false, released: true, message: 'ipconfig /release でIPアドレスを解放しています(ipconfig /renew で取り直します)' };
+      return;
+    }
+
     if (host.conn === 'wifi') {
       const a = net.assoc.get(host.id);
       if (a && a.ok) server = { ws3: a.ws3, scope: 'wlan', label: `${a.ws3.name} Wi-Fi` };
@@ -663,10 +681,12 @@ function routeFromRouter(net, router, dstIf, visitedRouterIds, depth) {
       const newVisited = new Set(visitedRouterIds);
       newVisited.add(nextRouter.id);
       const result = routeFromRouter(net, nextRouter, dstIf, newVisited, depth + 1);
+      // 経由したルーター(tracert用)
+      const hops = [{ ip: nh.ip, deviceId: nh.deviceId }, ...(result.hops || [])];
       if (result.success) {
-        return { success: true, portPath: joinPaths(pathToNh, result.portPath) };
+        return { success: true, portPath: joinPaths(pathToNh, result.portPath), hops };
       }
-      lastFailure = { success: false, portPath: joinPaths(pathToNh, result.portPath), message: result.message };
+      lastFailure = { success: false, portPath: joinPaths(pathToNh, result.portPath), message: result.message, hops };
     }
   }
   return lastFailure;
@@ -680,6 +700,7 @@ function hostSetupProblem(net, src) {
     if (!a || !a.ok) return a ? a.message : `${src.name} がWi-Fiに接続されていません`;
   }
   if (src.ipMode === 'dhcp' && (!src.dhcpInfo || !src.dhcpInfo.ok)) {
+    if (src.dhcpInfo && src.dhcpInfo.released) return `${src.name}: ${src.dhcpInfo.message}`;
     return `${src.name} はDHCPでIPアドレスを取得できていません(${srcIf.ip} は自動構成アドレス): ${src.dhcpInfo ? src.dhcpInfo.message : ''}`;
   }
   if (!isValidIp(srcIf.ip)) return `${src.name} にIPアドレスが設定されていません`;
@@ -732,10 +753,11 @@ function oneWay(net, src, dstIf) {
   if (!gw.success) return { success: false, portPath: gw.portPath, message: `${dstIf.ip} は別セグメントです。${gw.message}` };
 
   const result = routeFromRouter(net, gw.gwDevice, dstIf, new Set([gw.gwDevice.id]), 0);
+  const hops = [{ ip: gw.gwIf.ip, deviceId: gw.gwDevice.id }, ...(result.hops || [])];
   if (result.success) {
-    return { success: true, portPath: joinPaths(gw.portPath, result.portPath), via: gw.gwDevice.name };
+    return { success: true, portPath: joinPaths(gw.portPath, result.portPath), via: gw.gwDevice.name, hops };
   }
-  return { success: false, portPath: joinPaths(gw.portPath, result.portPath), message: result.message };
+  return { success: false, portPath: joinPaths(gw.portPath, result.portPath), message: result.message, hops };
 }
 
 /**
@@ -1161,8 +1183,178 @@ function ws3Status(devices, connections, ws3) {
   return { uplink: up, wifiClients: clients };
 }
 
+// ---- コマンドプロンプト用の追加ロジック ----
+
+// ルーター/WS3のインターフェースのMAC(arp -a・netsh の BSSID 表示用)
+function ifaceMac(deviceId, portId) {
+  return macFromId(`${deviceId}/${portId}`);
+}
+
+// WS3のWi-Fiチャネル(「自動」のときは機器ごとに W56 の 100〜140ch から決まった値を使う)
+function wifiChannel(ws3) {
+  const ch = Number(ws3.ws3.wifi.channel);
+  if (ch) return ch;
+  const b = parseInt(macFromId(ws3.id).slice(-2), 16);
+  return 100 + 4 * (b % 11);
+}
+
+// "53,443,8000-8010" -> Set
+function parsePortList(text) {
+  const set = new Set();
+  String(text || '').split(',').forEach((part) => {
+    const m = part.trim().match(/^(\d+)(?:\s*-\s*(\d+))?$/);
+    if (!m) return;
+    const a = Number(m[1]);
+    const b = m[2] ? Number(m[2]) : a;
+    for (let p = a; p <= Math.min(b, 65535) && p - a < 2000; p++) set.add(p);
+  });
+  return set;
+}
+
+/**
+ * tracert: 経由するルーター(ホップ)を順に返す
+ * @returns { success, message, problem, hops: [{ ip, name, rtt, dst }], devicePath, portPath, replyPortPath }
+ *   success=false のときは hops の後ろがタイムアウトになる
+ */
+function traceRoute(devices, connections, srcDeviceId, dstIp) {
+  const src = findDevice(devices, srcDeviceId);
+  const net = makeNet(devices, connections);
+  const problem = hostSetupProblem(net, src);
+  if (problem) {
+    return { success: false, problem: true, message: problem, hops: [], devicePath: [src.id], portPath: [portKey(src.id, src.ports[0].id)] };
+  }
+  const ping = pingIp(devices, connections, srcDeviceId, dstIp, 1);
+  const hops = [];
+  const ifs = findInterfacesByIp(net, dstIp);
+  if (ifs.length > 0) {
+    const dIf = ifs[0];
+    const dDev = net.deviceMap.get(dIf.deviceId);
+    if (dDev.id !== src.id) {
+      const f = oneWay(net, src, dIf);
+      (f.hops || []).filter((h) => h.deviceId !== dDev.id).forEach((h) => {
+        hops.push({ ip: h.ip, name: net.deviceMap.get(h.deviceId).name, rtt: 1 });
+      });
+    }
+    if (ping.success) hops.push({ ip: dstIp, name: dDev.name, rtt: 1, dst: true });
+  } else {
+    const gw = hostToGateway(net, src);
+    if (gw.success) hops.push({ ip: gw.gwIf.ip, name: gw.gwDevice.name, rtt: 1 });
+    const out = hostToInternet(net, src, dstIp, 'ICMP', 0);
+    if (out.success) {
+      const r = Number(out.sat.sat.rttMs) || 600;
+      hops.push({ ip: out.sat.sat.groundIp || '100.64.0.1', name: `${out.sat.name}の地上局`, rtt: r, sat: true });
+      const host = findInternetHost(out.inet, dstIp);
+      if (ping.success && host) hops.push({ ip: dstIp, name: host.name, rtt: r + 30, sat: true, dst: true });
+    }
+  }
+  return {
+    success: ping.success,
+    message: ping.message,
+    hops,
+    devicePath: ping.devicePath,
+    portPath: ping.portPath,
+    replyPortPath: ping.replyPortPath,
+  };
+}
+
+/**
+ * TCPのポートにつながるか (Test-NetConnection -Port)
+ * WS3のファイアウォールはインターネット(APN)側への通信にだけ効く
+ * @returns { success, pingOk, message, devicePath, portPath, replyPortPath, srcIp }
+ */
+function tcpTest(devices, connections, srcDeviceId, dstIp, port) {
+  const src = findDevice(devices, srcDeviceId);
+  const net = makeNet(devices, connections);
+  const srcIp = src.ports[0].ip;
+  const problem = hostSetupProblem(net, src);
+  if (problem) return { success: false, pingOk: false, message: problem, devicePath: [src.id], srcIp };
+
+  const ping = pingIp(devices, connections, srcDeviceId, dstIp, 1);
+  const ifs = findInterfacesByIp(net, dstIp);
+  if (ifs.length > 0) {
+    const dDev = net.deviceMap.get(ifs[0].deviceId);
+    if (!ping.success) {
+      return { success: false, pingOk: false, message: `${dstIp} へ届きません: ${ping.message}`, devicePath: ping.devicePath, portPath: ping.portPath, srcIp };
+    }
+    let open = new Set();
+    let what = '';
+    if (isHost(dDev)) open = parsePortList(dDev.openPorts);
+    if (dDev.type === 'ws3') {
+      open = new Set([53, 80]);
+      what = '(WS3はDNS中継の53番と、設定画面の80番で待ち受け)';
+    }
+    const ok = open.has(port);
+    return {
+      success: ok,
+      pingOk: true,
+      message: ok
+        ? `${dDev.name}(${dstIp}) の TCP/${port} に接続できました${what}`
+        : `${dDev.name}(${dstIp}) は TCP/${port} で待ち受けていません(接続を拒否)${what || (isHost(dDev) ? '。待ち受けポートは機器の設定で変えられます' : '')}`,
+      devicePath: ping.devicePath,
+      portPath: ping.portPath,
+      replyPortPath: ping.replyPortPath,
+      srcIp,
+    };
+  }
+
+  const out = hostToInternet(net, src, dstIp, 'TCP', port);
+  if (!out.success) {
+    return { success: false, pingOk: ping.success, message: out.message, devicePath: pathToDeviceIds(out.portPath), portPath: out.portPath, srcIp };
+  }
+  const host = findInternetHost(out.inet, dstIp);
+  if (!host) {
+    return { success: false, pingOk: false, message: `${dstIp} はインターネット側に登録されていないため応答がありません`, devicePath: pathToDeviceIds(out.portPath), portPath: out.portPath, srcIp };
+  }
+  const ok = parsePortList(host.ports).has(port);
+  return {
+    success: ok,
+    pingOk: ping.success,
+    message: ok
+      ? `${dstIp}(${host.name}) の TCP/${port} に ${out.ws3.name} → ${out.sat.name} 経由で接続できました`
+      : `${dstIp}(${host.name}) は TCP/${port} で待ち受けていません(接続を拒否)`,
+    devicePath: pathToDeviceIds(joinPaths(out.portPath, reversePath(out.portPath))),
+    portPath: out.portPath,
+    replyPortPath: reversePath(out.portPath),
+    srcIp,
+  };
+}
+
+/**
+ * 同じセグメントにいて、L2でつながっている相手(arp -a 用)
+ * @returns [{ ip, mac, deviceId, isGateway }]
+ */
+function arpNeighbors(devices, connections, srcDeviceId) {
+  const src = findDevice(devices, srcDeviceId);
+  const net = makeNet(devices, connections);
+  const srcIf = hostIface(src);
+  if (!isValidIp(srcIf.ip) || !isValidIp(srcIf.mask) || srcIf.ip === '0.0.0.0') return [];
+  const startKey = portKey(src.id, srcIf.portId);
+  const list = [];
+  devices.forEach((d) => {
+    if (d.id === src.id) return;
+    const ifaces = isHost(d) ? (isValidIp(d.ports[0].ip) ? [hostIface(d)] : []) : l3Interfaces(d);
+    ifaces.forEach((i) => {
+      if (!sameSubnet(srcIf.ip, srcIf.mask, i.ip)) return;
+      if (!l2Search(net, startKey, null, ifaceTarget(i))) return;
+      list.push({
+        ip: i.ip,
+        mac: isHost(d) ? d.mac : ifaceMac(d.id, i.portId),
+        deviceId: d.id,
+        isGateway: i.ip === src.gateway,
+      });
+    });
+  });
+  return list;
+}
+
 // グローバル公開 (type="module" を使わないため)
 window.NetLogic = {
+  ifaceMac,
+  wifiChannel,
+  traceRoute,
+  tcpTest,
+  arpNeighbors,
+  intToIp,
   isValidIp,
   ipToInt,
   sameSubnet,
