@@ -762,6 +762,7 @@ function renderConfigPanel() {
     html += '</tbody></table>';
     html += '<button id="cfg-add-route">+ ルートを追加</button>';
     html += renderOspfSummary(device);
+    html += renderAclNatSummary(device);
     html += renderConsole(device);
   } else if (device.type === 'switch') {
     ensureMirror(device);
@@ -1266,6 +1267,48 @@ function renderOspfSummary(device) {
     ? `<p class="cfg-note">ネイバー: ${info.neighbors.map((n) => `${escapeHtml(n.name)}(${n.rid}, ${n.ifName}, FULL/${n.role})`).join('、')}</p>`
     : '<p class="cfg-note">ネイバー: なし</p>';
   info.issues.forEach((t) => { html += `<p class="cfg-note warn">⚠ ${escapeHtml(t)}</p>`; });
+  return html;
+}
+
+// ACL と NAT の状態(設定は CLI で行う)
+function renderAclNatSummary(device) {
+  const N = window.NetLogic;
+  let html = '<h4>ACL / NAT</h4>';
+  const acls = N.aclSummary(device);
+  const ifs = [];
+  device.ports.forEach((p) => {
+    ifs.push([p.name, p]);
+    device.subinterfaces.filter((x) => x.parentPort === p.id).forEach((x) => ifs.push([`${p.name}.${N.subifNum(x)}`, x]));
+  });
+  const used = ifs.filter(([, x]) => x.aclIn || x.aclOut || x.nat);
+  const nat = device.nat;
+  const natUsed = nat.statics.length || nat.rules.length || nat.pools.length;
+  if (!acls.length && !used.length && !natUsed) {
+    return `${html}<p class="cfg-note">未設定。CLI で <code>access-list 1 permit 192.168.1.0 0.0.0.255</code> → インターフェースで <code>ip access-group 1 out</code>、NAT は <code>ip nat inside</code> / <code>ip nat outside</code> → <code>ip nat inside source list 1 interface g0/1 overload</code> のように設定します。</p>`;
+  }
+  acls.forEach((a) => {
+    html += `<p class="cfg-note"><b>${a.type === 'standard' ? '標準' : '拡張'}ACL ${escapeHtml(a.name)}</b></p><ul class="ospf-list">`;
+    a.lines.forEach((t) => { html += `<li>${escapeHtml(t)}</li>`; });
+    html += '<li class="muted">(最後に 暗黙の deny any)</li></ul>';
+  });
+  if (used.length) {
+    html += '<ul class="ospf-list">';
+    used.forEach(([name, x]) => {
+      const parts = [];
+      if (x.aclIn) parts.push(`ACL ${escapeHtml(x.aclIn)} in`);
+      if (x.aclOut) parts.push(`ACL ${escapeHtml(x.aclOut)} out`);
+      if (x.nat) parts.push(`NAT ${x.nat}`);
+      html += `<li>${escapeHtml(name)}: ${parts.join(' / ')}</li>`;
+    });
+    html += '</ul>';
+  }
+  if (natUsed) {
+    html += '<ul class="ospf-list">';
+    nat.statics.forEach((st) => { html += `<li>静的NAT ${escapeHtml(st.local)} ⇔ ${escapeHtml(st.global)}</li>`; });
+    nat.rules.forEach((r) => { html += `<li>ACL ${escapeHtml(r.acl)} → ${r.iface ? escapeHtml(r.iface) : `プール ${escapeHtml(r.pool)}`}${r.overload ? ' overload(PAT)' : ''}</li>`; });
+    nat.pools.forEach((pl) => { html += `<li>プール ${escapeHtml(pl.name)}: ${escapeHtml(pl.start)}〜${escapeHtml(pl.end)}</li>`; });
+    html += '</ul>';
+  }
   return html;
 }
 

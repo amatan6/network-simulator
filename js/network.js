@@ -141,6 +141,10 @@ function normalizeDevice(device) {
   if (device.type === 'router') {
     if (!Array.isArray(device.subinterfaces)) device.subinterfaces = [];
     if (!Array.isArray(device.staticRoutes)) device.staticRoutes = [];
+    // ACL: [{ name, type: standard|extended, named, entries: [{ seq, action, proto, src, dst, ... }] }]
+    if (!Array.isArray(device.acls)) device.acls = [];
+    // NAT: 静的(statics)・プール(pools)・動的のルール(rules)。inside/outside はインターフェースの nat に入る
+    device.nat = Object.assign({ statics: [], pools: [], rules: [] }, device.nat);
   }
   if (device.type === 'router' || device.type === 'switch') {
     // IOS CLI の設定(enable secret・ip domain-lookup・保存したstartup-config)
@@ -672,8 +676,468 @@ function hostDnsServer(host) {
  * ルーター(またはWS3)から宛先インターフェースまでの経路を探す(自分自身 → 直接接続 → 静的ルート(最長一致))
  * @returns { success, portPath, message }
  */
-function routeFromRouter(net, router, dstIf, visitedRouterIds, depth) {
+// ---- ACL(アクセスリスト)と NAT ----
+// パケットの情報は net.pkt に入れて運ぶ: { proto: icmp|tcp|udp|ospf, src, dst, srcPort, dstPort, icmpType, reply }
+// ルーターは「受け取るとき(in)」と「送り出すとき(out)」に ACL を見る。NAT は inside → outside へ出るときに送信元を変える
+
+const ACL_PORT_NAMES = { www: 80, http: 80, domain: 53, telnet: 23, ftp: 21, 'ftp-data': 20, smtp: 25, pop3: 110, ssh: 22, https: 443, tftp: 69, snmp: 161, ntp: 123, bootps: 67, bootpc: 68 };
+const ACL_PORT_LABELS = { 80: 'www', 53: 'domain', 23: 'telnet', 21: 'ftp', 20: 'ftp-data', 25: 'smtp', 110: 'pop3', 69: 'tftp', 161: 'snmp', 123: 'ntp', 67: 'bootps', 68: 'bootpc' };
+const ACL_ICMP_TYPES = ['echo', 'echo-reply', 'unreachable', 'time-exceeded'];
+const ACL_PROTOS = ['ip', 'icmp', 'tcp', 'udp', 'ospf'];
+const ACL_ANY = { ip: '0.0.0.0', wc: '255.255.255.255' };
+
+// 番号から ACL の種類(1-99/1300-1999 = standard、100-199/2000-2699 = extended)。番号でなければ null
+function aclTypeOfNumber(name) {
+  if (!/^\d+$/.test(String(name))) return null;
+  const n = Number(name);
+  if ((n >= 1 && n <= 99) || (n >= 1300 && n <= 1999)) return 'standard';
+  if ((n >= 100 && n <= 199) || (n >= 2000 && n <= 2699)) return 'extended';
+  return null;
+}
+
+function findAcl(device, name) {
+  return (device.acls || []).find((a) => a.name === String(name));
+}
+
+function aclPortNumber(word) {
+  const w = String(word || '').toLowerCase();
+  if (/^\d+$/.test(w)) {
+    const n = Number(w);
+    return n >= 0 && n <= 65535 ? n : null;
+  }
+  return ACL_PORT_NAMES[w] != null ? ACL_PORT_NAMES[w] : null;
+}
+
+// words[i] からアドレス(any / host A / A W)を読む。standard はワイルドカード省略可(= host)
+function aclParseAddr(words, i, standard) {
+  const w = (words[i] || '').toLowerCase();
+  if (w === 'any') return { addr: { ...ACL_ANY }, next: i + 1 };
+  if (w === 'host') {
+    if (!isValidIp(words[i + 1])) return { bad: i + 1 };
+    return { addr: { ip: words[i + 1], wc: '0.0.0.0' }, next: i + 2 };
+  }
+  if (!isValidIp(words[i])) return { bad: i };
+  if (isValidIp(words[i + 1])) {
+    // IOS と同じく、ワイルドカードで「見ない」ビットは 0 にそろえる(192.168.1.5 0.0.0.255 → 192.168.1.0)
+    const ip = intToIp((ipToInt(words[i]) & ~ipToInt(words[i + 1])) >>> 0);
+    return { addr: { ip, wc: words[i + 1] }, next: i + 2 };
+  }
+  if (standard) return { addr: { ip: words[i], wc: '0.0.0.0' }, next: i + 1 };
+  return { bad: i + 1 };
+}
+
+function aclParsePort(words, i) {
+  const op = (words[i] || '').toLowerCase();
+  if (!['eq', 'neq', 'gt', 'lt', 'range'].includes(op)) return { port: null, next: i };
+  const a = aclPortNumber(words[i + 1]);
+  if (a == null) return { bad: i + 1 };
+  if (op !== 'range') return { port: { op, a }, next: i + 2 };
+  const b = aclPortNumber(words[i + 2]);
+  if (b == null || b < a) return { bad: i + 2 };
+  return { port: { op, a, b }, next: i + 3 };
+}
+
+/**
+ * ACL の1行(permit/deny の後ろ)を読む
+ * @returns { entry } または { bad: おかしい単語の位置 } / { incomplete: true }
+ */
+function parseAclEntry(type, words) {
+  if (!words.length) return { incomplete: true };
+  const e = {};
+  let i = 0;
+  if (type === 'extended') {
+    const p = words[0].toLowerCase();
+    if (!ACL_PROTOS.includes(p)) return { bad: 0 };
+    e.proto = p;
+    i = 1;
+  }
+  if (i >= words.length) return { incomplete: true };
+  const s = aclParseAddr(words, i, type === 'standard');
+  if (s.bad != null) return words[s.bad] == null ? { incomplete: true } : { bad: s.bad };
+  e.src = s.addr;
+  i = s.next;
+  if (type === 'extended') {
+    if (e.proto === 'tcp' || e.proto === 'udp') {
+      const sp = aclParsePort(words, i);
+      if (sp.bad != null) return words[sp.bad] == null ? { incomplete: true } : { bad: sp.bad };
+      e.srcPort = sp.port;
+      i = sp.next;
+    }
+    if (i >= words.length) return { incomplete: true };
+    const d = aclParseAddr(words, i, false);
+    if (d.bad != null) return words[d.bad] == null ? { incomplete: true } : { bad: d.bad };
+    e.dst = d.addr;
+    i = d.next;
+    if (e.proto === 'tcp' || e.proto === 'udp') {
+      const dp = aclParsePort(words, i);
+      if (dp.bad != null) return words[dp.bad] == null ? { incomplete: true } : { bad: dp.bad };
+      e.dstPort = dp.port;
+      i = dp.next;
+    }
+  }
+  while (i < words.length) {
+    const w = words[i].toLowerCase();
+    if (w === 'log') e.log = true;
+    else if (w === 'established' && e.proto === 'tcp') e.established = true;
+    else if (e.proto === 'icmp' && !e.icmpType && ACL_ICMP_TYPES.includes(w)) e.icmpType = w;
+    else return { bad: i };
+    i++;
+  }
+  return { entry: e };
+}
+
+function aclAddrText(a, style) {
+  if (a.wc === '255.255.255.255') return 'any';
+  if (a.wc === '0.0.0.0') return style === 'show-std' ? a.ip : `host ${a.ip}`;
+  return style === 'show-std' ? `${a.ip}, wildcard bits ${a.wc}` : `${a.ip} ${a.wc}`;
+}
+
+function aclPortText(p) {
+  if (!p) return '';
+  const n = (x) => (ACL_PORT_LABELS[x] || String(x));
+  return p.op === 'range' ? ` range ${n(p.a)} ${n(p.b)}` : ` ${p.op} ${n(p.a)}`;
+}
+
+// 1行を IOS の書式に。style: cfg(running-config) / show(show access-lists)
+function aclEntryText(acl, e, style) {
+  if (e.action === 'remark') return `remark ${e.remark || ''}`;
+  let t = `${e.action} `;
+  if (acl.type === 'standard') {
+    t += aclAddrText(e.src, style === 'show' ? 'show-std' : 'cfg');
+  } else {
+    t += `${e.proto} ${aclAddrText(e.src)}${aclPortText(e.srcPort)} ${aclAddrText(e.dst)}${aclPortText(e.dstPort)}`;
+    if (e.icmpType) t += ` ${e.icmpType}`;
+    if (e.established) t += ' established';
+  }
+  if (e.log) t += ' log';
+  return t;
+}
+
+function aclPortMatch(p, n) {
+  if (!p) return true;
+  if (n == null) return false;
+  if (p.op === 'eq') return n === p.a;
+  if (p.op === 'neq') return n !== p.a;
+  if (p.op === 'gt') return n > p.a;
+  if (p.op === 'lt') return n < p.a;
+  return n >= p.a && n <= p.b;
+}
+
+function aclEntryMatch(acl, e, pkt) {
+  if (e.action === 'remark') return false;
+  if (!wildcardMatch(pkt.src, e.src.ip, e.src.wc)) return false;
+  if (acl.type === 'standard') return true;
+  if (e.proto !== 'ip' && e.proto !== pkt.proto) return false;
+  if (!wildcardMatch(pkt.dst, e.dst.ip, e.dst.wc)) return false;
+  if (e.proto === 'tcp' || e.proto === 'udp') {
+    if (!aclPortMatch(e.srcPort, pkt.srcPort) || !aclPortMatch(e.dstPort, pkt.dstPort)) return false;
+    if (e.established && !pkt.reply) return false;
+  }
+  if (e.proto === 'icmp' && e.icmpType && e.icmpType !== pkt.icmpType) return false;
+  return true;
+}
+
+/**
+ * ACL でパケットを判定する(上から順に見て、最初に当たった行で決まる。どれにも当たらなければ暗黙の deny)
+ * 無い ACL を指定しているときは、IOS と同じく全部許可
+ * @returns { permit, entry, acl, implicit, missing }
+ */
+function aclEvaluate(device, name, pkt) {
+  const acl = findAcl(device, name);
+  if (!acl) return { permit: true, missing: true };
+  for (const e of acl.entries) {
+    if (aclEntryMatch(acl, e, pkt)) return { permit: e.action === 'permit', entry: e, acl };
+  }
+  return { permit: false, implicit: true, acl };
+}
+
+// ACL の行ごとの「matches」の数(show access-lists 用。画面を開いている間だけ覚える)
+const aclHitCounts = new Map();
+
+function aclHitKey(deviceId, name, seq) {
+  return `${deviceId}|${name}|${seq}`;
+}
+
+function aclMatches(deviceId, name) {
+  const res = {};
+  aclHitCounts.forEach((v, k) => {
+    const [d, n, s] = k.split('|');
+    if (d === deviceId && n === String(name)) res[s] = v;
+  });
+  return res;
+}
+
+function clearAclMatches(deviceId) {
+  if (!deviceId) {
+    aclHitCounts.clear();
+    return;
+  }
+  [...aclHitCounts.keys()].filter((k) => k.startsWith(`${deviceId}|`)).forEach((k) => aclHitCounts.delete(k));
+}
+
+// インターフェース(ポート/サブインターフェース)の設定データ。ACL と NAT の設定はここに入る
+function ifConfigOf(device, portId, tag) {
+  if (!device || device.type !== 'router') return null;
+  if (tag == null) return device.ports.find((p) => p.id === portId) || null;
+  return (device.subinterfaces || []).find((s) => s.parentPort === portId && s.vlan === tag) || null;
+}
+
+function pktText(pkt) {
+  if (pkt.proto === 'icmp') return `ICMP ${pkt.icmpType || ''} ${pkt.src} → ${pkt.dst}`;
+  if (pkt.proto === 'tcp' || pkt.proto === 'udp') return `${pkt.proto.toUpperCase()} ${pkt.src}:${pkt.srcPort} → ${pkt.dst}:${pkt.dstPort}`;
+  return `${pkt.proto} ${pkt.src} → ${pkt.dst}`;
+}
+
+// インターフェースの ACL でパケットを判定。拒否なら失敗の結果を返す(許可なら null)
+// replyIf: unreachable を返すインターフェース(送信元側。out で止めたときは受け取ったインターフェース)
+function aclGate(net, router, iface, dir, replyIf) {
+  const cfg = ifConfigOf(router, iface.portId, iface.tag);
+  const name = cfg && (dir === 'in' ? cfg.aclIn : cfg.aclOut);
+  if (!name || !net.pkt) return null;
+  const v = aclEvaluate(router, name, net.pkt);
+  if (v.missing) return null;
+  const key = aclHitKey(router.id, name, v.entry ? v.entry.seq : 'implicit');
+  aclHitCounts.set(key, (aclHitCounts.get(key) || 0) + 1);
+  if (v.permit) return null;
+  const ifName = iface.ifName || iface.label;
+  const why = v.entry
+    ? `${v.entry.seq} ${aclEntryText(v.acl, v.entry, 'cfg')} に当たりました`
+    : 'どの行にも当たらず、最後の「暗黙の deny any」で止まりました';
+  return {
+    success: false,
+    aclDenied: true,
+    unreachFrom: (replyIf || iface).realIp || (replyIf || iface).ip,
+    portPath: [portKey(router.id, iface.portId)],
+    message: `${router.name} ${ifName} の ACL ${name}(${dir === 'in' ? '入ってくる向き in' : '出ていく向き out'})で拒否されました(${pktText(net.pkt)})。${why}`,
+  };
+}
+
+// ---- NAT ----
+
+// 変換表(show ip nat translations 用。画面を開いている間だけ覚える)。ルーターID -> [エントリ]
+const natTables = new Map();
+
+function natTable(routerId) {
+  if (!natTables.has(routerId)) natTables.set(routerId, []);
+  return natTables.get(routerId);
+}
+
+function natPoolAddrs(pool) {
+  if (!isValidIp(pool.start) || !isValidIp(pool.end)) return [];
+  const a = ipToInt(pool.start);
+  const b = ipToInt(pool.end);
+  const list = [];
+  for (let n = a; n <= b && list.length < 1024; n++) list.push(intToIp(n));
+  return list;
+}
+
+function natIfRole(router, iface) {
+  const cfg = ifConfigOf(router, iface.portId, iface.tag);
+  return cfg ? cfg.nat || '' : '';
+}
+
+// 今の設定でまだ使える変換か(設定を変えた後の古いエントリを隠す)
+function natEntryValid(router, e) {
+  const nat = router.nat || {};
+  if (e.type === 'static') return (nat.statics || []).some((s) => s.local === e.local && s.global === e.global);
+  if ((nat.pools || []).some((p) => natPoolAddrs(p).includes(e.global))) return true;
+  return l3Interfaces(router).some((i) => i.ip === e.global && (nat.rules || []).some((r) => r.iface === i.ifName));
+}
+
+function natTranslations(devices, routerId) {
+  const r = findDevice(devices, routerId);
+  if (!r || r.type !== 'router') return [];
+  const list = natTable(r.id).filter((e) => natEntryValid(r, e));
+  natTables.set(r.id, list);
+  const statics = ((r.nat && r.nat.statics) || []).map((s) => ({ type: 'static', proto: null, local: s.local, global: s.global }));
+  return [...list, ...statics];
+}
+
+function clearNatTranslations(routerId) {
+  if (routerId) natTables.delete(routerId);
+  else natTables.clear();
+}
+
+// inside → outside へ出るパケットの変換先(送信元アドレス)を決める
+function natLookup(router, local, pkt) {
+  const nat = router.nat || {};
+  const st = (nat.statics || []).find((s) => s.local === local);
+  if (st) return { global: st.global, type: 'static', how: '静的NAT' };
+  for (const rule of nat.rules || []) {
+    if (!findAcl(router, rule.acl)) continue;
+    if (!aclEvaluate(router, rule.acl, { ...pkt, src: local }).permit) continue;
+    if (rule.iface) {
+      const ifx = l3Interfaces(router).find((i) => i.ifName === rule.iface);
+      if (!ifx) return { error: `${router.name}: NAT の変換先 ${rule.iface} に IP アドレスが無い(または shutdown)ため変換できません` };
+      return { global: ifx.ip, type: 'pat', how: `PAT(${rule.iface} のアドレスを共有)` };
+    }
+    const pool = (nat.pools || []).find((p) => p.name === rule.pool);
+    if (!pool) return { error: `${router.name}: NAT プール ${rule.pool} がありません(ip nat pool で作ります)` };
+    const addrs = natPoolAddrs(pool);
+    if (!addrs.length) return { error: `${router.name}: NAT プール ${pool.name} のアドレス範囲が正しくありません` };
+    if (rule.overload) return { global: addrs[0], type: 'pat', how: `PAT(プール ${pool.name} を共有)` };
+    const table = natTable(router.id).filter((e) => natEntryValid(router, e));
+    const mine = table.find((e) => e.type === 'dynamic' && e.local === local && addrs.includes(e.global));
+    if (mine) return { global: mine.global, type: 'dynamic', how: `動的NAT(プール ${pool.name})` };
+    const used = new Set([...table.filter((e) => e.type === 'dynamic').map((e) => e.global), ...(nat.statics || []).map((s) => s.global)]);
+    const free = addrs.find((a) => !used.has(a));
+    if (!free) {
+      return { error: `${router.name}: NAT プール ${pool.name} のアドレス(${addrs.length}個)を使い切っているため変換できません。overload(PAT)にするか、clear ip nat translation * で空けます` };
+    }
+    return { global: free, type: 'dynamic', how: `動的NAT(プール ${pool.name})` };
+  }
+  return {};
+}
+
+function natRecord(router, m, local, pkt) {
+  const table = natTable(router.id);
+  if (m.type === 'dynamic' && !table.some((e) => e.type === 'dynamic' && !e.proto && e.local === local)) {
+    table.push({ type: 'dynamic', proto: null, local, global: m.global });
+  }
+  const localPort = pkt.proto === 'icmp' ? 1 : pkt.srcPort;
+  const same = (e) => e.proto === pkt.proto && e.local === local && e.localPort === localPort && e.outside === pkt.dst;
+  const old = table.findIndex(same);
+  if (old >= 0) table.splice(old, 1);
+  let globalPort = localPort;
+  while (m.type === 'pat' && table.some((e) => e.proto === pkt.proto && e.global === m.global && e.globalPort === globalPort && e.local !== local)) globalPort++;
+  table.push({ type: m.type, proto: pkt.proto, local, localPort, global: m.global, globalPort, outside: pkt.dst, outsidePort: pkt.proto === 'icmp' ? 1 : pkt.dstPort });
+  if (table.length > 300) table.splice(0, table.length - 300);
+}
+
+// inside のインターフェースから入って outside へ出るパケットの送信元を変える。失敗なら結果を返す
+function natOutbound(net, router, inIf, outIf) {
+  const pkt = net.pkt;
+  if (!pkt || !router.nat) return null;
+  if (natIfRole(router, inIf) !== 'inside' || natIfRole(router, outIf) !== 'outside') return null;
+  const local = pkt.src;
+  const m = natLookup(router, local, pkt);
+  if (m.error) return { success: false, portPath: [portKey(router.id, outIf.portId)], message: m.error };
+  if (!m.global) return null;
+  natRecord(router, m, local, pkt);
+  pkt.src = m.global;
+  const prev = net.natReturn;
+  let localIf = null;
+  if (prev && prev.ip === local) localIf = prev;
+  else if (net.srcIf && net.srcIf.ip === local) localIf = net.srcIf;
+  else localIf = findInterfacesByIp(net, local)[0] || null;
+  net.natReturn = {
+    deviceId: router.id,
+    portId: outIf.portId,
+    tag: outIf.tag,
+    ip: m.global,
+    mask: outIf.mask,
+    ifName: outIf.ifName,
+    realIp: outIf.ip,
+    label: `${router.name} NAT(${m.global})`,
+    nat: { local, localIf },
+  };
+  if (net.natNotes) net.natNotes.push(`${router.name} で ${local} → ${m.global} に変換(${m.how})`);
+  return null;
+}
+
+// 外から NAT の変換後アドレス(静的NAT・動的NATで割り当て中)宛てに来たときの宛先
+function natDestination(net, ip) {
+  for (const r of net.devices) {
+    if (r.type !== 'router' || !r.nat) continue;
+    let local = null;
+    const st = (r.nat.statics || []).find((s) => s.global === ip);
+    if (st) local = st.local;
+    else {
+      const e = natTable(r.id).find((x) => x.type === 'dynamic' && !x.proto && x.global === ip && natEntryValid(r, x));
+      if (e) local = e.local;
+    }
+    if (!local) continue;
+    const outIf = l3Interfaces(r).find((i) => isValidIp(i.mask) && natIfRole(r, i) === 'outside');
+    if (!outIf) continue;
+    const localIf = findInterfacesByIp(net, local)[0] || null;
+    return {
+      iface: { deviceId: r.id, portId: outIf.portId, tag: outIf.tag, ip, mask: outIf.mask, ifName: outIf.ifName, realIp: outIf.ip, label: `${r.name} NAT(${ip})`, nat: { local, localIf } },
+      dev: localIf ? net.deviceMap.get(localIf.deviceId) : null,
+      router: r,
+      local,
+    };
+  }
+  return null;
+}
+
+// 宛先IPのインターフェース(トポロジー内の機器 → NAT の変換後アドレス の順に探す)
+function resolveDestination(net, ip) {
+  const ifs = findInterfacesByIp(net, ip);
+  if (ifs.length) return { iface: ifs[0], dev: net.deviceMap.get(ifs[0].deviceId) };
+  const n = natDestination(net, ip);
+  if (n) return { iface: n.iface, dev: n.dev, nat: n };
+  return null;
+}
+
+// 転送するパケットが出ていくとき(NAT → 出口の ACL の順)。自分が出すパケットは対象外
+function egressGate(net, router, inIf, outIf) {
+  if (!net.pkt || !inIf) return null;
+  return natOutbound(net, router, inIf, outIf) || aclGate(net, router, outIf, 'out', inIf);
+}
+
+// 宛先インターフェースに着いた。NAT の変換後アドレスなら、そのルーターで元に戻して先へ進む
+function arriveAt(net, dstIf, path, visited, depth) {
+  if (!dstIf.nat) return { success: true, portPath: path };
+  const owner = net.deviceMap.get(dstIf.deviceId);
+  const v = new Set(visited);
+  v.add(owner.id);
+  const r = routeFromRouter(net, owner, dstIf, v, depth + 1, dstIf);
+  return { ...r, portPath: joinPaths(path, r.portPath), hops: [{ ip: dstIf.realIp || dstIf.ip, deviceId: owner.id }, ...(r.hops || [])] };
+}
+
+function makePkt(kind, src, dst, reply) {
+  if (kind.proto === 'icmp') return { proto: 'icmp', icmpType: reply ? 'echo-reply' : 'echo', src, dst, reply };
+  if (reply) return { proto: kind.proto, src, dst, srcPort: kind.port, dstPort: 49152, reply: true };
+  return { proto: kind.proto, src, dst, srcPort: 49152, dstPort: kind.port, reply: false };
+}
+
+/**
+ * 行き(srcIf → dIf)と帰り(dDev → 送信元。NAT していれば変換後のアドレス宛て)をまとめて判定
+ * @returns { forward, reply, notes }
+ */
+function exchange(net, srcIf, dIf, dDev, kind, forwardFn) {
+  net.natReturn = null;
+  net.natNotes = [];
+  net.srcIf = srcIf;
+  net.pkt = makePkt(kind, srcIf.ip, dIf.ip, false);
+  const forward = forwardFn();
+  if (!forward.success) {
+    net.pkt = null;
+    return { forward, notes: net.natNotes };
+  }
+  const back = net.natReturn || srcIf;
+  net.natReturn = null;
+  net.srcIf = null;
+  net.pkt = makePkt(kind, dIf.nat ? dIf.nat.local : dIf.ip, back.ip, true);
+  const reply = l3Reply(net, dDev, back);
+  net.pkt = null;
+  return { forward, reply, notes: net.natNotes };
+}
+
+// ACL の行の一覧(設定パネル・解答確認用)
+function aclSummary(device) {
+  return (device.acls || []).map((a) => ({ name: a.name, type: a.type, lines: a.entries.map((e) => `${e.seq} ${aclEntryText(a, e, 'cfg')}`) }));
+}
+
+/**
+ * ルーターから宛先インターフェースまでの片道
+ * inIf: このルーターがパケットを受け取ったインターフェース(自分が出すパケットなら null)。ACL と NAT の判定に使う
+ */
+function routeFromRouter(net, router, dstIf, visitedRouterIds, depth, inIf) {
   const routerStart = [portKey(router.id, router.ports[0].id)];
+  if (inIf && net.pkt && !inIf.aclDone) {
+    const denied = aclGate(net, router, inIf, 'in');
+    if (denied) return denied;
+  }
+  // NAT の変換後アドレス宛て(outside → inside): 元のアドレスに戻して内側へ
+  if (dstIf.nat && dstIf.deviceId === router.id) {
+    if (!dstIf.nat.localIf) {
+      return { success: false, portPath: routerStart, message: `${router.name}: NAT の変換先 ${dstIf.nat.local} を持つ機器が見つかりません` };
+    }
+    if (net.pkt) net.pkt.dst = dstIf.nat.local;
+    const via = { ...(inIf || { deviceId: router.id, portId: dstIf.portId, tag: dstIf.tag, ip: dstIf.realIp, ifName: dstIf.ifName }), aclDone: true };
+    return routeFromRouter(net, router, dstIf.nat.localIf, visitedRouterIds, depth + 1, via);
+  }
   if (dstIf.deviceId === router.id) {
     return { success: true, portPath: [portKey(router.id, dstIf.portId)] };
   }
@@ -687,8 +1151,10 @@ function routeFromRouter(net, router, dstIf, visitedRouterIds, depth) {
   const connected = ifaces.find((i) => sameSubnet(i.ip, i.mask, dstIp));
   if (connected) {
     const startKey = portKey(router.id, connected.portId);
+    const gate = egressGate(net, router, inIf, connected);
+    if (gate) return gate;
     const path = l2Search(net, startKey, connected.tag, ifaceTarget(dstIf));
-    if (path) return { success: true, portPath: path };
+    if (path) return arriveAt(net, dstIf, path, visitedRouterIds, depth);
     return {
       success: false,
       portPath: [startKey],
@@ -727,6 +1193,8 @@ function routeFromRouter(net, router, dstIf, visitedRouterIds, depth) {
         continue;
       }
       const startKey = portKey(router.id, outIf.portId);
+      const gate = egressGate(net, router, inIf, outIf);
+      if (gate) return gate;
       const pathToNh = l2Search(net, startKey, outIf.tag, ifaceTarget(nh));
       if (!pathToNh) {
         lastFailure = { success: false, portPath: [startKey], message: `${outIf.label} からネクストホップ(${route.nextHop})へ届きません: ${diagnoseL2(net, outIf, nh)}` };
@@ -735,13 +1203,13 @@ function routeFromRouter(net, router, dstIf, visitedRouterIds, depth) {
       const nextRouter = net.deviceMap.get(nh.deviceId);
       const newVisited = new Set(visitedRouterIds);
       newVisited.add(nextRouter.id);
-      const result = routeFromRouter(net, nextRouter, dstIf, newVisited, depth + 1);
+      const result = routeFromRouter(net, nextRouter, dstIf, newVisited, depth + 1, nh);
       // 経由したルーター(tracert用)
       const hops = [{ ip: nh.ip, deviceId: nh.deviceId }, ...(result.hops || [])];
       if (result.success) {
         return { success: true, portPath: joinPaths(pathToNh, result.portPath), hops };
       }
-      lastFailure = { success: false, portPath: joinPaths(pathToNh, result.portPath), message: result.message, hops };
+      lastFailure = { ...result, success: false, portPath: joinPaths(pathToNh, result.portPath), message: result.message, hops };
     }
   }
   return lastFailure;
@@ -800,19 +1268,19 @@ function oneWay(net, src, dstIf) {
 
   if (sameSubnet(srcIf.ip, srcIf.mask, dstIf.ip)) {
     const path = l2Search(net, startKey, null, ifaceTarget(dstIf));
-    if (path) return { success: true, portPath: path, via: null };
+    if (path) return { ...arriveAt(net, dstIf, path, new Set(), 0), via: null };
     return { success: false, portPath: [startKey], message: `同一セグメントですが届きません: ${diagnoseL2(net, srcIf, dstIf)}` };
   }
 
   const gw = hostToGateway(net, src);
   if (!gw.success) return { success: false, portPath: gw.portPath, message: `${dstIf.ip} は別セグメントです。${gw.message}` };
 
-  const result = routeFromRouter(net, gw.gwDevice, dstIf, new Set([gw.gwDevice.id]), 0);
+  const result = routeFromRouter(net, gw.gwDevice, dstIf, new Set([gw.gwDevice.id]), 0, gw.gwIf);
   const hops = [{ ip: gw.gwIf.ip, deviceId: gw.gwDevice.id }, ...(result.hops || [])];
   if (result.success) {
     return { success: true, portPath: joinPaths(gw.portPath, result.portPath), via: gw.gwDevice.name, hops };
   }
-  return { success: false, portPath: joinPaths(gw.portPath, result.portPath), message: result.message, hops };
+  return { ...result, success: false, portPath: joinPaths(gw.portPath, result.portPath), message: result.message, hops };
 }
 
 /**
@@ -840,17 +1308,20 @@ function pingCheck(devices, connections, srcDeviceId, dstDeviceId) {
 
   const net = makeNet(devices, connections);
 
-  const forward = oneWay(net, src, hostIface(dst));
+  const dstIf = hostIface(dst);
+  const ex = exchange(net, hostIface(src), dstIf, dst, { proto: 'icmp' }, () => oneWay(net, src, dstIf));
+  const forward = ex.forward;
   if (!forward.success) {
     return {
       success: false,
+      aclDenied: forward.aclDenied,
       message: `往路(Echo Request)失敗: ${forward.message}`,
       devicePath: pathToDeviceIds(forward.portPath),
       portPath: forward.portPath,
     };
   }
 
-  const reply = oneWay(net, dst, hostIface(src));
+  const reply = ex.reply;
   if (!reply.success) {
     return {
       success: false,
@@ -862,9 +1333,10 @@ function pingCheck(devices, connections, srcDeviceId, dstDeviceId) {
   }
 
   const via = forward.via ? `${forward.via}経由で` : '同一セグメント内で';
+  const natText = ex.notes.length ? `。NAT: ${ex.notes.join('、')}` : '';
   return {
     success: true,
-    message: `${via}疎通成功 (${srcIp} → ${dstIp} → ${srcIp})`,
+    message: `${via}疎通成功 (${srcIp} → ${dstIp} → ${srcIp})${natText}`,
     devicePath: pathToDeviceIds(joinPaths(forward.portPath, reply.portPath)),
     portPath: forward.portPath,
     replyPortPath: reply.portPath,
@@ -1032,12 +1504,13 @@ function pingIp(devices, connections, srcDeviceId, dstIp, count) {
     };
   }
 
-  // トポロジー内の宛先
-  const ifs = findInterfacesByIp(net, dstIp);
-  if (ifs.length > 0) {
-    const dIf = ifs[0];
-    const dDev = net.deviceMap.get(dIf.deviceId);
-    if (dDev.id === src.id) {
+  // トポロジー内の宛先(NAT の変換後アドレスも含む)
+  const target = resolveDestination(net, dstIp);
+  if (target) {
+    const dIf = target.iface;
+    const dDev = target.dev;
+    if (!dDev) return timeoutResult(`${dstIp} は NAT で ${target.nat.local} に変換されますが、そのアドレスの機器が見つかりません`, startPath);
+    if (dDev.id === src.id && !dIf.nat) {
       const zeros = Array(n).fill(0);
       return {
         success: true,
@@ -1046,28 +1519,34 @@ function pingIp(devices, connections, srcDeviceId, dstIp, count) {
         devicePath: [src.id],
       };
     }
-    let forwardPath;
-    let replyPath;
-    if (isHost(dDev)) {
-      const r = pingCheck(devices, connections, src.id, dDev.id);
-      if (!r.success) return timeoutResult(r.message, r.portPath || startPath, r.replyPortPath);
-      forwardPath = r.portPath;
-      replyPath = r.replyPortPath;
-    } else {
-      const forward = oneWay(net, src, dIf);
-      if (!forward.success) return timeoutResult(`往路(Echo Request)失敗: ${forward.message}`, forward.portPath);
-      const reply = l3Reply(net, dDev, hostIface(src));
-      if (!reply.success) {
-        return timeoutResult(`${dDev.name} までは届きましたが、応答(Echo Reply)が戻れません: ${reply.message}`, forward.portPath, reply.portPath);
+    const ex = exchange(net, hostIface(src), dIf, dDev, { proto: 'icmp' }, () => oneWay(net, src, dIf));
+    const forward = ex.forward;
+    if (!forward.success) {
+      if (forward.aclDenied) {
+        // ACL で止めたルーターは「宛先に到達できません(ICMP unreachable)」を返す
+        return {
+          success: false,
+          aclDenied: true,
+          message: `往路(Echo Request)失敗: ${forward.message}`,
+          lines: [header, ...Array(n).fill(`${forward.unreachFrom} からの応答: 宛先ホストに到達できません。`), ...pingStatsLines(dstIp, n, [])],
+          devicePath: pathToDeviceIds(forward.portPath),
+          portPath: forward.portPath,
+        };
       }
-      forwardPath = forward.portPath;
-      replyPath = reply.portPath;
+      return timeoutResult(`往路(Echo Request)失敗: ${forward.message}`, forward.portPath);
     }
+    const reply = ex.reply;
+    if (!reply.success) {
+      return timeoutResult(`${dDev.name} までは届きましたが、応答(Echo Reply)が戻れません: ${reply.message}`, forward.portPath, reply.portPath);
+    }
+    const forwardPath = forward.portPath;
+    const replyPath = reply.portPath;
+    const natText = ex.notes.length ? `。NAT: ${ex.notes.join('、')}` : '';
     const ttl = isGatewayDevice(dDev) || dDev.type === 'switch' ? 255 : 128;
     const rtts = Array(n).fill(0).map(() => 1 + Math.floor(Math.random() * 3));
     return {
       success: true,
-      message: `${dstIp}(${dDev.name}) へ疎通成功`,
+      message: `${dstIp}(${dDev.name}) へ疎通成功${natText}`,
       lines: [header, ...rtts.map((t) => `${dstIp} からの応答: バイト数 =32 時間 =${t}ms TTL=${ttl}`), ...pingStatsLines(dstIp, n, rtts)],
       devicePath: pathToDeviceIds(joinPaths(forwardPath, replyPath)),
       portPath: forwardPath,
@@ -1280,17 +1759,20 @@ function traceRoute(devices, connections, srcDeviceId, dstIp) {
   }
   const ping = pingIp(devices, connections, srcDeviceId, dstIp, 1);
   const hops = [];
-  const ifs = findInterfacesByIp(net, dstIp);
-  if (ifs.length > 0) {
-    const dIf = ifs[0];
-    const dDev = net.deviceMap.get(dIf.deviceId);
-    if (dDev.id !== src.id) {
+  const target = resolveDestination(net, dstIp);
+  if (target) {
+    const dIf = target.iface;
+    const dDev = target.dev;
+    if (dDev && dDev.id !== src.id) {
+      net.pkt = makePkt({ proto: 'icmp' }, hostIface(src).ip, dstIp, false);
+      net.srcIf = hostIface(src);
       const f = oneWay(net, src, dIf);
+      net.pkt = null;
       (f.hops || []).filter((h) => h.deviceId !== dDev.id).forEach((h) => {
         hops.push({ ip: h.ip, name: net.deviceMap.get(h.deviceId).name, rtt: 1 });
       });
     }
-    if (ping.success) hops.push({ ip: dstIp, name: dDev.name, rtt: 1, dst: true });
+    if (ping.success && dDev) hops.push({ ip: dstIp, name: dDev.name, rtt: 1, dst: true });
   } else {
     const gw = hostToGateway(net, src);
     if (gw.success) hops.push({ ip: gw.gwIf.ip, name: gw.gwDevice.name, rtt: 1 });
@@ -1325,11 +1807,24 @@ function tcpTest(devices, connections, srcDeviceId, dstIp, port) {
   if (problem) return { success: false, pingOk: false, message: problem, devicePath: [src.id], srcIp };
 
   const ping = pingIp(devices, connections, srcDeviceId, dstIp, 1);
-  const ifs = findInterfacesByIp(net, dstIp);
-  if (ifs.length > 0) {
-    const dDev = net.deviceMap.get(ifs[0].deviceId);
-    if (!ping.success) {
-      return { success: false, pingOk: false, message: `${dstIp} へ届きません: ${ping.message}`, devicePath: ping.devicePath, portPath: ping.portPath, srcIp };
+  const target = resolveDestination(net, dstIp);
+  if (target) {
+    const dDev = target.dev;
+    if (!dDev) return { success: false, pingOk: false, message: `${dstIp} は NAT で ${target.nat.local} に変換されますが、そのアドレスの機器が見つかりません`, devicePath: [src.id], srcIp };
+    const ex = exchange(net, hostIface(src), target.iface, dDev, { proto: 'tcp', port }, () => oneWay(net, src, target.iface));
+    if (!ex.forward.success) {
+      return { success: false, pingOk: ping.success, aclDenied: ex.forward.aclDenied, message: `${dstIp} の TCP/${port} へ届きません: ${ex.forward.message}`, devicePath: pathToDeviceIds(ex.forward.portPath), portPath: ex.forward.portPath, srcIp };
+    }
+    if (!ex.reply.success) {
+      return {
+        success: false,
+        pingOk: ping.success,
+        message: `${dDev.name} の TCP/${port} までは届きましたが、応答が戻れません: ${ex.reply.message}`,
+        devicePath: pathToDeviceIds(joinPaths(ex.forward.portPath, ex.reply.portPath)),
+        portPath: ex.forward.portPath,
+        replyPortPath: ex.reply.portPath,
+        srcIp,
+      };
     }
     let open = new Set();
     let what = '';
@@ -1339,15 +1834,16 @@ function tcpTest(devices, connections, srcDeviceId, dstIp, port) {
       what = '(WS3はDNS中継の53番と、設定画面の80番で待ち受け)';
     }
     const ok = open.has(port);
+    const natText = ex.notes.length ? `。NAT: ${ex.notes.join('、')}` : '';
     return {
       success: ok,
-      pingOk: true,
+      pingOk: ping.success,
       message: ok
-        ? `${dDev.name}(${dstIp}) の TCP/${port} に接続できました${what}`
+        ? `${dDev.name}(${dstIp}) の TCP/${port} に接続できました${what}${natText}`
         : `${dDev.name}(${dstIp}) は TCP/${port} で待ち受けていません(接続を拒否)${what || (isHost(dDev) ? '。待ち受けポートは機器の設定で変えられます' : '')}`,
-      devicePath: ping.devicePath,
-      portPath: ping.portPath,
-      replyPortPath: ping.replyPortPath,
+      devicePath: pathToDeviceIds(joinPaths(ex.forward.portPath, ex.reply.portPath)),
+      portPath: ex.forward.portPath,
+      replyPortPath: ex.reply.portPath,
       srcIp,
     };
   }
@@ -1493,6 +1989,8 @@ function ospfState(net) {
       if (a.i.mask !== b.i.mask) { issue(`サブネットマスクが違う(${a.i.mask} / ${b.i.mask})ためネイバーになれません`); continue; }
       if (a.area !== b.area) { issue(`エリア番号が違う(area ${a.areaText} / area ${b.areaText})ためネイバーになれません`); continue; }
       if (a.rid === b.rid) { issue(`ルーターIDが同じ(${a.rid})ためネイバーになれません`); continue; }
+      const blocked = ospfAclBlock(a, b) || ospfAclBlock(b, a);
+      if (blocked) { issue(blocked); continue; }
       adj.push([a, b]);
     }
   }
@@ -1504,6 +2002,15 @@ function ospfState(net) {
   });
   net.ospfCache = { ifs, adj, issues };
   return net.ospfCache;
+}
+
+// 受け取る側の ACL(in)が OSPF の Hello を止めていないか
+function ospfAclBlock(x, from) {
+  const cfg = ifConfigOf(x.r, x.i.portId, x.i.tag);
+  if (!cfg || !cfg.aclIn) return null;
+  const v = aclEvaluate(x.r, cfg.aclIn, { proto: 'ospf', src: from.i.ip, dst: '224.0.0.5' });
+  if (v.permit) return null;
+  return `${x.r.name} ${x.i.ifName} の ACL ${cfg.aclIn}(in)が OSPF の Hello(${from.i.ip} → 224.0.0.5)を拒否しているためネイバーになれません`;
 }
 
 // DR/BDR の役割(同じセグメントでルーターIDが一番大きいのが DR、次が BDR)
@@ -1639,7 +2146,7 @@ function switchOneWay(net, sw, dstIf) {
   const local = svis.find((i) => sameSubnet(i.ip, i.mask, dstIf.ip));
   if (local) {
     const p = l2Search(net, portKey(sw.id, local.portId), null, ifaceTarget(dstIf));
-    if (p) return { success: true, portPath: p, srcIf: local, hops: [] };
+    if (p) return { ...arriveAt(net, dstIf, p, new Set(), 0), srcIf: local, hops: [] };
     return { success: false, portPath: start, srcIf: local, message: `${local.label} から ${dstIf.ip} へ届きません: ${diagnoseL2(net, local, dstIf)}` };
   }
   const gwIp = sw.ios && sw.ios.defaultGateway;
@@ -1654,11 +2161,11 @@ function switchOneWay(net, sw, dstIf) {
     const p = l2Search(net, portKey(sw.id, out.portId), null, ifaceTarget(g));
     if (!p) continue;
     const gwDev = net.deviceMap.get(g.deviceId);
-    const r = routeFromRouter(net, gwDev, dstIf, new Set([gwDev.id]), 0);
+    const r = routeFromRouter(net, gwDev, dstIf, new Set([gwDev.id]), 0, g);
     const hops = [{ ip: g.ip, deviceId: gwDev.id }, ...(r.hops || [])];
     return r.success
       ? { success: true, portPath: joinPaths(p, r.portPath), hops, srcIf: out }
-      : { success: false, portPath: joinPaths(p, r.portPath), message: r.message, hops, srcIf: out };
+      : { ...r, success: false, portPath: joinPaths(p, r.portPath), message: r.message, hops, srcIf: out };
   }
   return { success: false, portPath: start, srcIf: out, message: `デフォルトゲートウェイ(${gwIp})へ届きません: ${diagnoseL2(net, out, gwIfs[0])}` };
 }
@@ -1689,7 +2196,7 @@ function routerPing(devices, connections, routerId, dstIp) {
   const start = [portKey(router.id, router.ports[0].id)];
   const own = l3Interfaces(router).find((i) => i.ip === dstIp);
   if (own) return { success: true, self: true, message: `${router.name} 自身のアドレス(${own.ifName})`, srcIp: dstIp, hops: [], devicePath: [router.id] };
-  const ifs = findInterfacesByIp(net, dstIp);
+  const target = resolveDestination(net, dstIp);
   const sw = router.type === 'switch';
   let srcIf = null;
   if (!sw) {
@@ -1698,19 +2205,22 @@ function routerPing(devices, connections, routerId, dstIp) {
       return { success: false, noRoute: true, message: `${router.name} のルーティングテーブルに ${dstIp} 宛てのルートがありません(直接接続・静的ルート・OSPF のどれにもありません)`, hops: [], devicePath: [router.id], portPath: start };
     }
   }
-  if (ifs.length === 0) {
+  if (!target || !target.dev) {
     return { success: false, message: `${dstIp} を持つ機器がこのトポロジー内にありません(ルーター/スイッチからインターネット側への ping は未対応)`, srcIp: srcIf ? srcIf.ip : '', hops: [], devicePath: [router.id], portPath: start };
   }
-  const dIf = ifs[0];
-  const dDev = net.deviceMap.get(dIf.deviceId);
-  const forward = sw ? switchOneWay(net, router, dIf) : routeFromRouter(net, router, dIf, new Set([router.id]), 0);
-  if (sw) srcIf = forward.srcIf;
+  const dIf = target.iface;
+  const dDev = target.dev;
+  if (sw) srcIf = switchSrcIf(router, dstIp);
+  const fromIf = srcIf || { deviceId: router.id, portId: router.ports[0].id, tag: null, ip: '0.0.0.0', mask: '0.0.0.0' };
+  const ex = exchange(net, fromIf, dIf, dDev, { proto: 'icmp' }, () => (sw ? switchOneWay(net, router, dIf) : routeFromRouter(net, router, dIf, new Set([router.id]), 0)));
+  const forward = ex.forward;
+  if (sw) srcIf = forward.srcIf || srcIf;
   const hops = (forward.hops || []).filter((h) => h.deviceId !== dDev.id)
     .map((h) => ({ ip: h.ip, name: net.deviceMap.get(h.deviceId).name }));
   if (!forward.success) {
-    return { success: false, message: `往路(Echo Request)失敗: ${forward.message}`, srcIp: srcIf ? srcIf.ip : '', hops, devicePath: pathToDeviceIds(forward.portPath), portPath: forward.portPath };
+    return { success: false, aclDenied: forward.aclDenied, message: `往路(Echo Request)失敗: ${forward.message}`, srcIp: srcIf ? srcIf.ip : '', hops, devicePath: pathToDeviceIds(forward.portPath), portPath: forward.portPath };
   }
-  const reply = l3Reply(net, dDev, srcIf);
+  const reply = ex.reply;
   if (!reply.success) {
     return {
       success: false,
@@ -1732,6 +2242,15 @@ function routerPing(devices, connections, routerId, dstIp) {
     portPath: forward.portPath,
     replyPortPath: reply.portPath,
   };
+}
+
+// スイッチが dstIp へ送るときに使う SVI(同じセグメント → ip default-gateway と同じセグメント)
+function switchSrcIf(sw, dstIp) {
+  const svis = l3Interfaces(sw).filter((i) => isValidIp(i.mask));
+  const local = svis.find((i) => sameSubnet(i.ip, i.mask, dstIp));
+  if (local) return local;
+  const gw = sw.ios && sw.ios.defaultGateway;
+  return isValidIp(gw) ? svis.find((i) => sameSubnet(i.ip, i.mask, gw)) || null : null;
 }
 
 // 機器のポートからタグ tag で出てくるフレームの送信元MAC(MACアドレステーブル用)
@@ -1821,6 +2340,19 @@ function cdpNeighbors(devices, connections, deviceId) {
 
 // グローバル公開 (type="module" を使わないため)
 window.NetLogic = {
+  aclTypeOfNumber,
+  findAcl,
+  parseAclEntry,
+  aclEntryText,
+  aclEvaluate,
+  aclMatches,
+  clearAclMatches,
+  aclSummary,
+  ifConfigOf,
+  natTranslations,
+  clearNatTranslations,
+  natPoolAddrs,
+  resolveDestination,
   portStatus,
   routingTable,
   ospfInfo,

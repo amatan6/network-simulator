@@ -263,6 +263,125 @@ const EXERCISES = [
     ],
   },
   {
+    id: 'acl-standard',
+    kind: '設定',
+    level: 2,
+    title: '標準ACL で PC2 だけサーバーに行かせない',
+    goal: [
+      'PC2(192.168.1.20)からサーバー(10.0.0.10)への通信だけを止める。PC1 は今までどおり',
+      '番号 <code>1</code> の標準ACLを使う',
+      '標準ACLは送信元しか見ないので、<b>宛先の近く</b>に付ける: R1 の Gi0/1(サーバー側)の <code>out</code>',
+      'PC2 からルーター(192.168.1.1)への ping など、ほかの通信は止めない',
+    ],
+    build(b) {
+      b.aclTopo();
+    },
+    checks: [
+      { label: 'ACL 1 が標準ACL', test: (x) => (x.acl('R1', '1') || {}).type === 'standard' },
+      { label: 'R1 Gi0/1 の out に ACL 1', test: (x) => x.port('R1', 'Gi0/1').aclOut === '1' },
+      { label: 'PC1 → サーバー に ping が通る', test: (x) => x.ping('PC1', 'Server') },
+      { label: 'PC2 → サーバー は止まる', test: (x) => !x.ping('PC2', 'Server') },
+      { label: 'PC2 → R1(192.168.1.1)は通る', test: (x) => x.pingIp('PC2', '192.168.1.1') },
+    ],
+    hints: [
+      '<code>access-list 1 deny host 192.168.1.20</code> で PC2 を止めます',
+      'ACL の最後には見えない「deny any」があります。<code>access-list 1 permit any</code> が無いと全部止まります',
+      '<code>interface g0/1</code> → <code>ip access-group 1 out</code>。<code>show access-lists</code> で当たった数(matches)を確認できます',
+    ],
+    answer: [
+      { dev: 'R1', cli: ['enable', 'configure terminal', 'access-list 1 deny host 192.168.1.20', 'access-list 1 permit any', 'interface g0/1', 'ip access-group 1 out', 'end', 'show access-lists'] },
+    ],
+  },
+  {
+    id: 'acl-extended',
+    kind: '設定',
+    level: 3,
+    title: '拡張ACL で Web と ping だけ通す',
+    goal: [
+      'LAN(192.168.1.0/24)からサーバー(10.0.0.10)へは、<b>HTTP(80)・HTTPS(443)・ping だけ</b>通す。SSH(22)などは止める',
+      '名前付きの拡張ACL <code>WEB-ONLY</code> を作る',
+      '拡張ACLは<b>送信元の近く</b>に付ける: R1 の Gi0/0(LAN 側)の <code>in</code>',
+      'PC のコマンドプロンプトで <code>tnc 10.0.0.10 -Port 80</code> / <code>-Port 22</code> を試して確認',
+    ],
+    build(b) {
+      b.aclTopo();
+    },
+    checks: [
+      { label: '名前付き拡張ACL WEB-ONLY がある', test: (x) => (x.acl('R1', 'WEB-ONLY') || {}).type === 'extended' },
+      { label: 'R1 Gi0/0 の in に WEB-ONLY', test: (x) => x.port('R1', 'Gi0/0').aclIn === 'WEB-ONLY' },
+      { label: 'PC1 → サーバーの TCP 80・443 は通る', test: (x) => x.tcp('PC1', '10.0.0.10', 80) && x.tcp('PC1', '10.0.0.10', 443) },
+      { label: 'PC1 → サーバーの TCP 22(SSH)は止まる', test: (x) => !x.tcp('PC1', '10.0.0.10', 22) },
+      { label: 'PC1・PC2 → サーバー に ping が通る', test: (x) => x.ping('PC1', 'Server') && x.ping('PC2', 'Server') },
+    ],
+    hints: [
+      '<code>ip access-list extended WEB-ONLY</code> で ACL のモードに入ります',
+      '<code>permit tcp 192.168.1.0 0.0.0.255 host 10.0.0.10 eq www</code>(www = 80)。443 も同じように書きます',
+      'ping は <code>permit icmp 192.168.1.0 0.0.0.255 any</code>。最後に <code>interface g0/0</code> → <code>ip access-group WEB-ONLY in</code>',
+    ],
+    answer: [
+      { dev: 'R1', cli: ['enable', 'configure terminal', 'ip access-list extended WEB-ONLY', 'permit tcp 192.168.1.0 0.0.0.255 host 10.0.0.10 eq www', 'permit tcp 192.168.1.0 0.0.0.255 host 10.0.0.10 eq 443', 'permit icmp 192.168.1.0 0.0.0.255 any', 'interface g0/0', 'ip access-group WEB-ONLY in', 'end', 'show access-lists'] },
+    ],
+  },
+  {
+    id: 'nat-pat',
+    kind: '設定',
+    level: 2,
+    title: 'PAT(NAT overload)でインターネットへ',
+    goal: [
+      'LAN はプライベートアドレス(192.168.1.0/24)。プロバイダーのルーター ISP は、プライベートアドレスへの帰り道を知らない',
+      'R1 で PAT を設定して、PC1・PC2 が WEB サーバー(198.51.100.10)と通信できるようにする',
+      'Gi0/0 が inside、Gi0/1 が outside。変換後のアドレスは Gi0/1 のアドレス(203.0.113.2)を共有する',
+      'ISP には何も設定しない(静的ルートを足すのは反則)',
+    ],
+    build(b) {
+      b.natTopo(false);
+    },
+    checks: [
+      { label: 'R1 Gi0/0 が inside、Gi0/1 が outside', test: (x) => x.port('R1', 'Gi0/0').nat === 'inside' && x.port('R1', 'Gi0/1').nat === 'outside' },
+      { label: 'ISP に設定を足していない', test: (x) => !x.dev('ISP').staticRoutes.length && !x.dev('ISP').ospf },
+      { label: 'PC1 → WEB に ping が通る', test: (x) => x.ping('PC1', 'WEB') },
+      { label: 'PC2 → WEB に ping が通る', test: (x) => x.ping('PC2', 'WEB') },
+      { label: 'PC1 → WEB の TCP 80 につながる', test: (x) => x.tcp('PC1', '198.51.100.10', 80) },
+    ],
+    hints: [
+      'まず NAT しないで PC1 から ping。WEB まで届いても、ISP が 192.168.1.10 への帰り道を知らないので返事が戻りません',
+      '変換するアドレスを ACL で決めます: <code>access-list 1 permit 192.168.1.0 0.0.0.255</code>。インターフェースに <code>ip nat inside</code> / <code>ip nat outside</code>',
+      '<code>ip nat inside source list 1 interface g0/1 overload</code>。ping の後に <code>show ip nat translations</code> で変換表を見られます',
+    ],
+    answer: [
+      { dev: 'R1', cli: ['enable', 'configure terminal', 'access-list 1 permit 192.168.1.0 0.0.0.255', 'interface g0/0', 'ip nat inside', 'interface g0/1', 'ip nat outside', 'exit', 'ip nat inside source list 1 interface g0/1 overload', 'end'] },
+    ],
+  },
+  {
+    id: 'nat-static',
+    kind: '設定',
+    level: 2,
+    title: '静的NAT で社内サーバーを公開',
+    goal: [
+      '社内の WEB サーバー(192.168.1.100)を、外から <code>203.0.113.5</code> で見えるようにする(静的NAT)',
+      'R1 の Gi0/0 が inside、Gi0/1 が outside',
+      '外の EXT-PC(198.51.100.10)から 203.0.113.5 に ping と TCP 80 が通ることを確かめる',
+    ],
+    build(b) {
+      b.natTopo(true);
+    },
+    checks: [
+      { label: '静的NAT 192.168.1.100 ⇔ 203.0.113.5', test: (x) => x.dev('R1').nat.statics.some((s) => s.local === '192.168.1.100' && s.global === '203.0.113.5') },
+      { label: 'R1 Gi0/0 が inside、Gi0/1 が outside', test: (x) => x.port('R1', 'Gi0/0').nat === 'inside' && x.port('R1', 'Gi0/1').nat === 'outside' },
+      { label: 'EXT-PC → 203.0.113.5 に ping が通る', test: (x) => x.pingIp('EXT-PC', '203.0.113.5') },
+      { label: 'EXT-PC → 203.0.113.5 の TCP 80 につながる', test: (x) => x.tcp('EXT-PC', '203.0.113.5', 80) },
+      { label: 'WEB → EXT-PC に ping が通る', test: (x) => x.pingIp('WEB', '198.51.100.10') },
+    ],
+    hints: [
+      '<code>ip nat inside source static 192.168.1.100 203.0.113.5</code>',
+      'NAT はインターフェースに <code>ip nat inside</code> / <code>ip nat outside</code> が無いと動きません',
+      '203.0.113.5 は R1 と ISP の間のネットワーク(203.0.113.0/29)の中なので、ISP は R1 に届けられます',
+    ],
+    answer: [
+      { dev: 'R1', cli: ['enable', 'configure terminal', 'ip nat inside source static 192.168.1.100 203.0.113.5', 'interface g0/0', 'ip nat inside', 'interface g0/1', 'ip nat outside', 'end', 'show ip nat translations'] },
+    ],
+  },
+  {
     id: 'trouble-ping',
     kind: '故障',
     level: 1,
@@ -385,6 +504,73 @@ const EXERCISES = [
     ],
   },
   {
+    id: 'trouble-acl',
+    kind: '故障',
+    level: 2,
+    title: 'ACL を入れたら全部止まった',
+    goal: [
+      '「PC2 からサーバーへの SSH(22)だけ止めたい」と ACL 110 を入れたら、Web も ping も全部止まった',
+      '目標: PC2 → サーバーの SSH だけ止めて、ほかは通す',
+      '原因は <b>2つ</b>。R1 で <code>show access-lists</code>、<code>show ip interface g0/0</code>、<code>show running-config</code> を見て直す',
+    ],
+    build(b) {
+      const { r1 } = b.aclTopo();
+      b.acl(r1, '110', 'extended', ['deny tcp host 192.168.1.20 host 10.0.0.10 eq 22']);
+      b.port(r1, 'Gi0/0').aclOut = '110';
+    },
+    checks: [
+      { label: 'PC1・PC2 → サーバーの TCP 80 が通る', test: (x) => x.tcp('PC1', '10.0.0.10', 80) && x.tcp('PC2', '10.0.0.10', 80) },
+      { label: 'PC1 → サーバーの TCP 22 は通る', test: (x) => x.tcp('PC1', '10.0.0.10', 22) },
+      { label: 'PC2 → サーバーの TCP 22 は止まる', test: (x) => !x.tcp('PC2', '10.0.0.10', 22) },
+      { label: 'PC1・PC2 → サーバー に ping が通る', test: (x) => x.ping('PC1', 'Server') && x.ping('PC2', 'Server') },
+      { fault: true, label: 'ACL 110 に permit が無かった(最後の暗黙の deny any で全部止まる)', test: (x) => x.aclPermits('R1', '110', { proto: 'tcp', src: '192.168.1.10', dst: '10.0.0.10', srcPort: 49152, dstPort: 80 }) },
+      { fault: true, label: 'ACL 110 の向きが逆だった(Gi0/0 の out → in)', test: (x) => x.port('R1', 'Gi0/0').aclIn === '110' && !x.port('R1', 'Gi0/0').aclOut },
+    ],
+    hints: [
+      '<code>show access-lists</code>。permit の行はある? ACL の最後には見えない deny any があります',
+      '<code>show ip interface g0/0</code> で「Outgoing / Inbound access list」を確認。Gi0/0 の out は、サーバーから PC へ戻る通信です',
+      '送信元(PC2)からの通信を見たいなら、PC 側から入ってくる Gi0/0 の <code>in</code> に付けます',
+    ],
+    answer: [
+      { dev: 'R1', cli: ['enable', 'configure terminal', 'access-list 110 permit ip any any', 'interface g0/0', 'no ip access-group 110 out', 'ip access-group 110 in', 'end', 'show access-lists'] },
+    ],
+  },
+  {
+    id: 'trouble-nat',
+    kind: '故障',
+    level: 3,
+    title: 'NAT したのにインターネットへ出られない',
+    goal: [
+      'R1 で PAT を設定したはずなのに、PC1・PC2 から WEB サーバー(198.51.100.10)へ通信できない',
+      '原因は <b>3つ</b>。ISP には設定を足さずに、R1 だけで直す',
+      'ヒントになるコマンド: <code>show ip nat statistics</code>、<code>show ip nat translations</code>、<code>show access-lists</code>、<code>show ip route</code>',
+    ],
+    build(b) {
+      const { r1 } = b.natTopo(false);
+      r1.staticRoutes = [];
+      b.acl(r1, '1', 'standard', ['permit 192.168.10.0 0.0.0.255']);
+      b.port(r1, 'Gi0/0').nat = 'outside';
+      b.port(r1, 'Gi0/1').nat = 'inside';
+      r1.nat.rules.push({ acl: '1', iface: 'Gi0/1', overload: true });
+    },
+    checks: [
+      { label: 'PC1 → WEB に ping が通る', test: (x) => x.ping('PC1', 'WEB') },
+      { label: 'PC2 → WEB に ping が通る', test: (x) => x.ping('PC2', 'WEB') },
+      { label: 'ISP に設定を足していない', test: (x) => !x.dev('ISP').staticRoutes.length && !x.dev('ISP').ospf },
+      { fault: true, label: 'R1 にデフォルトルートが無かった', test: (x) => x.route('R1', '0.0.0.0', '0.0.0.0') },
+      { fault: true, label: 'ACL 1 のアドレスが違った(192.168.10.0 → 192.168.1.0)', test: (x) => x.aclPermits('R1', '1', { proto: 'icmp', src: '192.168.1.10', dst: '198.51.100.10' }) && x.aclPermits('R1', '1', { proto: 'icmp', src: '192.168.1.20', dst: '198.51.100.10' }) },
+      { fault: true, label: 'inside と outside が逆だった', test: (x) => x.port('R1', 'Gi0/0').nat === 'inside' && x.port('R1', 'Gi0/1').nat === 'outside' },
+    ],
+    hints: [
+      'R1 で <code>show ip route</code>。WEB(198.51.100.10)への道はある?',
+      '<code>show ip nat statistics</code> の Inside / Outside interfaces は、PC 側と ISP 側で合っている?',
+      '<code>show access-lists</code>。NAT する送信元(192.168.1.0/24)が ACL 1 に当たる?',
+    ],
+    answer: [
+      { dev: 'R1', cli: ['enable', 'configure terminal', 'ip route 0.0.0.0 0.0.0.0 203.0.113.1', 'no access-list 1', 'access-list 1 permit 192.168.1.0 0.0.0.255', 'interface g0/0', 'ip nat inside', 'interface g0/1', 'ip nat outside', 'end', 'show ip nat statistics'] },
+    ],
+  },
+  {
     id: 'ws3-firewall',
     kind: '業務',
     level: 2,
@@ -449,6 +635,13 @@ function exBuilder(ids) {
       d.gateway = gw;
       return d;
     },
+    server(name, x, y, ip, mask, gw, ports) {
+      const d = b.add('server', x, y, name);
+      Object.assign(d.ports[0], { ip, mask });
+      d.gateway = gw;
+      if (ports) d.openPorts = ports;
+      return d;
+    },
     sw: (name, x, y) => b.add('switch', x, y, name),
     router: (name, x, y) => b.add('router', x, y, name),
     port,
@@ -472,6 +665,52 @@ function exBuilder(ids) {
       r.subinterfaces.push({ id: `sub${idCounter++}`, parentPort: port(r, pname).id, num, vlan, ip, mask });
     },
     net: (network, wildcard, area) => ({ network, wildcard, area }),
+    // ACL を IOS の書き方で作る(例: ['deny host 192.168.1.20', 'permit any'])
+    acl(r, name, type, lines) {
+      const N = window.NetLogic;
+      const acl = { name, type, named: !N.aclTypeOfNumber(name), entries: [] };
+      lines.forEach((line, i) => {
+        const [action, ...words] = line.split(/\s+/);
+        acl.entries.push({ seq: (i + 1) * 10, action, ...N.parseAclEntry(type, words).entry });
+      });
+      r.acls.push(acl);
+      return acl;
+    },
+    // PC1・PC2 ─ SW1 ─ R1 ─ Server(10.0.0.10。22/80/443 で待ち受け)
+    aclTopo() {
+      const sw = b.sw('SW1', 560, 270);
+      const r1 = b.router('R1', 780, 140);
+      b.ip(r1, 'Gi0/0', '192.168.1.1', '255.255.255.0');
+      b.ip(r1, 'Gi0/1', '10.0.0.1', '255.255.255.0');
+      b.link(sw, 'Fa0/8', r1, 'Gi0/0');
+      b.link(b.pc('PC1', 450, 430, '192.168.1.10', '255.255.255.0', '192.168.1.1'), 'NIC', sw, 'Fa0/1');
+      b.link(b.pc('PC2', 670, 430, '192.168.1.20', '255.255.255.0', '192.168.1.1'), 'NIC', sw, 'Fa0/2');
+      b.link(b.server('Server', 1020, 320, '10.0.0.10', '255.255.255.0', '10.0.0.1', '22,80,443'), 'NIC', r1, 'Gi0/1');
+      return { sw, r1 };
+    },
+    // LAN(192.168.1.0/24)─ R1 ─(203.0.113.0/29)─ ISP ─ 198.51.100.0/24。R1 は ISP へのデフォルトルートあり、ISP は LAN を知らない
+    // serverInside: true なら LAN に WEB(192.168.1.100)、外に EXT-PC。false なら LAN に PC1・PC2、外に WEB
+    natTopo(serverInside) {
+      const sw = b.sw('SW1', 540, 280);
+      const r1 = b.router('R1', 720, 140);
+      const isp = b.router('ISP', 980, 140);
+      b.ip(r1, 'Gi0/0', '192.168.1.1', '255.255.255.0');
+      b.ip(r1, 'Gi0/1', '203.0.113.2', '255.255.255.248');
+      b.ip(isp, 'Gi0/1', '203.0.113.1', '255.255.255.248');
+      b.ip(isp, 'Gi0/0', '198.51.100.1', '255.255.255.0');
+      b.link(sw, 'Fa0/8', r1, 'Gi0/0');
+      b.link(r1, 'Gi0/1', isp, 'Gi0/1');
+      r1.staticRoutes.push({ network: '0.0.0.0', mask: '0.0.0.0', nextHop: '203.0.113.1' });
+      b.link(b.pc('PC1', 440, 440, '192.168.1.10', '255.255.255.0', '192.168.1.1'), 'NIC', sw, 'Fa0/1');
+      if (serverInside) {
+        b.link(b.server('WEB', 660, 440, '192.168.1.100', '255.255.255.0', '192.168.1.1', '80,443'), 'NIC', sw, 'Fa0/2');
+        b.link(b.pc('EXT-PC', 1120, 330, '198.51.100.10', '255.255.255.0', '198.51.100.1'), 'NIC', isp, 'Gi0/0');
+      } else {
+        b.link(b.pc('PC2', 660, 440, '192.168.1.20', '255.255.255.0', '192.168.1.1'), 'NIC', sw, 'Fa0/2');
+        b.link(b.server('WEB', 1120, 330, '198.51.100.10', '255.255.255.0', '198.51.100.1', '80,443'), 'NIC', isp, 'Gi0/0');
+      }
+      return { sw, r1, isp };
+    },
     ospf(r, cfg) {
       r.ospf = Object.assign({ pid: 1, routerId: '', networks: [], passive: [], defaultOriginate: false }, cfg);
     },
@@ -530,6 +769,8 @@ function exContext(ids) {
       return n ? String(n.area) : null;
     },
     svi: (sw, vlan, ip, mask) => dev(sw).svis.some((v) => v.vlan === vlan && v.ip === ip && v.mask === mask && !v.shutdown),
+    acl: (r, name) => N.findAcl(dev(r), name),
+    aclPermits: (r, name, pkt) => Boolean(N.findAcl(dev(r), name)) && N.aclEvaluate(dev(r), name, pkt).permit,
   };
   return x;
 }
@@ -592,6 +833,8 @@ async function startExercise(id, skipConfirm) {
   pendingPort = null;
   pendingPingDevice = null;
   Object.keys(consoleState).forEach((k) => delete consoleState[k]);
+  window.NetLogic.clearNatTranslations();
+  window.NetLogic.clearAclMatches();
   const ids = {};
   ex.build(exBuilder(ids));
   if (typeof refreshDhcp === 'function') refreshDhcp();

@@ -994,3 +994,4 @@ body[data-mode="delete"] .port-dot:hover {
 .ex-hints p { margin: 4px 0; line-height: 1.6; }
 .ex-answer { background: #111827; color: #e5e7eb; padding: 8px 10px; border-radius: 6px; font-size: 12px; white-space: pre-wrap; margin: 0; }
 .toolbar .ex-open-btn:hover { background: #fde68a; }
+.ospf-list li.muted { color: #9ca3af; }

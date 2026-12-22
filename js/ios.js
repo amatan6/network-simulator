@@ -9,7 +9,7 @@
  */
 
 const IOS_QUICK = {
-  router: ['enable', 'configure terminal', 'show ip interface brief', 'show ip route', 'show ip ospf neighbor', 'show running-config', 'show cdp neighbors', 'end'],
+  router: ['enable', 'configure terminal', 'show ip interface brief', 'show ip route', 'show ip ospf neighbor', 'show access-lists', 'show ip nat translations', 'show running-config', 'end'],
   switch: ['enable', 'configure terminal', 'show vlan brief', 'show interfaces trunk', 'show interfaces status', 'show mac address-table', 'show running-config', 'end'],
 };
 
@@ -23,9 +23,11 @@ const IOS_MODE_SUFFIX = {
   svi: '(config-if)#',
   vlan: '(config-vlan)#',
   router: '(config-router)#',
+  'nacl-std': '(config-std-nacl)#',
+  'nacl-ext': '(config-ext-nacl)#',
 };
 
-const IOS_SUB_MODES = ['if', 'range', 'subif', 'svi', 'vlan', 'router'];
+const IOS_SUB_MODES = ['if', 'range', 'subif', 'svi', 'vlan', 'router', 'nacl-std', 'nacl-ext'];
 
 // [入力の先頭, 機器上の略称, 正式名]
 const IF_TYPES = [
@@ -232,6 +234,17 @@ function iosShowTree(device, priv) {
       },
     };
     k.ip.k.protocols = { h: '動いているルーティングプロトコル', run: showIpProtocols };
+    k.ip.k.interface.arg = '<インターフェース名>';
+    k.ip.k.interface.run = showIpInterface;
+    k.ip.k['access-lists'] = { h: 'ACL の一覧と当たった数', arg: '<ACL 番号/名前>', run: showAccessLists };
+    k.ip.k.nat = {
+      h: 'NAT の情報',
+      k: {
+        translations: { h: 'NAT の変換表', run: showNatTranslations },
+        statistics: { h: 'NAT の設定と統計', run: showNatStatistics },
+      },
+    };
+    k['access-lists'] = { h: 'ACL の一覧と当たった数', arg: '<ACL 番号/名前>', run: showAccessLists };
     k.arp = { h: 'ARPテーブル', run: showArp };
   }
   if (priv) {
@@ -257,6 +270,15 @@ function iosExecTree(device, priv) {
       write: { h: '設定を保存する (write memory)', run: iosWrite, k: { memory: { h: 'startup-config に保存する', run: iosWrite } } },
       copy: { h: '設定をコピーする', k: { 'running-config': { h: '今動いている設定', k: { 'startup-config': { h: '保存先(起動時の設定)', run: iosCopyRunStart } } } } },
     });
+    if (device.type === 'router') {
+      k.clear = {
+        h: '表やカウンターを消す',
+        k: {
+          ip: { h: 'IP', k: { nat: { h: 'NAT', k: { translation: { h: '変換表', k: { '*': { h: '全部消す', run: clearNat } } } } } } },
+          'access-list': { h: 'ACL', k: { counters: { h: '当たった数を0にする', arg: '<ACL>', run: clearAclCounters } } },
+        },
+      };
+    }
   }
   return { k };
 }
@@ -307,6 +329,34 @@ function iosConfigTree(device) {
     k.no.k.interface = { h: 'サブインターフェースを消す', arg: '<名前 例: g0/0.10>', run: cfgNoInterface };
     k.router = { h: 'ルーティングプロトコルの設定', k: { ospf: { h: 'OSPF', arg: '<プロセスID 例: 1>', run: cfgRouterOspf } } };
     k.no.k.router = { h: 'ルーティングプロトコルを消す', k: { ospf: { h: 'OSPF', arg: '<プロセスID>', run: cfgNoRouterOspf } } };
+    k['access-list'] = { h: '番号付きACL(1-99 標準 / 100-199 拡張)', arg: '<番号> permit|deny|remark ...', run: cfgAccessList };
+    k.no.k['access-list'] = { h: 'ACL を消す(番号付きは全体が消える)', arg: '<番号>', run: cfgNoAccessList };
+    k.ip.k['access-list'] = {
+      h: '名前付きACL',
+      k: {
+        standard: { h: '標準ACL(送信元だけ見る)', arg: '<名前>', run: (c) => cfgIpAccessList(c, 'standard') },
+        extended: { h: '拡張ACL(プロトコル・宛先・ポートも見る)', arg: '<名前>', run: (c) => cfgIpAccessList(c, 'extended') },
+      },
+    };
+    k.no.k.ip.k['access-list'] = {
+      h: '名前付きACLを消す',
+      k: { standard: { h: '標準ACL', arg: '<名前>', run: cfgNoIpAccessList }, extended: { h: '拡張ACL', arg: '<名前>', run: cfgNoIpAccessList } },
+    };
+    const natSource = (stat, list) => ({ h: 'inside のアドレスを変換', k: { source: { h: '送信元を変換', k: { static: { h: '静的NAT(1対1)', arg: '<内側のIP> <外側のIP>', run: stat }, list: { h: 'ACL に当たるアドレスを変換', arg: '<ACL> interface <IF> overload | pool <名前> [overload]', run: list } } } } });
+    k.ip.k.nat = {
+      h: 'NAT',
+      k: {
+        inside: natSource(natStaticCmd, natListCmd),
+        pool: { h: '変換に使うアドレスの範囲', arg: '<名前> <開始IP> <終了IP> netmask <マスク>', run: natPoolCmd },
+      },
+    };
+    k.no.k.ip.k.nat = {
+      h: 'NAT の設定を消す',
+      k: {
+        inside: natSource(noNatStatic, noNatList),
+        pool: { h: 'プールを消す', arg: '<名前>', run: noNatPool },
+      },
+    };
   }
   return { k };
 }
@@ -372,8 +422,22 @@ function iosInterfaceTree(device, mode) {
       },
     };
   } else {
-    k.ip = { h: 'IPの設定', k: { address: { h: 'IPアドレスを付ける', arg: '<IPアドレス> <サブネットマスク>', run: ifIpAddress } } };
-    k.no.k.ip = { h: 'IPの設定', k: { address: { h: 'IPアドレスを消す', arg: '<IPアドレス> <マスク>', run: ifNoIpAddress } } };
+    k.ip = {
+      h: 'IPの設定',
+      k: {
+        address: { h: 'IPアドレスを付ける', arg: '<IPアドレス> <サブネットマスク>', run: ifIpAddress },
+        'access-group': { h: 'ACL をこのインターフェースに付ける', arg: '<ACL> in|out', run: ifAccessGroup },
+        nat: { h: 'NAT の内側/外側', k: { inside: { h: '内側(プライベート側)', run: (c) => ifNat(c, 'inside') }, outside: { h: '外側(インターネット側)', run: (c) => ifNat(c, 'outside') } } },
+      },
+    };
+    k.no.k.ip = {
+      h: 'IPの設定',
+      k: {
+        address: { h: 'IPアドレスを消す', arg: '<IPアドレス> <マスク>', run: ifNoIpAddress },
+        'access-group': { h: 'ACL を外す', arg: '[ACL] in|out', run: ifNoAccessGroup },
+        nat: { h: 'NAT の内側/外側をやめる', k: { inside: { h: '内側をやめる', run: (c) => ifNat(c, '') }, outside: { h: '外側をやめる', run: (c) => ifNat(c, '') } } },
+      },
+    };
     if (mode === 'subif') {
       k.encapsulation = { h: 'カプセル化', k: { dot1Q: { h: 'IEEE 802.1Q(VLANタグ)', arg: '<VLAN番号>', run: ifEncapsulation } } };
     }
@@ -420,6 +484,8 @@ function iosTree(device, mode) {
   if (mode === 'config') return iosConfigTree(device);
   if (mode === 'vlan') return iosVlanTree(device);
   if (mode === 'router') return iosRouterTree(device);
+  if (mode === 'nacl-std') return iosAclTree('standard');
+  if (mode === 'nacl-ext') return iosAclTree('extended');
   return iosInterfaceTree(device, mode);
 }
 
@@ -791,7 +857,8 @@ async function iosPing(c) {
     if (await waitOrStop(cs, ok ? 150 : 700)) break;
     sent++;
     if (ok) rtts.push(r.self ? 1 : 1 + Math.floor(Math.random() * 3));
-    cs.lines[cs.lines.length - 1] += ok ? '!' : '.';
+    // ACL で止められたときは、止めたルーターが unreachable を返すので U(実機と同じ)
+    cs.lines[cs.lines.length - 1] += ok ? '!' : r.aclDenied ? 'U' : '.';
     paintConsole(device);
   }
   if (!sent) cs.lines.pop();
@@ -802,6 +869,7 @@ async function iosPing(c) {
     summary += `, round-trip min/avg/max = ${Math.min(...rtts)}/${avg}/${Math.max(...rtts)} ms`;
   }
   await iosOut(device, summary);
+  if (r.aclDenied) log('💡 「U」は、途中のルーターが ACL で止めて「到達できません(unreachable)」を返したしるしです');
   if (firstDrop) log(`💡 1発目の「.」は、${nextHop} のMACアドレスをARPで調べている間に1つ目のパケットを捨てたためです(2回目からは !!!!!)`);
 }
 
@@ -1154,6 +1222,7 @@ function iosRunningConfig(device) {
       L.push(`interface ${fullIfName(p.name)}`);
       if (p.description) L.push(` description ${p.description}`);
       L.push(N.isValidIp(p.ip) && N.isValidIp(p.mask) ? ` ip address ${p.ip} ${p.mask}` : ' no ip address');
+      L.push(...iosIfAclNatLines(p));
       if (p.shutdown) L.push(' shutdown');
       L.push(' duplex auto', ' speed auto', '!');
       device.subinterfaces.filter((s) => s.parentPort === p.id)
@@ -1162,6 +1231,7 @@ function iosRunningConfig(device) {
           L.push(`interface ${fullIfName(p.name)}.${N.subifNum(s)}`);
           if (Number.isInteger(s.vlan)) L.push(` encapsulation dot1Q ${s.vlan}`);
           L.push(N.isValidIp(s.ip) && N.isValidIp(s.mask) ? ` ip address ${s.ip} ${s.mask}` : ' no ip address');
+          L.push(...iosIfAclNatLines(s));
           L.push('!');
         });
     });
@@ -1175,10 +1245,12 @@ function iosRunningConfig(device) {
       if (o.defaultOriginate) L.push(' default-information originate');
       L.push('!');
     }
+    L.push(...iosNatConfigLines(device));
     L.push('ip classless');
     (device.staticRoutes || []).filter((r) => [r.network, r.mask, r.nextHop].every(N.isValidIp))
       .forEach((r) => L.push(`ip route ${r.network} ${r.mask} ${r.nextHop}`));
     L.push('!');
+    L.push(...iosAclConfigLines(device));
   } else {
     device.ports.forEach((p) => {
       L.push(`interface ${fullIfName(p.name)}`);
@@ -1977,4 +2049,491 @@ function iosOspfDiff(device, before) {
   });
   after.issues.filter((t) => !before.issues.includes(t)).forEach((t) => log(`⚠ OSPF: ${t}`));
   return lines;
+}
+
+// ---- ACL(アクセスリスト) ----
+
+const ACL_ACTIONS = ['permit', 'deny', 'remark'];
+
+function aclActionOf(word) {
+  const w = String(word || '').toLowerCase();
+  const hits = ACL_ACTIONS.filter((a) => a.startsWith(w));
+  return w && hits.length === 1 ? hits[0] : null;
+}
+
+function iosCurAcl(c) {
+  return window.NetLogic.findAcl(c.device, c.st.acl);
+}
+
+// ACL に1行足す。words は permit/deny の後ろ、offset は words の先頭が c.rest の何番目か
+async function aclAddEntry(c, acl, action, words, offset, seq) {
+  const N = window.NetLogic;
+  let entry;
+  if (action === 'remark') {
+    if (!words.length) return iosOut(c.device, '% Incomplete command.');
+    entry = { action: 'remark', remark: words.join(' ') };
+  } else {
+    const r = N.parseAclEntry(acl.type, words);
+    if (r.incomplete) return iosOut(c.device, '% Incomplete command.');
+    if (r.bad != null) return iosBad(c, offset + r.bad);
+    entry = { action, ...r.entry };
+  }
+  if (seq != null) {
+    if (acl.entries.some((e) => e.seq === seq)) return iosOut(c.device, '% Duplicate sequence number');
+    entry.seq = seq;
+  } else {
+    const text = N.aclEntryText(acl, entry, 'cfg');
+    if (action !== 'remark' && acl.entries.some((e) => N.aclEntryText(acl, e, 'cfg') === text)) return null;
+    entry.seq = acl.entries.reduce((m, e) => Math.max(m, e.seq), 0) + 10;
+  }
+  acl.entries.push(entry);
+  acl.entries.sort((a, b) => a.seq - b.seq);
+  iosApplied();
+  const rules = acl.entries.filter((e) => e.action !== 'remark');
+  if (action === 'deny' && rules.every((e) => e.action === 'deny') && !acl.hinted) {
+    acl.hinted = true;
+    log(`💡 ACL ${acl.name}: ACL の最後には見えない「deny any」があります。permit の行が1つも無いと、全部止まります`);
+  }
+  if (acl.type === 'standard' && action !== 'remark' && !acl.placeHint) {
+    acl.placeHint = true;
+    log('💡 標準ACLは送信元しか見ないので、宛先の近く(宛先側のルーターの出口)に付けるのが基本です。拡張ACLは送信元の近くに付けます');
+  }
+  return null;
+}
+
+async function cfgAccessList(c) {
+  const N = window.NetLogic;
+  const [name, act] = c.rest;
+  if (!name) return iosOut(c.device, '% Incomplete command.  (例: access-list 1 permit 192.168.1.0 0.0.0.255)');
+  const type = N.aclTypeOfNumber(name);
+  if (!type) {
+    await iosBad(c, 0);
+    await iosOut(c.device, '(番号は 1-99 = 標準ACL、100-199 = 拡張ACL。名前を付けるときは ip access-list standard|extended <名前>)');
+    return null;
+  }
+  if (!act) return iosOut(c.device, '% Incomplete command.');
+  const action = aclActionOf(act);
+  if (!action) return iosBad(c, 1);
+  let acl = N.findAcl(c.device, name);
+  if (!acl) {
+    acl = { name, type, named: false, entries: [] };
+    c.device.acls.push(acl);
+  }
+  return aclAddEntry(c, acl, action, c.rest.slice(2), 2);
+}
+
+async function cfgNoAccessList(c) {
+  const name = c.rest[0];
+  if (!name) return iosOut(c.device, '% Incomplete command.');
+  const before = c.device.acls.length;
+  c.device.acls = c.device.acls.filter((a) => a.name !== name);
+  if (before !== c.device.acls.length) {
+    iosApplied();
+    if (c.rest.length > 1) log(`💡 番号付きACLでは「no access-list ${name} ...」は1行だけでなく ACL ${name} 全体を消します(1行だけ消すには ip access-list で入って no <番号>)`);
+  }
+  return null;
+}
+
+async function cfgIpAccessList(c, type) {
+  const N = window.NetLogic;
+  const name = c.rest[0];
+  if (!name) return iosOut(c.device, '% Incomplete command.');
+  if (c.rest.length > 1) return iosBad(c, 1);
+  const numType = N.aclTypeOfNumber(name);
+  if ((numType && numType !== type) || (/^\d+$/.test(name) && !numType)) return iosOut(c.device, '% Invalid access list name.');
+  let acl = N.findAcl(c.device, name);
+  if (acl && acl.type !== type) return iosOut(c.device, `% A named ${acl.type} IP access list with this name already exists`);
+  if (!acl) {
+    acl = { name, type, named: !numType, entries: [] };
+    c.device.acls.push(acl);
+    iosApplied();
+  }
+  c.st.mode = type === 'standard' ? 'nacl-std' : 'nacl-ext';
+  c.st.acl = name;
+  return null;
+}
+
+async function cfgNoIpAccessList(c) {
+  const name = c.rest[0];
+  if (!name) return iosOut(c.device, '% Incomplete command.');
+  c.device.acls = c.device.acls.filter((a) => a.name !== name);
+  iosApplied();
+  return null;
+}
+
+// ip access-list のモードで「10 permit ...」のように番号付きで書いた行(番号でなければグローバル設定のコマンドとして試す)
+async function aclSeqLine(c) {
+  const first = c.rest[0] || '';
+  if (!/^\d+$/.test(first)) {
+    const g = iosWalk(iosConfigTree(c.device), c.toks);
+    if (!g.error) {
+      c.st.mode = 'config';
+      const sub = { ...c, base: g.i, rest: c.toks.slice(g.i).map((x) => x.t) };
+      return g.node.run(sub);
+    }
+    return iosError(c, { error: 'invalid', i: 0 });
+  }
+  const seq = Number(first);
+  if (seq < 1 || seq > 2147483647) return iosBad(c, 0);
+  if (!c.rest[1]) return iosOut(c.device, '% Incomplete command.');
+  const action = aclActionOf(c.rest[1]);
+  if (!action) return iosBad(c, 1);
+  return aclAddEntry(c, iosCurAcl(c), action, c.rest.slice(2), 2, seq);
+}
+
+async function aclLine(c, action) {
+  return aclAddEntry(c, iosCurAcl(c), action, c.rest, 0);
+}
+
+async function aclNoLine(c) {
+  const N = window.NetLogic;
+  const acl = iosCurAcl(c);
+  if (!c.rest.length) return iosOut(c.device, '% Incomplete command.');
+  if (/^\d+$/.test(c.rest[0])) {
+    const seq = Number(c.rest[0]);
+    acl.entries = acl.entries.filter((e) => e.seq !== seq);
+    iosApplied();
+    return null;
+  }
+  const action = aclActionOf(c.rest[0]);
+  if (!action || action === 'remark') return iosBad(c, 0);
+  const r = N.parseAclEntry(acl.type, c.rest.slice(1));
+  if (r.incomplete) return iosOut(c.device, '% Incomplete command.');
+  if (r.bad != null) return iosBad(c, 1 + r.bad);
+  const text = N.aclEntryText(acl, { action, ...r.entry }, 'cfg');
+  acl.entries = acl.entries.filter((e) => N.aclEntryText(acl, e, 'cfg') !== text);
+  iosApplied();
+  return null;
+}
+
+function iosAclTree(type) {
+  const what = type === 'standard'
+    ? '<送信元>  any / host 192.168.1.10 / 192.168.1.0 0.0.0.255'
+    : '<プロトコル ip|icmp|tcp|udp> <送信元> [eq ポート] <宛先> [eq ポート]';
+  return {
+    arg: '<シーケンス番号> permit|deny ...',
+    run: aclSeqLine,
+    k: {
+      permit: { h: '通す条件', arg: what, run: (c) => aclLine(c, 'permit') },
+      deny: { h: '止める条件', arg: what, run: (c) => aclLine(c, 'deny') },
+      remark: { h: 'メモ(動作には関係なし)', arg: '<メモ>', run: (c) => aclLine(c, 'remark') },
+      no: { h: '行を消す', arg: '<シーケンス番号> | permit ... | deny ...', run: aclNoLine },
+      ...iosCommonConfigKeys(),
+    },
+  };
+}
+
+// 今設定しているインターフェース(ポート / サブインターフェース)の設定データ
+function iosCurL3(c) {
+  if (c.st.mode === 'subif') return [iosCurSub(c)].filter(Boolean);
+  return iosCurPorts(c);
+}
+
+function aclDirOf(word) {
+  const w = String(word || '').toLowerCase();
+  if (w && 'in'.startsWith(w)) return 'in';
+  if (w && 'out'.startsWith(w)) return 'out';
+  return null;
+}
+
+async function ifAccessGroup(c) {
+  const N = window.NetLogic;
+  const [name, d] = c.rest;
+  if (!name || !d) return iosOut(c.device, '% Incomplete command.  (例: ip access-group 1 out)');
+  const dir = aclDirOf(d);
+  if (!dir) return iosBad(c, 1);
+  iosCurL3(c).forEach((x) => {
+    if (dir === 'in') x.aclIn = name;
+    else x.aclOut = name;
+  });
+  iosApplied();
+  const acl = N.findAcl(c.device, name);
+  if (!acl) await iosOut(c.device, `※ ACL ${name} はまだありません(無い ACL を付けると、IOS と同じく全部通します)`);
+  else if (!acl.entries.some((e) => e.action === 'permit')) log(`⚠ ACL ${name} に permit がありません。このインターフェースの${dir === 'in' ? '入ってくる' : '出ていく'}通信は全部止まります(最後の暗黙の deny any)`);
+  return null;
+}
+
+async function ifNoAccessGroup(c) {
+  const d = c.rest[c.rest.length - 1];
+  if (!d) return iosOut(c.device, '% Incomplete command.');
+  const dir = aclDirOf(d);
+  if (!dir) return iosBad(c, c.rest.length - 1);
+  iosCurL3(c).forEach((x) => {
+    if (dir === 'in') delete x.aclIn;
+    else delete x.aclOut;
+  });
+  iosApplied();
+  return null;
+}
+
+async function ifNat(c, role) {
+  iosCurL3(c).forEach((x) => {
+    x.nat = role;
+  });
+  iosApplied();
+  return null;
+}
+
+// ---- NAT ----
+
+async function natStaticCmd(c) {
+  const N = window.NetLogic;
+  const [local, global] = c.rest;
+  if (!local || !global) return iosOut(c.device, '% Incomplete command.  (例: ip nat inside source static 192.168.1.100 203.0.113.5)');
+  if (!N.isValidIp(local)) return iosBad(c, 0);
+  if (!N.isValidIp(global)) return iosBad(c, 1);
+  if (c.rest.length > 2) return iosBad(c, 2);
+  const nat = c.device.nat;
+  const dup = nat.statics.find((s) => s.local === local || s.global === global);
+  if (dup) return iosOut(c.device, `% similar static entry (${dup.local} -> ${dup.global}) already exists`);
+  nat.statics.push({ local, global });
+  iosApplied();
+  return null;
+}
+
+async function natListCmd(c) {
+  const N = window.NetLogic;
+  const [acl, kw] = c.rest;
+  if (!acl || !kw) return iosOut(c.device, '% Incomplete command.  (例: ip nat inside source list 1 interface g0/1 overload)');
+  const words = c.rest.slice(2);
+  const overload = words.length > 0 && 'overload'.startsWith(words[words.length - 1].toLowerCase()) && words[words.length - 1].length >= 2;
+  const target = overload ? words.slice(0, -1) : words;
+  const k = kw.toLowerCase();
+  let rule;
+  if (k.length >= 1 && 'interface'.startsWith(k)) {
+    const r = parseIfToken(c.device, target.join(''));
+    if (!r) return target.length ? iosBad(c, 2) : iosOut(c.device, '% Incomplete command.');
+    rule = { acl, iface: r.sub != null ? `${r.port.name}.${r.sub}` : r.port.name, overload: true };
+    if (!overload) await iosOut(c.device, '※ interface を使う NAT は overload(PAT)として動かします');
+  } else if (k.length >= 1 && 'pool'.startsWith(k)) {
+    if (target.length !== 1) return target.length ? iosBad(c, 3) : iosOut(c.device, '% Incomplete command.');
+    rule = { acl, pool: target[0], overload };
+  } else {
+    return iosBad(c, 1);
+  }
+  const nat = c.device.nat;
+  nat.rules = nat.rules.filter((x) => x.acl !== acl);
+  nat.rules.push(rule);
+  iosApplied();
+  if (!N.findAcl(c.device, acl)) log(`💡 ACL ${acl} がまだありません。NAT するアドレスを ACL で決めます(例: access-list ${acl} permit 192.168.1.0 0.0.0.255)`);
+  if (rule.pool && !nat.pools.some((p) => p.name === rule.pool)) log(`💡 NAT プール ${rule.pool} がまだありません(ip nat pool ${rule.pool} <開始> <終了> netmask <マスク>)`);
+  return null;
+}
+
+async function natPoolCmd(c) {
+  const N = window.NetLogic;
+  const [name, start, end, kw, m] = c.rest;
+  if (!name || !start || !end || !kw || !m) return iosOut(c.device, '% Incomplete command.  (例: ip nat pool PUB 203.0.113.10 203.0.113.14 netmask 255.255.255.248)');
+  if (!N.isValidIp(start)) return iosBad(c, 1);
+  if (!N.isValidIp(end)) return iosBad(c, 2);
+  let mask;
+  if ('netmask'.startsWith(kw.toLowerCase())) {
+    if (!validMask(m)) return iosBad(c, 4);
+    mask = m;
+  } else if ('prefix-length'.startsWith(kw.toLowerCase())) {
+    const n = Number(m);
+    if (!Number.isInteger(n) || n < 1 || n > 32) return iosBad(c, 4);
+    mask = N.intToIp(n === 0 ? 0 : (0xffffffff << (32 - n)) >>> 0);
+  } else {
+    return iosBad(c, 3);
+  }
+  if (N.ipToInt(start) > N.ipToInt(end)) return iosOut(c.device, '%End address less than start address');
+  if (!N.sameSubnet(start, mask, end)) return iosOut(c.device, '%Start and end addresses on different subnets');
+  const nat = c.device.nat;
+  nat.pools = nat.pools.filter((p) => p.name !== name);
+  nat.pools.push({ name, start, end, mask });
+  iosApplied();
+  return null;
+}
+
+async function noNatStatic(c) {
+  const [local, global] = c.rest;
+  if (!local || !global) return iosOut(c.device, '% Incomplete command.');
+  c.device.nat.statics = c.device.nat.statics.filter((s) => !(s.local === local && s.global === global));
+  iosApplied();
+  return null;
+}
+
+async function noNatList(c) {
+  const acl = c.rest[0];
+  if (!acl) return iosOut(c.device, '% Incomplete command.');
+  c.device.nat.rules = c.device.nat.rules.filter((r) => r.acl !== acl);
+  iosApplied();
+  return null;
+}
+
+async function noNatPool(c) {
+  const name = c.rest[0];
+  if (!name) return iosOut(c.device, '% Incomplete command.');
+  if (c.device.nat.rules.some((r) => r.pool === name)) return iosOut(c.device, `%Pool ${name} in use, cannot destroy`);
+  c.device.nat.pools = c.device.nat.pools.filter((p) => p.name !== name);
+  iosApplied();
+  return null;
+}
+
+function natRuleText(r) {
+  return `ip nat inside source list ${r.acl} ${r.iface ? `interface ${fullIfName(r.iface)}` : `pool ${r.pool}`}${r.overload ? ' overload' : ''}`;
+}
+
+// ---- show / clear ----
+
+async function showAccessLists(c) {
+  const N = window.NetLogic;
+  const want = c.rest[0];
+  const acls = c.device.acls.filter((a) => !want || a.name === want);
+  if (!acls.length) {
+    await iosOut(c.device, want ? `(ACL ${want} はありません)` : '(ACL はありません。access-list か ip access-list で作ります)');
+    return;
+  }
+  const lines = [];
+  acls.forEach((a) => {
+    const hits = N.aclMatches(c.device.id, a.name);
+    lines.push(`${a.type === 'standard' ? 'Standard' : 'Extended'} IP access list ${a.name}`);
+    a.entries.filter((e) => e.action !== 'remark').forEach((e) => {
+      const m = hits[e.seq] ? ` (${hits[e.seq]} match${hits[e.seq] > 1 ? 'es' : ''})` : '';
+      lines.push(`    ${e.seq} ${N.aclEntryText(a, e, 'show')}${m}`);
+    });
+    if (hits.implicit) lines.push(`    (暗黙の deny any で止まった数: ${hits.implicit}。実機では表示されません)`);
+  });
+  await iosOut(c.device, ...lines);
+}
+
+function iosL3List(device) {
+  const N = window.NetLogic;
+  const list = [];
+  device.ports.forEach((p) => {
+    list.push({ name: p.name, cfg: p, port: p });
+    device.subinterfaces.filter((x) => x.parentPort === p.id)
+      .sort((a, b) => N.subifNum(a) - N.subifNum(b))
+      .forEach((x) => list.push({ name: `${p.name}.${N.subifNum(x)}`, cfg: x, port: p }));
+  });
+  return list;
+}
+
+async function showIpInterface(c) {
+  const N = window.NetLogic;
+  const { device } = c;
+  let list = iosL3List(device);
+  if (c.rest.length) {
+    const r = parseIfToken(device, c.rest.join(''));
+    if (!r) return iosBad(c, 0);
+    const name = r.sub != null ? `${r.port.name}.${r.sub}` : r.port.name;
+    list = list.filter((x) => x.name === name);
+    if (!list.length) return iosBad(c, 0);
+  }
+  const lines = [];
+  list.forEach(({ name, cfg, port }) => {
+    const s = iosStatus(device, port);
+    const st = s === 'admin' ? 'administratively down, line protocol is down' : s === 'up' ? 'up, line protocol is up' : 'down, line protocol is down';
+    lines.push(`${fullIfName(name)} is ${st}`);
+    if (!N.isValidIp(cfg.ip) || !N.isValidIp(cfg.mask)) {
+      lines.push('  Internet protocol processing disabled');
+      return;
+    }
+    lines.push(
+      `  Internet address is ${cfg.ip}/${N.maskLength(cfg.mask)}`,
+      '  Broadcast address is 255.255.255.255',
+      '  MTU is 1500 bytes',
+      '  Helper address is not set',
+      `  Outgoing access list is ${cfg.aclOut || 'not set'}`,
+      `  Inbound  access list is ${cfg.aclIn || 'not set'}`,
+      '  Proxy ARP is enabled',
+      '  Security level is default',
+      '  ICMP redirects are always sent',
+      '  ICMP unreachables are always sent',
+    );
+    lines.push(cfg.nat ? `  Network address translation is enabled, interface in domain ${cfg.nat}` : '  Network address translation is disabled');
+  });
+  await iosOut(device, ...lines);
+}
+
+async function showNatTranslations(c) {
+  const N = window.NetLogic;
+  const list = N.natTranslations(state.devices, c.device.id);
+  const col = (t) => padEndW(t, 22);
+  const ap = (ip, port) => (port != null ? `${ip}:${port}` : ip);
+  const lines = [`Pro  ${col('Inside global')}${col('Inside local')}${col('Outside local')}Outside global`];
+  list.forEach((e) => {
+    if (!e.proto) {
+      lines.push(`---  ${col(e.global)}${col(e.local)}${col('---')}---`);
+      return;
+    }
+    const o = ap(e.outside, e.outsidePort);
+    lines.push(`${padEndW(e.proto, 5)}${col(ap(e.global, e.globalPort))}${col(ap(e.local, e.localPort))}${col(o)}${o}`);
+  });
+  if (!list.length) lines.push('', '(変換はまだありません。inside のPCから outside へ ping などをすると増えます)');
+  await iosOut(c.device, ...lines);
+}
+
+async function showNatStatistics(c) {
+  const N = window.NetLogic;
+  const { device } = c;
+  const nat = device.nat;
+  const list = N.natTranslations(state.devices, device.id);
+  const statics = list.filter((e) => e.type === 'static' && !e.proto).length;
+  const ext = list.filter((e) => e.proto).length;
+  const ifs = iosL3List(device);
+  const lines = [
+    `Total active translations: ${list.length} (${statics} static, ${list.length - statics} dynamic; ${ext} extended)`,
+    'Outside interfaces:',
+    ...ifs.filter((x) => x.cfg.nat === 'outside').map((x) => `  ${fullIfName(x.name)}`),
+    'Inside interfaces:',
+    ...ifs.filter((x) => x.cfg.nat === 'inside').map((x) => `  ${fullIfName(x.name)}`),
+    `Hits: ${ext}  Misses: 0`,
+    'Dynamic mappings:',
+    '-- Inside Source',
+  ];
+  nat.rules.forEach((r, i) => {
+    lines.push(`[Id: ${i + 1}] access-list ${r.acl} ${r.iface ? `interface ${fullIfName(r.iface)}` : `pool ${r.pool}`}${r.overload ? ' overload' : ''} refcount ${list.filter((e) => e.proto).length}`);
+    const p = r.pool && nat.pools.find((x) => x.name === r.pool);
+    if (p) {
+      const total = N.natPoolAddrs(p).length;
+      const used = list.filter((e) => e.type === 'dynamic' && !e.proto && N.natPoolAddrs(p).includes(e.global)).length;
+      lines.push(` pool ${p.name}: netmask ${p.mask}`, `\tstart ${p.start} end ${p.end}`, `\ttype generic, total addresses ${total}, allocated ${used} (${total ? Math.floor((used / total) * 100) : 0}%), misses 0`);
+    }
+  });
+  await iosOut(device, ...lines);
+}
+
+async function clearNat(c) {
+  window.NetLogic.clearNatTranslations(c.device.id);
+  return null;
+}
+
+async function clearAclCounters(c) {
+  window.NetLogic.clearAclMatches(c.device.id);
+  return null;
+}
+
+// running-config: インターフェースの ACL / NAT の行
+function iosIfAclNatLines(cfg) {
+  const L = [];
+  if (cfg.aclIn) L.push(` ip access-group ${cfg.aclIn} in`);
+  if (cfg.aclOut) L.push(` ip access-group ${cfg.aclOut} out`);
+  if (cfg.nat) L.push(` ip nat ${cfg.nat}`);
+  return L;
+}
+
+// running-config: NAT と ACL の行(グローバル)
+function iosNatConfigLines(device) {
+  const nat = device.nat;
+  const L = [];
+  nat.pools.forEach((p) => L.push(`ip nat pool ${p.name} ${p.start} ${p.end} netmask ${p.mask}`));
+  nat.rules.forEach((r) => L.push(natRuleText(r)));
+  nat.statics.forEach((s) => L.push(`ip nat inside source static ${s.local} ${s.global}`));
+  return L;
+}
+
+function iosAclConfigLines(device) {
+  const N = window.NetLogic;
+  const L = [];
+  device.acls.filter((a) => a.named).forEach((a) => {
+    L.push(`ip access-list ${a.type} ${a.name}`);
+    a.entries.forEach((e) => L.push(` ${N.aclEntryText(a, e, 'cfg')}`));
+  });
+  device.acls.filter((a) => !a.named).forEach((a) => {
+    a.entries.forEach((e) => L.push(`access-list ${a.name} ${N.aclEntryText(a, e, 'cfg')}`));
+  });
+  if (L.length) L.push('!');
+  return L;
 }
