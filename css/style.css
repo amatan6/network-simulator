@@ -258,6 +258,7 @@ body[data-mode="ping"] .device:hover { outline: 2px dashed #ea580c; }
 }
 
 .port-dot.connected { background: #10b981; border-color: #047857; }
+.port-dot.shut { background: #ef4444; border-color: #991b1b; }
 .port-dot.unconnected { background: #fff; }
 .port-dot.pending {
   background: #f59e0b;
@@ -690,6 +691,8 @@ body[data-mode="delete"] .port-dot:hover {
 }
 
 .cable-line.unused { stroke: #d1d5db; stroke-dasharray: 4 4; }
+.cable-line.down { stroke: #ef4444; stroke-dasharray: 6 4; }
+.cli-open { margin: 4px 0 8px; }
 
 .wifi-link {
   stroke: #0891b2;
@@ -824,6 +827,7 @@ body[data-mode="delete"] .port-dot:hover {
 .cmd-out .c-prompt { color: #4ade80; }
 .cmd-out .c-err { color: #f87171; }
 .cmd-out .c-ok { color: #f9fafb; font-weight: 600; }
+.cmd-out .c-sys { color: #fbbf24; }
 
 .cmd-line {
   display: flex;

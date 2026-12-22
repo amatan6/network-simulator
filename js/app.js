@@ -588,7 +588,7 @@ function renderDevices() {
       const dot = document.createElement('div');
       const connected = isPortConnected(device.id, port.id);
       const pending = pendingPort && pendingPort.deviceId === device.id && pendingPort.portId === port.id;
-      dot.className = 'port-dot' + (connected ? ' connected' : ' unconnected') + (pending ? ' pending' : '');
+      dot.className = 'port-dot' + (connected ? ' connected' : ' unconnected') + (pending ? ' pending' : '') + (port.shutdown ? ' shut' : '');
       dot.style.left = `${offset.x}px`;
       dot.style.top = `${offset.y}px`;
       let vlanInfo = '';
@@ -603,10 +603,10 @@ function renderDevices() {
       }
       if (device.type === 'router') {
         const subs = device.subinterfaces.filter((s) => s.parentPort === port.id);
-        if (subs.length > 0) vlanInfo = ` [サブIF: ${subs.map((s) => `.${s.vlan} ${s.ip || ''}`).join(', ')}]`;
+        if (subs.length > 0) vlanInfo = ` [サブIF: ${subs.map((s) => `.${window.NetLogic.subifNum(s)} ${s.ip || ''}`).join(', ')}]`;
       }
       if (isHostDevice(device) && device.conn === 'wifi') dot.classList.add('wifi-off');
-      dot.title = `${port.name}${port.ip ? ` : ${port.ip}` : ''}${vlanInfo} ${connected ? '(接続済み)' : '(未接続)'}`;
+      dot.title = `${port.name}${port.ip ? ` : ${port.ip}` : ''}${vlanInfo} ${connected ? '(接続済み)' : '(未接続)'}${port.shutdown ? ' [shutdown]' : ''}`;
       dot.addEventListener('click', (e) => {
         e.stopPropagation();
         onPortClick(device.id, port.id);
@@ -645,11 +645,14 @@ function renderCables() {
     const trunk = isTrunkEnd(fromDevice, conn.fromPort) || isTrunkEnd(toDevice, conn.toPort);
     const radio = fromDevice.type === 'satellite' || toDevice.type === 'satellite';
     const unused = (isHostDevice(fromDevice) && fromDevice.conn === 'wifi') || (isHostDevice(toDevice) && toDevice.conn === 'wifi');
+    const portOf = (dev, id) => dev.ports.find((p) => p.id === id) || {};
+    const shut = portOf(fromDevice, conn.fromPort).shutdown || portOf(toDevice, conn.toPort).shutdown;
     let cls = 'cable-line';
     let tip = '';
     if (radio) { cls += ' radio'; tip = '衛星回線(電波)'; }
     else if (trunk) { cls += ' trunk'; tip = 'トランクリンク(802.1Q)'; }
     if (unused) { cls += ' unused'; tip = 'Wi-Fi接続中のため、このケーブルは使われていません'; }
+    if (shut) { cls += ' down'; tip = 'shutdown しているポートがあるため、このリンクはダウンしています'; }
     line.setAttribute('class', cls);
     if (tip) {
       const title = document.createElementNS('http://www.w3.org/2000/svg', 'title');
@@ -683,6 +686,12 @@ function renderCables() {
   });
 }
 
+// ポートの状態アイコン(🟢 リンクアップ / ⚪ 未接続 / ⛔ shutdown)
+function portStateIcon(device, port) {
+  if (port.shutdown) return '<span title="shutdown 中">⛔</span>';
+  return isPortConnected(device.id, port.id) ? '🟢' : '⚪';
+}
+
 function fieldRow(id, label, value, placeholder) {
   return `<label>${label}
     <input id="${id}" value="${escapeHtml(value || '')}" placeholder="${placeholder}">
@@ -706,6 +715,9 @@ function renderConfigPanel() {
   const def = DEVICE_TYPES[device.type];
   let html = `<h3>${def.icon} <input id="cfg-name" value="${escapeHtml(device.name)}"></h3>`;
   html += `<p class="device-type-label">種別: ${def.label}</p>`;
+  if (device.type === 'router' || device.type === 'switch') {
+    html += '<button class="cli-open add-btn" title="IOS 風のコマンドで設定・確認する">⌨ CLI (IOS) を大きく開く</button>';
+  }
 
   if (device.type === 'pc' || device.type === 'server') {
     html += renderHostConfig(device);
@@ -723,9 +735,10 @@ function renderConfigPanel() {
     html += '<h4>インターフェース設定</h4>';
     device.ports.forEach((port) => {
       html += `<fieldset class="iface-fieldset" data-port="${port.id}">
-        <legend>${port.name} ${isPortConnected(device.id, port.id) ? '🟢' : '⚪'}</legend>
+        <legend>${port.name} ${portStateIcon(device, port)}</legend>
         ${fieldRow(`cfg-port-ip-${port.id}`, 'IPアドレス', port.ip, '192.168.1.1')}
         ${fieldRow(`cfg-port-mask-${port.id}`, 'サブネットマスク', port.mask, '255.255.255.0')}
+        <label class="check-label"><input type="checkbox" class="cfg-port-shut" data-port="${port.id}"${port.shutdown ? ' checked' : ''}> shutdown (ポートを止める)</label>
         ${renderSubinterfaces(device, port)}
       </fieldset>`;
     });
@@ -741,6 +754,7 @@ function renderConfigPanel() {
     });
     html += '</tbody></table>';
     html += '<button id="cfg-add-route">+ ルートを追加</button>';
+    html += renderConsole(device);
   } else if (device.type === 'switch') {
     ensureMirror(device);
     html += renderVlanDatabase(device);
@@ -763,6 +777,7 @@ function renderConfigPanel() {
       html += `<li><label><input type="checkbox" class="mirror-source-cb" data-port="${port.id}"${checked}${disabled}> ${port.name}</label></li>`;
     });
     html += '</ul>';
+    html += renderConsole(device);
   }
 
   html += '<button id="cfg-delete-device" class="danger-btn">この機器を削除</button>';
@@ -1115,7 +1130,7 @@ function renderSwitchports(device) {
   let html = '<h4>ポート設定 (switchport)</h4>';
   html += '<table class="cfg-table switchport-table"><thead><tr><th>ポート</th><th>モード</th><th>VLAN</th></tr></thead><tbody>';
   device.ports.forEach((p) => {
-    const conn = isPortConnected(device.id, p.id) ? '🟢' : '⚪';
+    const conn = portStateIcon(device, p);
     html += `<tr data-port="${p.id}">
       <td class="sp-name">${conn} ${p.name}</td>
       <td><select class="sp-mode">
@@ -1140,9 +1155,10 @@ function renderSubinterfaces(device, port) {
   device.subinterfaces.filter((s) => s.parentPort === port.id).forEach((s) => {
     html += `<div class="subif" data-subif="${s.id}">
       <div class="subif-head">
-        <span>${port.name}.</span>
-        <input class="subif-vlan" type="number" min="1" max="4094" value="${Number.isInteger(s.vlan) ? s.vlan : ''}" title="サブインターフェース番号 = dot1Q VLAN">
-        <span class="subif-note">dot1Q</span>
+        <span>${port.name}.${Number.isInteger(s.num) ? s.num : ''}</span>
+        ${Number.isInteger(s.num) ? '<span class="subif-note">dot1Q</span>' : ''}
+        <input class="subif-vlan" type="number" min="1" max="4094" value="${Number.isInteger(s.vlan) ? s.vlan : ''}" title="${Number.isInteger(s.num) ? 'dot1Q のVLAN番号' : 'サブインターフェース番号 = dot1Q VLAN'}">
+        ${Number.isInteger(s.num) ? '' : '<span class="subif-note">dot1Q</span>'}
         <button class="subif-delete row-delete" title="サブインターフェースを削除">×</button>
       </div>
       <input class="subif-ip" value="${escapeHtml(s.ip || '')}" placeholder="IPアドレス 例:192.168.10.1">
@@ -1279,6 +1295,15 @@ function bindConfigEvents(device) {
   } else if (device.type === 'internet') {
     bindInternetEvents(device);
   } else if (device.type === 'router') {
+    bindConsole(device);
+    configContentEl.querySelectorAll('.cfg-port-shut').forEach((cb) => {
+      cb.addEventListener('change', () => {
+        const port = device.ports.find((p) => p.id === cb.dataset.port);
+        port.shutdown = cb.checked;
+        iosLog(device, `interface ${port.name}`, cb.checked ? 'shutdown' : 'no shutdown');
+        afterConfigChange(true);
+      });
+    });
     device.ports.forEach((port) => {
       const ipInput = document.getElementById(`cfg-port-ip-${port.id}`);
       const maskInput = document.getElementById(`cfg-port-mask-${port.id}`);
@@ -1298,7 +1323,7 @@ function bindConfigEvents(device) {
       const parent = device.ports.find((p) => p.id === sub.parentPort);
       const logSub = () => {
         if (!Number.isInteger(sub.vlan)) return;
-        const cmds = [`interface ${parent.name}.${sub.vlan}`, `encapsulation dot1Q ${sub.vlan}`];
+        const cmds = [`interface ${parent.name}.${window.NetLogic.subifNum(sub)}`, `encapsulation dot1Q ${sub.vlan}`];
         if (window.NetLogic.isValidIp(sub.ip) && window.NetLogic.isValidIp(sub.mask)) cmds.push(`ip address ${sub.ip} ${sub.mask}`);
         iosLog(device, ...cmds);
       };
@@ -1332,7 +1357,7 @@ function bindConfigEvents(device) {
       });
       row.querySelector('.subif-delete').addEventListener('click', () => {
         device.subinterfaces = device.subinterfaces.filter((s) => s !== sub);
-        if (Number.isInteger(sub.vlan)) iosLog(device, `no interface ${parent.name}.${sub.vlan}`);
+        if (Number.isInteger(window.NetLogic.subifNum(sub))) iosLog(device, `no interface ${parent.name}.${window.NetLogic.subifNum(sub)}`);
         renderConfigPanel();
         renderDevices();
         autoSave();
@@ -1385,6 +1410,7 @@ function bindConfigEvents(device) {
       });
     }
   } else if (device.type === 'switch') {
+    bindConsole(device);
     bindVlanEvents(device);
     const mirror = ensureMirror(device);
     const destSelect = document.getElementById('cfg-mirror-dest');
@@ -1408,6 +1434,9 @@ function bindConfigEvents(device) {
       });
     });
   }
+
+  const cliOpen = configContentEl.querySelector('.cli-open');
+  if (cliOpen) cliOpen.addEventListener('click', () => openDock(device));
 
   document.getElementById('cfg-delete-device').addEventListener('click', () => deleteDevice(device.id));
 }

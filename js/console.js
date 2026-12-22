@@ -1,6 +1,7 @@
 /*
  * console.js
  * PC/サーバーのコマンドプロンプト (Windows のコマンドを真似たシミュレーション)
+ * ルーター/スイッチは同じ画面で IOS 風 CLI になる(コマンドの中身は js/ios.js)
  * 設定パネルの中と、画面下の大きいウィンドウ(ドック)のどちらにも出せる
  * app.js の state / log / animatePing / showPingResult / refreshDhcp などを使う
  */
@@ -35,10 +36,20 @@ const HELP_LINES = [
 
 const COMMON_TCP_PORTS = { HTTP: 80, RDP: 3389, SMB: 445, WINRM: 5985 };
 
+function hasConsole(device) {
+  return Boolean(device) && (isHostDevice(device) || isIosDevice(device));
+}
+
+function consolePrompt(device) {
+  return isIosDevice(device) ? iosPrompt(device) : 'C:\\>';
+}
+
 function getConsole(device) {
   if (!consoleState[device.id]) {
     consoleState[device.id] = {
-      lines: ['コマンドプロンプト(シミュレーション)  help でコマンド一覧', ''],
+      lines: isIosDevice(device)
+        ? ['(IOS 風 CLI のシミュレーション)  ? でコマンド一覧 / Tab で補完 / enable → configure terminal で設定', '', 'Press RETURN to get started.', '']
+        : ['コマンドプロンプト(シミュレーション)  help でコマンド一覧', ''],
       history: [],
       histIdx: 0,
       busy: false,
@@ -53,21 +64,26 @@ function getConsole(device) {
 
 function consoleLineClass(t) {
   if (/^C:\\>/.test(t) || t === '^C') return 'c-prompt';
+  if (/^[!.]+$/.test(t)) return t.includes('!') ? 'c-ok' : 'c-err';
+  if (/^%[A-Z0-9]+-\d-/.test(t)) return 'c-sys';
+  if (/^%|^ *\^$|Success rate is 0 percent|^Bad mask|^Translating "/.test(t)) return 'c-err';
+  if (/Success rate is [1-9]|^\[OK\]$/.test(t)) return 'c-ok';
   if (/タイムアウト|失敗|エラー|見つかりません|見つけられません|認識されていません|解決できません|拒否|failed|: False|警告|切断されました|接続されていません|Non-existent|使用していません/.test(t)) return 'c-err';
   if (/からの応答|: True|トレースを完了|権限のない回答|接続されました|^名前:|^Address:/.test(t)) return 'c-ok';
   return '';
 }
 
 function consoleBodyHtml(device, docked) {
-  const quick = QUICK_COMMANDS.map((c) => `<button class="cmd-quick-btn" data-cmd="${escapeHtml(c)}">${escapeHtml(c)}</button>`).join('');
+  const ios = isIosDevice(device);
+  const quick = (ios ? IOS_QUICK[device.type] : QUICK_COMMANDS).map((c) => `<button class="cmd-quick-btn" data-cmd="${escapeHtml(c)}">${escapeHtml(c)}</button>`).join('');
   return `<div class="console${docked ? ' docked' : ''}" data-dev="${device.id}">
     <div class="cmd-bar">
       ${docked ? '' : '<button class="cmd-big" title="画面の下に大きく開く">⤢ 大きく開く</button>'}
-      <button class="cmd-stop" title="実行中のコマンドを止める (Ctrl+C)">■ 停止</button>
+      <button class="cmd-stop" title="実行中のコマンドを止める (Ctrl+C${ios ? ' / IOS は本来 Ctrl+Shift+6' : ''})">■ 停止</button>
       <button class="cmd-clear" title="画面をクリア (cls)">クリア</button>
     </div>
     <pre class="cmd-out"></pre>
-    <div class="cmd-line"><span class="cmd-prompt">C:\\&gt;</span><input class="cmd-input" autocomplete="off" spellcheck="false" placeholder="help でコマンド一覧"></div>
+    <div class="cmd-line"><span class="cmd-prompt">${escapeHtml(consolePrompt(device))}</span><input class="cmd-input" autocomplete="off" spellcheck="false" placeholder="${ios ? '? でコマンド一覧 / Tab で補完' : 'help でコマンド一覧'}"></div>
     <div class="cmd-quick">${quick}</div>
   </div>`;
 }
@@ -79,19 +95,24 @@ function renderConsole(device) {
       <p class="cfg-note">画面下の大きいウィンドウで開いています。</p>
       <button class="cmd-undock add-btn">⤡ パネルに戻す</button>`;
   }
-  return `<h4>コマンドプロンプト</h4>${consoleBodyHtml(device, false)}`;
+  return `<h4>${isIosDevice(device) ? 'CLI (IOS)' : 'コマンドプロンプト'}</h4>${consoleBodyHtml(device, false)}`;
 }
 
 function paintConsole(device) {
   const cs = getConsole(device);
-  const html = cs.lines.map((t) => {
-    const c = consoleLineClass(t);
+  const html = cs.lines.map((line) => {
+    const t = typeof line === 'string' ? line : line.text;
+    const c = typeof line === 'string' ? consoleLineClass(t) : line.cls;
     return c ? `<span class="${c}">${escapeHtml(t)}</span>` : escapeHtml(t);
   }).join('\n');
+  const prompt = consolePrompt(device);
+  const secret = isIosDevice(device) && Boolean(iosState(device).pending);
   document.querySelectorAll(`.console[data-dev="${device.id}"]`).forEach((el) => {
     const out = el.querySelector('.cmd-out');
     out.innerHTML = html;
     out.scrollTop = out.scrollHeight;
+    el.querySelector('.cmd-prompt').textContent = prompt;
+    el.querySelector('.cmd-input').type = secret ? 'password' : 'text';
     el.querySelector('.cmd-stop').disabled = !cs.busy;
     el.classList.toggle('busy', cs.busy);
   });
@@ -102,7 +123,28 @@ function bindConsoleIn(root, device) {
   if (!el) return;
   const cs = getConsole(device);
   const input = el.querySelector('.cmd-input');
+  const ios = isIosDevice(device);
+  if (ios) {
+    // ? は打った瞬間にヘルプを出す(IOS と同じ。貼り付け・IME 入力でも効くよう input でも拾う)
+    input.addEventListener('input', () => {
+      if (iosState(device).pending || !input.value.endsWith('?')) return;
+      input.value = input.value.slice(0, -1);
+      iosHelpKey(device, input.value);
+    });
+  }
   input.addEventListener('keydown', (e) => {
+    if (ios && e.key === 'Tab') {
+      e.preventDefault();
+      const v = iosComplete(device, input.value);
+      if (v) input.value = v;
+      return;
+    }
+    if (ios && e.ctrlKey && (e.key === 'z' || e.key === 'Z')) {
+      e.preventDefault();
+      input.value = '';
+      iosCtrlZ(device);
+      return;
+    }
     if (e.key === 'Enter') {
       if (cs.busy) return;
       const cmd = input.value;
@@ -123,7 +165,7 @@ function bindConsoleIn(root, device) {
   });
   el.querySelectorAll('.cmd-quick-btn').forEach((btn) => {
     btn.addEventListener('click', () => {
-      if (!cs.busy) runCommand(device, btn.dataset.cmd);
+      if (!cs.busy) runCommand(device, ios ? iosQuickCommand(device, btn.dataset.cmd) : btn.dataset.cmd);
     });
   });
   el.querySelector('.cmd-stop').addEventListener('click', () => { cs.stop = true; });
@@ -143,6 +185,12 @@ function bindConsole(device) {
   if (undock) undock.addEventListener('click', closeDock);
 }
 
+function setConsoleInput(device, text) {
+  document.querySelectorAll(`.console[data-dev="${device.id}"] .cmd-input`).forEach((input) => {
+    input.value = text;
+  });
+}
+
 function focusConsole(device) {
   const dock = document.getElementById('console-dock');
   const scope = dockDeviceId === device.id ? dock : configContentEl;
@@ -152,11 +200,15 @@ function focusConsole(device) {
 
 // ---- 大きいウィンドウ(ドック) ----
 
+function dockTitle(device) {
+  return `${device.name} - ${isIosDevice(device) ? 'CLI (IOS)' : 'コマンドプロンプト'}`;
+}
+
 function openDock(device) {
   dockDeviceId = device.id;
   const dock = document.getElementById('console-dock');
   document.getElementById('dock-body').innerHTML = consoleBodyHtml(device, true);
-  document.getElementById('dock-title').textContent = `${device.name} - コマンドプロンプト`;
+  document.getElementById('dock-title').textContent = dockTitle(device);
   dock.classList.remove('hidden');
   bindConsoleIn(dock, device);
   renderConfigPanel();
@@ -174,11 +226,12 @@ function closeDock() {
 function updateDock() {
   if (!dockDeviceId) return;
   const device = getDevice(dockDeviceId);
-  if (!device || !isHostDevice(device)) {
+  if (!hasConsole(device)) {
     closeDock();
     return;
   }
-  document.getElementById('dock-title').textContent = `${device.name} - コマンドプロンプト`;
+  document.getElementById('dock-title').textContent = dockTitle(device);
+  paintConsole(device);
 }
 
 function initDock() {
@@ -699,6 +752,10 @@ async function cmdGetmac(device) {
 }
 
 async function runCommand(device, raw) {
+  if (isIosDevice(device)) {
+    await runIosCommand(device, raw);
+    return;
+  }
   const cs = getConsole(device);
   if (cs.busy) return;
   const line = raw.trim();
