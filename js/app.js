@@ -14,7 +14,7 @@ const DEVICE_TYPES = {
     portNames: ['NIC'],
   },
   switch: {
-    label: 'スイッチ', icon: '🔀', width: 160, height: 56,
+    label: 'スイッチ', icon: '🔀', width: 160, height: 64,
     portNames: ['Fa0/1', 'Fa0/2', 'Fa0/3', 'Fa0/4', 'Fa0/5', 'Fa0/6', 'Fa0/7', 'Fa0/8'],
   },
   router: {
@@ -279,12 +279,14 @@ function deleteConnection(connectionId) {
 function updateModeIndicator() {
   const el = document.getElementById('mode-indicator');
   const texts = {
-    select: '🖱 選択/移動モード：機器をドラッグで移動、クリックで設定を開きます',
-    connect: '🔌 ケーブル接続モード：2つのポート(●)を順にクリックして接続します',
-    ping: '📡 Pingモード：送信元のPC/サーバーをクリック→宛先(PC・ルーター・WS3・インターネット)をクリックすると疎通確認します',
-    delete: '🗑 削除モード：機器やケーブル、ポート(●)をクリックして削除します',
+    select: ['select', '選択/移動', '機器をドラッグで移動、クリックで設定を開きます'],
+    connect: ['cable', 'ケーブル接続', '2つのポート(●)を順にクリックして接続します'],
+    ping: ['ping', 'Ping', '送信元のPC/サーバーをクリック→宛先(PC・ルーター・WS3・インターネット)をクリックすると疎通確認します'],
+    delete: ['delete', '削除', '機器やケーブル、ポート(●)をクリックして削除します'],
   };
-  el.textContent = texts[mode] || '';
+  const t = texts[mode];
+  el.dataset.mode = mode;
+  el.innerHTML = t ? `<b>${uiIcon(t[0], 14)} ${t[1]}モード</b><br>${t[2]}` : '';
 }
 
 // ---- クリック処理 ----
@@ -433,7 +435,7 @@ function runPingIp(srcId, ip, count) {
 }
 
 function showPingResult(result) {
-  log((result.success ? '✅ ' : '❌ ') + result.message);
+  log((result.success ? '✅ ' : '<span class="lamp down"></span>') + result.message);
 
   const seen = new Set();
   [result.portPath, result.replyPortPath].forEach((path) => {
@@ -548,8 +550,8 @@ function deviceBadge(device) {
     if (device.conn === 'wifi') {
       const a = window.NetLogic.wifiAssociate(state.devices, device);
       return a && a.ok
-        ? '<div class="vlan-badge wifi-badge">📶 Wi-Fi</div>'
-        : '<div class="vlan-badge wifi-badge ng" title="Wi-Fi未接続">📶 未接続</div>';
+        ? `<div class="vlan-badge wifi-badge">${uiIcon('wifi', 10)}Wi-Fi</div>`
+        : `<div class="vlan-badge wifi-badge ng" title="Wi-Fi未接続">${uiIcon('wifi', 10)}未接続</div>`;
     }
     const att = window.NetLogic.attachedSwitchPort(state.devices, state.connections, device.id, device.ports[0].id);
     if (att) {
@@ -561,8 +563,8 @@ function deviceBadge(device) {
   if (device.type === 'ws3') {
     const st = window.NetLogic.ws3Status(state.devices, state.connections, device);
     return st.uplink.ok
-      ? '<div class="vlan-badge ws3-badge ok" title="衛星回線 接続中">📡 接続中</div>'
-      : `<div class="vlan-badge ws3-badge ng" title="${escapeHtml(st.uplink.message)}">📡 未接続</div>`;
+      ? `<div class="vlan-badge ws3-badge ok" title="衛星回線 接続中">${uiIcon('satlink', 10)}接続中</div>`
+      : `<div class="vlan-badge ws3-badge ng" title="${escapeHtml(st.uplink.message)}">${uiIcon('satlink', 10)}未接続</div>`;
   }
   return '';
 }
@@ -584,7 +586,7 @@ function renderDevices() {
 
     const sub = deviceSubLabel(device);
     el.innerHTML = `
-      <div class="device-icon">${def.icon}</div>
+      <div class="device-icon">${deviceIcon(device.type, device.type === 'router' ? 36 : 30)}</div>
       <div class="device-label">${escapeHtml(device.name)}</div>
       ${sub ? `<div class="device-ip">${escapeHtml(sub)}</div>` : ''}
       ${deviceBadge(device)}
@@ -595,7 +597,10 @@ function renderDevices() {
       const dot = document.createElement('div');
       const connected = isPortConnected(device.id, port.id);
       const pending = pendingPort && pendingPort.deviceId === device.id && pendingPort.portId === port.id;
-      dot.className = 'port-dot' + (connected ? ' connected' : ' unconnected') + (pending ? ' pending' : '') + (port.shutdown ? ' shut' : '');
+      const link = window.NetLogic.portStatus(state.devices, state.connections, device.id, port.id);
+      dot.className = 'port-dot' + (connected ? ' connected' : ' unconnected') + (pending ? ' pending' : '')
+        + (port.shutdown ? ' shut' : '') + (connected && link === 'down' ? ' linkdown' : '');
+      dot.dataset.name = port.name;
       dot.style.left = `${offset.x}px`;
       dot.style.top = `${offset.y}px`;
       let vlanInfo = '';
@@ -613,7 +618,8 @@ function renderDevices() {
         if (subs.length > 0) vlanInfo = ` [サブIF: ${subs.map((s) => `.${window.NetLogic.subifNum(s)} ${s.ip || ''}`).join(', ')}]`;
       }
       if (isHostDevice(device) && device.conn === 'wifi') dot.classList.add('wifi-off');
-      dot.title = `${port.name}${port.ip ? ` : ${port.ip}` : ''}${vlanInfo} ${connected ? '(接続済み)' : '(未接続)'}${port.shutdown ? ' [shutdown]' : ''}`;
+      const linkText = port.shutdown ? '(shutdown)' : !connected ? '(未接続)' : link === 'up' ? '(リンク up)' : '(リンク down)';
+      dot.title = `${port.name}${port.ip ? ` : ${port.ip}` : ''}${vlanInfo} ${linkText}`;
       dot.addEventListener('click', (e) => {
         e.stopPropagation();
         onPortClick(device.id, port.id);
@@ -672,6 +678,21 @@ function renderCables() {
       if (mode === 'delete') deleteConnection(conn.id);
     });
     svgEl.appendChild(line);
+    if (trunk && !unused) {
+      cableText((p1.x + p2.x) / 2, (p1.y + p2.y) / 2, 'trunk', 'cable-tag trunk-tag');
+    }
+    if (showPortLabels && !radio) {
+      [[fromDevice, conn.fromPort, p1, p2], [toDevice, conn.toPort, p2, p1]].forEach(([dev, portId, a, b]) => {
+        if (!PORT_LABEL_TYPES.has(dev.type)) return;
+        const len = Math.hypot(b.x - a.x, b.y - a.y) || 1;
+        // ケーブルが機器の枠から出たところの少し先に置く(枠の下に隠れないように)
+        const name = portOf(dev, portId).name || '';
+        // 文字の大きさのぶん離す(横向きのケーブルは文字の幅、縦向きは高さ)
+        const clear = Math.abs((b.x - a.x) / len) * (name.length * 3.2 + 3) + Math.abs((b.y - a.y) / len) * 7 + 4;
+        const d = Math.min(boxExitT(dev, a, b) * len + clear, len * 0.5);
+        cableText(a.x + ((b.x - a.x) / len) * d, a.y + ((b.y - a.y) / len) * d, name, 'port-label');
+      });
+    }
   });
 
   // Wi-Fiの接続(ケーブルではないので点線で表示)
@@ -693,10 +714,50 @@ function renderCables() {
   });
 }
 
-// ポートの状態アイコン(🟢 リンクアップ / ⚪ 未接続 / ⛔ shutdown)
+// ケーブルの上に文字を出す(白いふちどり付き)
+function cableText(x, y, text, cls) {
+  const t = document.createElementNS('http://www.w3.org/2000/svg', 'text');
+  t.setAttribute('x', x);
+  t.setAttribute('y', y);
+  t.setAttribute('class', cls);
+  t.setAttribute('text-anchor', 'middle');
+  t.setAttribute('dominant-baseline', 'central');
+  t.textContent = text;
+  svgEl.appendChild(t);
+}
+
+// 線分 a→b が機器の四角から出ていく位置(0〜1)
+function boxExitT(dev, a, b) {
+  const def = DEVICE_TYPES[dev.type];
+  const dx = b.x - a.x;
+  const dy = b.y - a.y;
+  let t1 = 1;
+  [[dx, dev.x - 1 - a.x, dev.x + def.width + 1 - a.x], [dy, dev.y - 1 - a.y, dev.y + def.height + 1 - a.y]].forEach(([dd, lo, hi]) => {
+    if (dd === 0) return;
+    t1 = Math.min(t1, Math.max(lo / dd, hi / dd));
+  });
+  return Math.max(0, t1);
+}
+
+// ポート名をケーブルの端に出す機器(CCNA で使うもの)
+const PORT_LABEL_TYPES = new Set(['router', 'switch']);
+let showPortLabels = localStorage.getItem('netsim-port-labels') !== 'off';
+
+function setPortLabels(on) {
+  showPortLabels = on;
+  localStorage.setItem('netsim-port-labels', on ? 'on' : 'off');
+  const btn = document.getElementById('btn-port-labels');
+  if (btn) btn.setAttribute('aria-pressed', String(on));
+  renderCables();
+}
+
+// ポートの状態ランプ(緑 = リンク up / 赤 = down・shutdown / 灰 = 未接続)
 function portStateIcon(device, port) {
-  if (port.shutdown) return '<span title="shutdown 中">⛔</span>';
-  return isPortConnected(device.id, port.id) ? '🟢' : '⚪';
+  if (port.shutdown) return '<span class="lamp down" title="shutdown 中"></span>';
+  if (!isPortConnected(device.id, port.id)) return '<span class="lamp off" title="未接続"></span>';
+  return window.NetLogic.portStatus(state.devices, state.connections, device.id, port.id) === 'up'
+    ? '<span class="lamp up" title="リンク up"></span>'
+    : '<span class="lamp down" title="リンク down(相手側が shutdown など)"></span>';
 }
 
 function fieldRow(id, label, value, placeholder) {
@@ -720,10 +781,10 @@ function renderConfigPanel() {
   }
   configPanelEl.classList.remove('hidden');
   const def = DEVICE_TYPES[device.type];
-  let html = `<h3>${def.icon} <input id="cfg-name" value="${escapeHtml(device.name)}"></h3>`;
+  let html = `<h3>${deviceIcon(device.type, 28)}<input id="cfg-name" value="${escapeHtml(device.name)}"></h3>`;
   html += `<p class="device-type-label">種別: ${def.label}</p>`;
   if (device.type === 'router' || device.type === 'switch') {
-    html += '<button class="cli-open add-btn" title="IOS 風のコマンドで設定・確認する">⌨ CLI (IOS) を大きく開く</button>';
+    html += `<button class="cli-open add-btn" title="IOS 風のコマンドで設定・確認する">${uiIcon('terminal', 14)} CLI (IOS) を大きく開く</button>`;
   }
 
   if (device.type === 'pc' || device.type === 'server') {
@@ -893,11 +954,11 @@ function renderHostConfig(device) {
     html += `<label>Wi-Fiパスワード${pathInput(device, 'wifi.password', 'WPA2のパスワード', { rerender: true })}</label>`;
     const a = window.NetLogic.wifiAssociate(state.devices, device);
     html += a.ok
-      ? `<p class="port-status">🟢 ${escapeHtml(a.ws3.name)} のWi-Fiに接続中</p>`
+      ? `<p class="port-status"><span class="lamp up"></span>${escapeHtml(a.ws3.name)} のWi-Fiに接続中</p>`
       : `<p class="port-status warn">⚠ ${escapeHtml(a.message)}</p>`;
     if (ssids.length === 0) html += '<p class="cfg-note">見えるSSIDがありません(SSIDを通知しないWS3は直接入力)</p>';
   } else {
-    html += `<p class="port-status">ポート状態: ${isPortConnected(device.id, port.id) ? '🟢 接続済み' : '⚪ 未接続'}</p>`;
+    html += `<p class="port-status">ポート状態: ${portStateIcon(device, port)} ${isPortConnected(device.id, port.id) ? '接続済み' : '未接続'}</p>`;
   }
 
   html += '<h4>IPアドレス (IPv4)</h4>';
@@ -905,7 +966,7 @@ function renderHostConfig(device) {
   if (device.ipMode === 'dhcp') {
     const info = device.dhcpInfo || {};
     html += info.ok
-      ? `<p class="port-status">🟢 ${escapeHtml(info.server)} からDHCPで取得</p>`
+      ? `<p class="port-status"><span class="lamp up"></span>${escapeHtml(info.server)} からDHCPで取得</p>`
       : `<p class="port-status warn">⚠ DHCPで取得できません: ${escapeHtml(info.message || '')}</p>`;
     html += `<table class="cfg-table kv-table">
       <tr><th>IPアドレス</th><td>${escapeHtml(port.ip)}</td></tr>
@@ -933,9 +994,9 @@ function renderWs3Config(device) {
   const st = window.NetLogic.ws3Status(state.devices, state.connections, device);
   let html = '<h4>状態</h4>';
   html += `<table class="cfg-table kv-table">
-    <tr><th>SIM</th><td>${w.sim ? '🟢 正常' : '❌ SIMカードが挿入されていないか、または無効です'}</td></tr>
-    <tr><th>衛星</th><td>${w.satellite ? '🟢 捕捉中' : '❌ 圏外(捕捉できません)'}</td></tr>
-    <tr><th>回線</th><td>${st.uplink.ok ? `🟢 ${escapeHtml(w.apn)} 接続中` : `⚠ ${escapeHtml(st.uplink.message)}`}</td></tr>
+    <tr><th>SIM</th><td>${w.sim ? '<span class="lamp up"></span>正常' : '<span class="lamp down"></span>SIMカードが挿入されていないか、または無効です'}</td></tr>
+    <tr><th>衛星</th><td>${w.satellite ? '<span class="lamp up"></span>捕捉中' : '<span class="lamp down"></span>圏外(捕捉できません)'}</td></tr>
+    <tr><th>回線</th><td>${st.uplink.ok ? `<span class="lamp up"></span>${escapeHtml(w.apn)} 接続中` : `⚠ ${escapeHtml(st.uplink.message)}`}</td></tr>
     <tr><th>Wi-Fi接続端末</th><td>${escapeHtml(st.wifiClients.join(', ') || 'なし')}</td></tr>
   </table>`;
   html += pathCheck(device, 'ws3.sim', 'SIMカードを挿入');
@@ -1759,6 +1820,9 @@ function initToolbar() {
     log('新規トポロジーを作成しました');
   });
 
+  document.getElementById('btn-port-labels').addEventListener('click', () => setPortLabels(!showPortLabels));
+  document.getElementById('btn-port-labels').setAttribute('aria-pressed', String(showPortLabels));
+
   document.getElementById('config-close').addEventListener('click', () => {
     selectedDeviceId = null;
     render();
@@ -1779,6 +1843,7 @@ function setMode(newMode) {
 }
 
 function init() {
+  applyUiIcons();
   initPaletteDragDrop();
   initToolbar();
   const loaded = loadFromStorage();

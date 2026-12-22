@@ -9,19 +9,31 @@
 </head>
 <body data-mode="select">
   <header class="toolbar">
-    <h1>🌐 ネットワーク構成シミュレーター</h1>
+    <h1><span class="logo" data-icon="logo" data-icon-size="20"></span>ネットワーク構成シミュレーター</h1>
     <div class="toolbar-actions">
-      <button id="btn-mode-select" class="mode-btn active" data-mode="select">🖱 選択/移動</button>
-      <button id="btn-mode-connect" class="mode-btn" data-mode="connect">🔌 ケーブル接続</button>
-      <button id="btn-mode-ping" class="mode-btn" data-mode="ping">📡 Ping</button>
-      <button id="btn-mode-delete" class="mode-btn" data-mode="delete">🗑 削除</button>
-      <span class="toolbar-divider"></span>
-      <button id="btn-save">💾 保存</button>
-      <button id="btn-export">⬇ 書き出し</button>
-      <button id="btn-import">⬆ 読み込み</button>
-      <button id="btn-clear">🆕 新規</button>
-      <button id="btn-sample-ws3" title="PC(有線)とノートPC(Wi-Fi)をWS3から衛星経由でインターネットにつなぐサンプル">🛰 WS3サンプル</button>
-      <button id="btn-exercises" class="ex-open-btn" title="CCNA風の練習問題(設定・故障を直す)を読み込んで自動採点">📝 練習問題</button>
+      <div class="tb-group" role="group" aria-label="操作モード">
+        <span class="tb-group-label">操作</span>
+        <button id="btn-mode-select" class="mode-btn active" data-mode="select" data-icon="select" title="機器を動かす・クリックで設定を開く">選択/移動</button>
+        <button id="btn-mode-connect" class="mode-btn" data-mode="connect" data-icon="cable" title="ポートを2つ順にクリックしてケーブルでつなぐ">ケーブル接続</button>
+        <button id="btn-mode-ping" class="mode-btn" data-mode="ping" data-icon="ping" title="送信元と宛先を順にクリックして疎通確認">Ping</button>
+        <button id="btn-mode-delete" class="mode-btn danger-mode" data-mode="delete" data-icon="delete" title="機器・ケーブルをクリックして削除">削除</button>
+      </div>
+      <div class="tb-group" role="group" aria-label="ファイル">
+        <span class="tb-group-label">ファイル</span>
+        <button id="btn-save" data-icon="save" title="ブラウザに保存">保存</button>
+        <button id="btn-export" data-icon="export" title="構成を JSON ファイルに書き出す">書き出し</button>
+        <button id="btn-import" data-icon="import" title="JSON ファイルから構成を読み込む">読み込み</button>
+        <button id="btn-clear" data-icon="new" title="今の構成を消して新しく作る">新規</button>
+      </div>
+      <div class="tb-group" role="group" aria-label="学ぶ">
+        <span class="tb-group-label">学ぶ</span>
+        <button id="btn-sample-ws3" data-icon="sample" title="PC(有線)とノートPC(Wi-Fi)をWS3から衛星経由でインターネットにつなぐサンプル">WS3サンプル</button>
+        <button id="btn-exercises" class="ex-open-btn" data-icon="exercise" title="CCNA風の練習問題(設定・故障を直す)を読み込んで自動採点">練習問題</button>
+      </div>
+      <div class="tb-group" role="group" aria-label="表示">
+        <span class="tb-group-label">表示</span>
+        <button id="btn-port-labels" class="toggle-btn" data-icon="ports" aria-pressed="true" title="ケーブルの両端にポート名(Gi0/0 など)を出す">ポート名</button>
+      </div>
       <input type="file" id="file-import" accept="application/json" hidden>
     </div>
   </header>
@@ -30,29 +42,36 @@
     <aside class="sidebar">
       <h2>機器パレット</h2>
       <div class="palette">
-        <div class="palette-item" draggable="true" data-type="pc">
-          <span class="palette-icon">💻</span><span class="palette-label">PC</span>
+        <div class="palette-item" draggable="true" data-type="pc" title="PC: 通信する端末">
+          <span class="palette-icon" data-device-icon="pc"></span>
+          <span class="palette-text"><span class="palette-label">PC</span><span class="palette-desc">通信する端末</span></span>
         </div>
-        <div class="palette-item" draggable="true" data-type="server">
-          <span class="palette-icon">🗄️</span><span class="palette-label">サーバー</span>
+        <div class="palette-item" draggable="true" data-type="server" title="サーバー: Web などを提供する">
+          <span class="palette-icon" data-device-icon="server"></span>
+          <span class="palette-text"><span class="palette-label">サーバー</span><span class="palette-desc">Web などを提供する</span></span>
         </div>
-        <div class="palette-item" draggable="true" data-type="switch">
-          <span class="palette-icon">🔀</span><span class="palette-label">スイッチ</span>
+        <div class="palette-item" draggable="true" data-type="switch" title="スイッチ: LAN の中をつなぐ(L2)">
+          <span class="palette-icon" data-device-icon="switch"></span>
+          <span class="palette-text"><span class="palette-label">スイッチ</span><span class="palette-desc">LAN の中をつなぐ(L2)</span></span>
         </div>
-        <div class="palette-item" draggable="true" data-type="router">
-          <span class="palette-icon">📡</span><span class="palette-label">ルーター</span>
+        <div class="palette-item" draggable="true" data-type="router" title="ルーター: LAN と LAN をつなぐ(L3)">
+          <span class="palette-icon" data-device-icon="router"></span>
+          <span class="palette-text"><span class="palette-label">ルーター</span><span class="palette-desc">LAN と LAN をつなぐ(L3)</span></span>
         </div>
-        <div class="palette-item" draggable="true" data-type="ws3">
-          <span class="palette-icon">📶</span><span class="palette-label">WS3</span>
+        <div class="palette-item" draggable="true" data-type="ws3" title="WS3: 衛星回線の端末・Wi-Fi">
+          <span class="palette-icon" data-device-icon="ws3"></span>
+          <span class="palette-text"><span class="palette-label">WS3</span><span class="palette-desc">衛星回線の端末・Wi-Fi</span></span>
         </div>
-        <div class="palette-item" draggable="true" data-type="satellite">
-          <span class="palette-icon">🛰️</span><span class="palette-label">衛星</span>
+        <div class="palette-item" draggable="true" data-type="satellite" title="衛星: 宇宙を経由する回線">
+          <span class="palette-icon" data-device-icon="satellite"></span>
+          <span class="palette-text"><span class="palette-label">衛星</span><span class="palette-desc">宇宙を経由する回線</span></span>
         </div>
-        <div class="palette-item" draggable="true" data-type="internet">
-          <span class="palette-icon">☁️</span><span class="palette-label">インターネット</span>
+        <div class="palette-item" draggable="true" data-type="internet" title="インターネット: 外の世界(8.8.8.8 など)">
+          <span class="palette-icon" data-device-icon="internet"></span>
+          <span class="palette-text"><span class="palette-label">インターネット</span><span class="palette-desc">外の世界(8.8.8.8 など)</span></span>
         </div>
       </div>
-      <p class="hint">パレットからキャンバスへドラッグ&ドロップで配置</p>
+      <p class="hint">キャンバスへドラッグして置く</p>
 
       <div id="mode-indicator" class="mode-indicator"></div>
 
@@ -93,10 +112,11 @@
     </div>
   </div>
 
+  <script src="js/icons.js"></script>
   <script src="js/network.js"></script>
   <script src="js/app.js"></script>
   <script src="js/console.js"></script>
   <script src="js/ios.js"></script>
-<script src="js/exercises.js"></script>
+  <script src="js/exercises.js"></script>
 </body>
 </html>

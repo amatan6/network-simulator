@@ -99,8 +99,8 @@ body {
 
 .palette {
   display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 8px;
+  grid-template-columns: 1fr;
+  gap: 6px;
 }
 
 .palette-item {
@@ -119,6 +119,25 @@ body {
 .palette-item:active { cursor: grabbing; }
 .palette-icon { font-size: 24px; }
 .palette-label { font-size: 12px; }
+
+/* パレット: 左にアイコン、右に名前と一言説明 */
+.palette-item {
+  flex-direction: row;
+  justify-content: flex-start;
+  gap: 10px;
+  padding: 6px 8px;
+  transition: border-color .12s, box-shadow .12s, transform .12s;
+}
+.palette-item:hover {
+  border-color: #93c5fd;
+  background: #fff;
+  box-shadow: 0 2px 6px rgba(37, 99, 235, .15);
+  transform: translateX(2px);
+}
+.palette-icon { width: 34px; height: 34px; flex-shrink: 0; display: flex; align-items: center; justify-content: center; }
+.palette-text { display: flex; flex-direction: column; min-width: 0; }
+.palette-label { font-size: 13px; font-weight: 600; color: #111827; }
+.palette-desc { font-size: 10.5px; color: #6b7280; line-height: 1.3; }
 
 .hint {
   font-size: 11px;
@@ -223,7 +242,8 @@ body[data-mode="delete"] .cable-line:hover {
   box-shadow: 0 1px 3px rgba(0,0,0,0.12);
 }
 
-.device-icon { font-size: 26px; line-height: 1; }
+.device-icon { font-size: 26px; line-height: 0; }
+.dev-svg { display: block; }
 .device-label { font-size: 11px; margin-top: 2px; font-weight: 600; }
 .device-ip { font-size: 10px; color: #4b5563; }
 
@@ -259,8 +279,25 @@ body[data-mode="ping"] .device:hover { outline: 2px dashed #ea580c; }
 }
 
 .port-dot.connected { background: #10b981; border-color: #047857; }
-.port-dot.shut { background: #ef4444; border-color: #991b1b; }
-.port-dot.unconnected { background: #fff; }
+.port-dot.linkdown, .port-dot.shut { background: #ef4444; border-color: #991b1b; }
+.port-dot.unconnected { background: #e5e7eb; border-color: #6b7280; }
+
+/* ポートにマウスを乗せたらポート名を出す */
+.port-dot[data-name]:hover::after {
+  content: attr(data-name);
+  position: absolute;
+  left: 50%;
+  bottom: 14px;
+  transform: translateX(-50%);
+  white-space: nowrap;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: #111827;
+  color: #fff;
+  font-size: 10px;
+  font-weight: 600;
+  pointer-events: none;
+}
 .port-dot.pending {
   background: #f59e0b;
   border-color: #b45309;
@@ -995,3 +1032,88 @@ body[data-mode="delete"] .port-dot:hover {
 .ex-answer { background: #111827; color: #e5e7eb; padding: 8px 10px; border-radius: 6px; font-size: 12px; white-space: pre-wrap; margin: 0; }
 .toolbar .ex-open-btn:hover { background: #fde68a; }
 .ospf-list li.muted { color: #9ca3af; }
+
+/* ---- 見た目の改善(アイコン・ツールバー・ランプ) ---- */
+.toolbar { flex-wrap: wrap; row-gap: 6px; }
+.toolbar h1 { display: flex; align-items: center; gap: 8px; }
+.toolbar h1 .logo { display: inline-flex; color: #60a5fa; }
+.toolbar-actions { gap: 8px; }
+.tb-group {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 4px 3px 8px;
+  border: 1px solid #374151;
+  border-radius: 8px;
+  background: #1f2937;
+}
+.tb-group-label {
+  font-size: 10px;
+  color: #9ca3af;
+  margin-right: 2px;
+  letter-spacing: .05em;
+}
+.toolbar-actions button {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 9px;
+}
+.toolbar-actions .ui-svg { flex-shrink: 0; }
+.mode-btn.danger-mode.active { background: #dc2626; border-color: #dc2626; }
+.toggle-btn[aria-pressed="true"] { background: #065f46; border-color: #10b981; }
+.toggle-btn[aria-pressed="false"] { color: #9ca3af; }
+
+.mode-indicator .ui-svg { vertical-align: -2px; }
+.mode-indicator[data-mode="connect"] { background: #ecfdf5; border-color: #a7f3d0; color: #065f46; }
+.mode-indicator[data-mode="ping"] { background: #fff7ed; border-color: #fed7aa; color: #9a3412; }
+.mode-indicator[data-mode="delete"] { background: #fef2f2; border-color: #fecaca; color: #991b1b; }
+
+/* 機器の枠の色(アイコンの色とそろえる) */
+.device { border-width: 2px; }
+.device:hover { box-shadow: 0 3px 8px rgba(0, 0, 0, .15); }
+.device-switch { background: #f8fffb; }
+.device-router { background: #fffaf5; }
+
+.vlan-badge { display: inline-flex; align-items: center; gap: 2px; }
+.vlan-badge .ui-svg { stroke-width: 2.6; }
+
+/* ケーブルの両端のポート名・トランクの印 */
+#cable-layer text { pointer-events: none; user-select: none; }
+.port-label {
+  font-size: 10px;
+  font-weight: 600;
+  fill: #1f2937;
+  paint-order: stroke;
+  stroke: #fff;
+  stroke-width: 3.5px;
+  stroke-linejoin: round;
+}
+.cable-tag {
+  font-size: 10px;
+  font-weight: 700;
+  paint-order: stroke;
+  stroke: #fff;
+  stroke-width: 4px;
+  stroke-linejoin: round;
+}
+.trunk-tag { fill: #c2410c; }
+
+/* 状態ランプ(設定パネル) */
+.lamp {
+  display: inline-block;
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  margin: 0 4px 0 1px;
+  vertical-align: 0;
+  border: 1px solid rgba(0, 0, 0, .25);
+}
+.lamp.up { background: #10b981; box-shadow: 0 0 4px rgba(16, 185, 129, .7); }
+.lamp.down { background: #ef4444; }
+.lamp.off { background: #e5e7eb; }
+
+#config-content h3 { display: flex; align-items: center; gap: 6px; padding-right: 22px; }
+#config-content h3 .dev-svg { flex-shrink: 0; }
+#config-content h3 input { flex: 1; min-width: 0; margin-top: 0; }
+.cli-open { display: inline-flex; align-items: center; gap: 5px; }
