@@ -77,6 +77,7 @@ body {
   flex: 1;
   display: flex;
   min-height: 0;
+  position: relative;
 }
 
 .sidebar {
@@ -947,3 +948,49 @@ body[data-mode="delete"] .port-dot:hover {
 .cfg-note.warn { color: #b45309; }
 .svi-table input[type="checkbox"] { width: auto; }
 .svi-table th { white-space: nowrap; }
+
+/* ---- 練習問題 ---- */
+.toolbar .ex-open-btn { background: #fef3c7; border-color: #f59e0b; color: #78350f; font-weight: 600; }
+.ex-list-box { width: min(640px, 100%); }
+.ex-list { display: flex; flex-direction: column; gap: 6px; overflow-y: auto; max-height: 60vh; }
+.ex-item {
+  display: flex; align-items: center; gap: 10px; width: 100%;
+  padding: 9px 10px; text-align: left; font-size: 14px;
+  border: 1px solid var(--border); border-radius: 8px; background: #fff; cursor: pointer;
+}
+.ex-item:hover { background: #eff6ff; border-color: #93c5fd; }
+.ex-num { width: 22px; color: #6b7280; text-align: right; }
+.ex-title { flex: 1; }
+.ex-level { color: #d97706; letter-spacing: 1px; font-size: 12px; }
+.ex-done { width: 20px; }
+.ex-kind { flex-shrink: 0; padding: 1px 7px; border-radius: 10px; font-size: 11px; font-weight: 700; color: #fff; }
+.ex-kind.kind-設定 { background: #2563eb; }
+.ex-kind.kind-故障 { background: #dc2626; }
+.ex-kind.kind-業務 { background: #7c3aed; }
+
+.ex-panel {
+  position: absolute; left: 232px; top: 10px; z-index: 30;
+  width: 330px; max-height: calc(100% - 20px); overflow-y: auto;
+  background: #fff; border: 2px solid #f59e0b; border-radius: 10px;
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.18); font-size: 13px;
+}
+.ex-head { display: flex; align-items: center; gap: 6px; padding: 8px 10px; background: #fffbeb; border-bottom: 1px solid #fde68a; position: sticky; top: 0; }
+.ex-head-title { flex: 1; font-size: 13px; }
+.ex-head button { border: none; background: none; font-size: 15px; cursor: pointer; padding: 0 4px; color: #6b7280; }
+.ex-body { padding: 8px 12px 12px; }
+.ex-goal { margin: 0 0 8px; padding-left: 20px; line-height: 1.6; }
+.ex-goal code, .ex-hints code { background: #f3f4f6; padding: 0 3px; border-radius: 3px; font-size: 12px; }
+.ex-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 8px; }
+.ex-actions button { padding: 5px 9px; font-size: 12px; border: 1px solid var(--border); border-radius: 6px; background: #f9fafb; cursor: pointer; }
+.ex-actions button.primary { background: #16a34a; border-color: #16a34a; color: #fff; font-weight: 700; }
+.ex-actions button:disabled { opacity: 0.5; cursor: default; }
+.ex-score { font-weight: 700; margin: 4px 0; }
+.ex-score.clear { color: #16a34a; font-size: 15px; }
+.ex-results { list-style: none; margin: 0 0 8px; padding: 0; line-height: 1.7; }
+.ex-results li.ok { color: #15803d; }
+.ex-results li.ng { color: #b91c1c; }
+.ex-results.pending li { color: #4b5563; }
+.ex-hints { background: #fefce8; border-radius: 6px; padding: 4px 10px; margin-bottom: 8px; }
+.ex-hints p { margin: 4px 0; line-height: 1.6; }
+.ex-answer { background: #111827; color: #e5e7eb; padding: 8px 10px; border-radius: 6px; font-size: 12px; white-space: pre-wrap; margin: 0; }
+.toolbar .ex-open-btn:hover { background: #fde68a; }
