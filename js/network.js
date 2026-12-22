@@ -134,6 +134,14 @@ function normalizeDevice(device) {
       if (!Number.isInteger(p.nativeVlan)) p.nativeVlan = 1;
     });
     if (!device.mirror) device.mirror = { destinationPort: null, sourcePorts: [] };
+    // STP(PVST+): mode = pvst | rapid-pvst、priorities = { VLAN: 値 }、disabled = STP を止めた VLAN
+    device.stp = Object.assign({ mode: 'pvst', priorities: {}, disabled: [] }, device.stp);
+    // EtherChannel: ポートの channel = { group, mode }、Port-channel の設定は portChannels
+    if (!Array.isArray(device.portChannels)) device.portChannels = [];
+    device.ports.forEach((p) => {
+      if (p.channel && !Number.isInteger(p.channel.group)) delete p.channel;
+      if (p.channel && !device.portChannels.some((po) => po.id === p.channel.group)) device.portChannels.push(newPortChannel(p.channel.group, p));
+    });
     // SVI(interface vlan = スイッチ管理用のIP)。Vlan1 は IOS と同じく最初は shutdown
     if (!Array.isArray(device.svis)) device.svis = [];
     if (!device.svis.some((v) => v.vlan === 1)) device.svis.unshift({ vlan: 1, ip: '', mask: '', shutdown: true });
@@ -323,7 +331,7 @@ function makeNet(devices, connections) {
   const adminDown = (deviceId, portId) => {
     const d = deviceMap.get(deviceId);
     const p = d && d.ports.find((x) => x.id === portId);
-    return Boolean(p && p.shutdown);
+    return Boolean(p && (p.shutdown || p.errdis));
   };
 
   connections.forEach((c) => {
@@ -379,6 +387,7 @@ function l2Search(net, startKey, startTag, isTarget) {
       if (!peer) return;
       const outTag = switchEgress(outPort, vlan);
       if (outTag === undefined) return;
+      if (l2PortBlocked(net, sw, outPort.id, vlan)) return;
       const v = `${peer}|${outTag}`;
       if (visited.has(v)) return;
       visited.add(v);
@@ -401,6 +410,8 @@ function l2Search(net, startKey, startTag, isTarget) {
 
     const vlan = switchIngress(dev, port, tag);
     if (vlan === undefined) continue;
+    // STP でブロック中・EtherChannel で suspended のポート、ストーム中の VLAN では止まる
+    if (l2PortBlocked(net, dev, port.id, vlan)) continue;
 
     // このスイッチ自身の SVI 宛て
     const sviKey = portKey(dev.id, `vlan${vlan}`);
@@ -413,6 +424,7 @@ function l2Search(net, startKey, startTag, isTarget) {
       if (!peer) continue;
       const outTag = switchEgress(outPort, vlan);
       if (outTag === undefined) continue;
+      if (l2PortBlocked(net, dev, outPort.id, vlan)) continue;
       const v = `${peer}|${outTag}`;
       if (visited.has(v)) continue;
       visited.add(v);
@@ -478,6 +490,14 @@ function attachedSwitchPort(devices, connections, deviceId, portId) {
 // スイッチ間リンクやルーター接続の設定の食い違いを列挙する(CDPの警告に相当)
 function linkIssues(net) {
   const issues = [];
+  etherChannels(net).groups.forEach((groups, swId) => groups.forEach((g) => g.members.forEach((m) => {
+    if (m.flag === 'I' || m.flag === 's') issues.push(`EtherChannel: ${net.deviceMap.get(swId).name} ${m.port.name} は ${m.flag === 's' ? 'suspended' : '束ねられていない'}(${m.why})`);
+  })));
+  const vlans = new Set();
+  net.devices.filter((d) => d.type === 'switch').forEach((d) => d.vlans.forEach((v) => vlans.add(v.id)));
+  vlans.forEach((v) => {
+    if (stpVlan(net, v).storm.size) issues.push(`VLAN ${v} にループがあり、STP が止まっているためブロードキャストストームが起きています(spanning-tree vlan ${v} で STP を動かす)`);
+  });
   net.connections.forEach((c) => {
     const a = getPort(net, portKey(c.fromDevice, c.fromPort));
     const b = getPort(net, portKey(c.toDevice, c.toPort));
@@ -522,15 +542,518 @@ function diagnoseL2(net, from, to) {
     return `${from.label} のポートにケーブルが接続されていません`;
   }
   if (!physicallyConnected(net, fromKey, toKey)) {
-    return `${from.label} から ${to.label} まで物理的な経路(ケーブル/Wi-Fi)がありません`;
+    const errs = [];
+    net.devices.forEach((d) => d.ports.forEach((p) => {
+      if (p.errdis) errs.push(`${d.name} ${p.name}(${p.errdis === 'bpduguard' ? 'BPDU ガード' : p.errdis})`);
+    }));
+    return `${from.label} から ${to.label} まで物理的な経路(ケーブル/Wi-Fi)がありません`
+      + (errs.length ? `。err-disabled で止まっているポート: ${errs.join(', ')}` : '');
   }
   const issues = linkIssues(net);
-  return `物理的にはつながっていますが、VLAN設定により通信できません`
+  return `物理的にはつながっていますが、L2(VLAN・STP・EtherChannel)の設定により通信できません`
     + ` (${from.label}: ${describeAttachment(net, from.deviceId, from.portId)}`
     + ` / ${to.label}: ${describeAttachment(net, to.deviceId, to.portId)})。`
     + (issues.length > 0
       ? `【設定の食い違い】${issues.join(' / ')}`
       : 'アクセスVLAN・トランクの許可VLAN・VLANデータベース・サブインターフェースのdot1Q番号を確認してください');
+}
+
+// ---- EtherChannel(ポートを束ねる)----
+
+// モード → プロトコル。active/passive = LACP、desirable/auto = PAgP、on = ネゴシエーションなし
+const EC_MODES = { active: 'lacp', passive: 'lacp', desirable: 'pagp', auto: 'pagp', on: 'on' };
+
+// 2つのモードで束ねられるか(passive どうし・auto どうしは、どちらも自分から誘わないのでまとまらない)
+function ecModesOk(a, b) {
+  const pa = EC_MODES[a];
+  const pb = EC_MODES[b];
+  if (!pa || pa !== pb) return false;
+  if (pa === 'on') return true;
+  return !(a === b && (a === 'passive' || a === 'auto'));
+}
+
+function ecProtocol(mode) {
+  return { lacp: 'LACP', pagp: 'PAgP', on: '-' }[EC_MODES[mode]] || '-';
+}
+
+function poConfig(sw, group) {
+  return (sw.portChannels || []).find((p) => p.id === group) || null;
+}
+
+// Port-channel の L2 設定(access/trunk・VLAN)。メンバーはこれと同じでないと束ねられない(suspended)
+function newPortChannel(group, from) {
+  return {
+    id: group,
+    name: `Port-channel${group}`,
+    mode: from ? from.mode : 'access',
+    accessVlan: from ? from.accessVlan : 1,
+    allowedVlans: from ? from.allowedVlans : 'all',
+    nativeVlan: from ? from.nativeVlan : 1,
+    description: '',
+    shutdown: false,
+    stp: { portfast: false, bpduguard: false, cost: null, priority: 128 },
+  };
+}
+
+function l2Same(a, b) {
+  if (a.mode !== b.mode) return false;
+  if (a.mode === 'trunk') return a.allowedVlans === b.allowedVlans && a.nativeVlan === b.nativeVlan;
+  return a.accessVlan === b.accessVlan;
+}
+
+function l2Text(p) {
+  return p.mode === 'trunk' ? `trunk(許可 ${p.allowedVlans}・native ${p.nativeVlan})` : `access VLAN ${p.accessVlan}`;
+}
+
+/**
+ * 全スイッチの EtherChannel の状態(net ごとに1回だけ計算)
+ * メンバーの印: P = 束ねている / I = 単独で動く(相手とまとまらない) / s = 止めている(suspended) / D = down
+ */
+function etherChannels(net) {
+  if (net._ec) return net._ec;
+  const groupsBySw = new Map();
+  const flagOf = new Map();
+  net.devices.filter((d) => d.type === 'switch').forEach((sw) => {
+    const groups = new Map();
+    (sw.portChannels || []).forEach((po) => groups.set(po.id, { group: po.id, po, members: [], up: false, peer: null, protocol: '-' }));
+    sw.ports.forEach((p) => {
+      if (!p.channel) return;
+      if (!groups.has(p.channel.group)) groups.set(p.channel.group, { group: p.channel.group, po: null, members: [], up: false, peer: null, protocol: '-' });
+      groups.get(p.channel.group).members.push({ port: p, flag: 'D', why: '' });
+    });
+    groupsBySw.set(sw.id, groups);
+  });
+
+  groupsBySw.forEach((groups, swId) => {
+    const sw = net.deviceMap.get(swId);
+    groups.forEach((g) => {
+      const tally = new Map();
+      g.members.forEach((m) => {
+        g.protocol = ecProtocol(m.port.channel.mode);
+        const peerKey = net.cables.get(portKey(sw.id, m.port.id));
+        if (!peerKey) {
+          m.why = m.port.shutdown ? 'shutdown 中' : m.port.errdis ? 'err-disabled' : 'ケーブルが無いか、相手が down';
+          return;
+        }
+        if (g.po && !l2Same(m.port, g.po)) {
+          m.flag = 's';
+          m.why = `ポートの設定(${l2Text(m.port)})が Port-channel${g.group}(${l2Text(g.po)})と違う`;
+          return;
+        }
+        const { dev, port } = getPort(net, peerKey);
+        if (!dev || !port || dev.type !== 'switch') {
+          m.flag = 'I';
+          m.why = `相手(${dev ? dev.name : '?'})はスイッチではないので束ねられない`;
+          return;
+        }
+        if (!port.channel) {
+          m.flag = 'I';
+          m.why = `相手の ${dev.name} ${port.name} が channel-group に入っていない`;
+          return;
+        }
+        if (!ecModesOk(m.port.channel.mode, port.channel.mode)) {
+          m.flag = 'I';
+          m.why = `モードの組み合わせ(${m.port.channel.mode} と ${dev.name} 側の ${port.channel.mode})では束ねられない`;
+          return;
+        }
+        const ppo = poConfig(dev, port.channel.group);
+        if (ppo && !l2Same(port, ppo)) {
+          m.flag = 'I';
+          m.why = `相手の ${dev.name} ${port.name} が suspended(設定が Port-channel${port.channel.group} と違う)`;
+          return;
+        }
+        m.partner = `${dev.id}|${port.channel.group}`;
+        m.peerDev = dev;
+        m.peerGroup = port.channel.group;
+        tally.set(m.partner, (tally.get(m.partner) || 0) + 1);
+      });
+      // 束ねる相手は1つ(同じスイッチの同じグループ)。いちばん多くつながっている相手を選ぶ
+      let best = null;
+      tally.forEach((n, k) => {
+        if (best === null || n > tally.get(best)) best = k;
+      });
+      g.members.forEach((m) => {
+        if (!m.partner) return;
+        if (m.partner === best) {
+          m.flag = 'P';
+          g.up = true;
+          g.peer = m.peerDev;
+          g.peerGroup = m.peerGroup;
+        } else {
+          m.flag = 's';
+          m.why = '同じグループのほかのポートと、つながっている相手が違う';
+        }
+      });
+      if (g.po && g.po.shutdown) g.up = false;
+      g.members.forEach((m) => flagOf.set(`${swId}|${m.port.id}`, { group: g.group, flag: m.flag }));
+    });
+  });
+  net._ec = { groups: groupsBySw, flagOf };
+  return net._ec;
+}
+
+// ---- STP(PVST+。VLAN ごとに計算する)----
+
+const STP_DEFAULT_PRIORITY = 32768;
+
+function bridgePriority(sw, vlan) {
+  const p = sw.stp && sw.stp.priorities ? sw.stp.priorities[vlan] : undefined;
+  return Number.isInteger(p) ? p : STP_DEFAULT_PRIORITY;
+}
+
+// ブリッジID = プライオリティ(+ VLAN 番号 = sys-id-ext)と MAC アドレス
+function bridgeId(sw, vlan) {
+  return { prio: bridgePriority(sw, vlan) + vlan, mac: macFromId(`${sw.id}/bridge`) };
+}
+
+function cmpBid(a, b) {
+  if (a.prio !== b.prio) return a.prio - b.prio;
+  return a.mac < b.mac ? -1 : a.mac > b.mac ? 1 : 0;
+}
+
+function cmpVec(a, b) {
+  for (let i = 0; i < a.length; i++) {
+    const d = typeof a[i] === 'object' ? cmpBid(a[i], b[i]) : a[i] - b[i];
+    if (d !== 0) return d;
+  }
+  return 0;
+}
+
+function stpEnabled(sw, vlan) {
+  return !(sw.stp && (sw.stp.disabled || []).includes(vlan));
+}
+
+// 既定のコスト(802.1D の short 方式): FastEthernet 19、GigabitEthernet 4。束ねると下がる
+function stpDefaultCost(name, count = 1) {
+  const gi = /^Gi/i.test(name);
+  const table = gi ? [4, 3, 2, 2] : [19, 12, 9, 8];
+  return table[Math.min(count, 4) - 1];
+}
+
+function stpPortCfg(p) {
+  return Object.assign({ portfast: false, bpduguard: false, cost: null, priority: 128 }, p.stp);
+}
+
+// STP が見るポート(束ねたメンバーは Port-channel 1つにまとめる)
+function stpLogicalPorts(net, sw, vlan) {
+  const ec = etherChannels(net);
+  const list = [];
+  sw.ports.forEach((p, i) => {
+    const f = ec.flagOf.get(`${sw.id}|${p.id}`);
+    if (f && (f.flag === 'P' || f.flag === 's')) return;
+    if (!net.cables.get(portKey(sw.id, p.id))) return;
+    if (switchEgress(p, vlan) === undefined) return;
+    const c = stpPortCfg(p);
+    list.push({ id: p.id, name: p.name, cfg: p, sc: c, num: i + 1, members: [p], cost: c.cost || stpDefaultCost(p.name) });
+  });
+  const groups = ec.groups.get(sw.id);
+  if (groups) {
+    groups.forEach((g) => {
+      const bundled = g.members.filter((m) => m.flag === 'P').map((m) => m.port);
+      if (!bundled.length || !g.po || g.po.shutdown) return;
+      if (switchEgress(g.po, vlan) === undefined) return;
+      const c = stpPortCfg(g.po);
+      list.push({ id: `po${g.group}`, name: `Po${g.group}`, cfg: g.po, sc: c, num: 64 + g.group, members: bundled, cost: c.cost || stpDefaultCost(bundled[0].name, bundled.length) });
+    });
+  }
+  return list;
+}
+
+function stpPortId(lp) {
+  return lp.sc.priority * 1000 + lp.num;
+}
+
+/**
+ * VLAN 1つ分の STP を計算する(net ごと・VLAN ごとに1回)
+ * 手順は実機と同じ: ルートブリッジ選出 → ルートポート → 指定ポート → 残りはブロック(Altn)
+ * STP を止めた VLAN(no spanning-tree vlan)でループがあると、ブロードキャストストームになる
+ */
+function stpVlan(net, vlan) {
+  if (!net._stp) net._stp = new Map();
+  if (net._stp.has(vlan)) return net._stp.get(vlan);
+  const nodes = [];
+  net.devices.filter((d) => d.type === 'switch' && switchHasVlan(d, vlan)).forEach((sw) => {
+    nodes.push({ sw, on: stpEnabled(sw, vlan), bid: bridgeId(sw, vlan), lps: stpLogicalPorts(net, sw, vlan), cost: Infinity, root: null, rootPort: null });
+  });
+  const lpOf = new Map();
+  nodes.forEach((n) => n.lps.forEach((lp) => {
+    lp.node = n;
+    lp.members.forEach((m) => lpOf.set(`${n.sw.id}|${m.id}`, lp));
+  }));
+  // 相手のポート(同じ VLAN が線の上で通じる場合だけ BPDU が届く)
+  nodes.forEach((n) => n.lps.forEach((lp) => {
+    lp.peer = null;
+    const { dev, port } = getPort(net, net.cables.get(portKey(n.sw.id, lp.members[0].id)));
+    if (!dev || !port || dev.type !== 'switch') return;
+    const plp = lpOf.get(`${dev.id}|${port.id}`);
+    if (!plp) return;
+    if (switchIngress(dev, plp.cfg, switchEgress(lp.cfg, vlan)) !== vlan) return;
+    lp.peer = plp;
+  }));
+
+  // セグメント(BPDU が届く範囲): ふつうは1本のリンク。STP を止めたスイッチは BPDU をそのまま流すので、
+  // その先にある STP のポートはまとめて1つのセグメント(ハブでつないだのと同じ)になる
+  const offGroup = new Map();
+  nodes.filter((n) => !n.on).forEach((n) => {
+    if (offGroup.has(n)) return;
+    const q = [n];
+    offGroup.set(n, n);
+    while (q.length) {
+      const x = q.shift();
+      x.lps.forEach((lp) => {
+        const p = lp.peer;
+        if (p && !p.node.on && !offGroup.has(p.node)) {
+          offGroup.set(p.node, n);
+          q.push(p.node);
+        }
+      });
+    }
+  });
+  const segs = new Map();
+  nodes.filter((n) => n.on).forEach((n) => n.lps.forEach((lp) => {
+    const p = lp.peer;
+    if (!p) return;
+    const key = p.node.on
+      ? [`${n.sw.id}|${lp.id}`, `${p.node.sw.id}|${p.id}`].sort().join('~')
+      : `off:${offGroup.get(p.node).sw.id}`;
+    if (!segs.has(key)) segs.set(key, []);
+    segs.get(key).push(lp);
+  }));
+  segs.forEach((list) => {
+    if (list.length < 2) return; // 相手に STP のスイッチがいない → エッジ扱い
+    list.forEach((lp) => { lp.seg = list; });
+  });
+
+  // STP が動いているスイッチのかたまりごとに、ルートブリッジを選ぶ
+  const seen = new Set();
+  nodes.forEach((start) => {
+    if (!start.on || seen.has(start)) return;
+    const comp = [];
+    const q = [start];
+    seen.add(start);
+    while (q.length) {
+      const x = q.shift();
+      comp.push(x);
+      x.lps.forEach((lp) => (lp.seg || []).forEach((o) => {
+        if (seen.has(o.node)) return;
+        seen.add(o.node);
+        q.push(o.node);
+      }));
+    }
+    const root = comp.reduce((a, b) => (cmpBid(b.bid, a.bid) < 0 ? b : a));
+    comp.forEach((n) => {
+      n.root = root;
+      n.cost = n === root ? 0 : Infinity;
+    });
+    // ルートまでのコスト(いちばん安い道)
+    const done = new Set();
+    for (;;) {
+      let cur = null;
+      comp.forEach((n) => {
+        if (!done.has(n) && n.cost < Infinity && (!cur || n.cost < cur.cost)) cur = n;
+      });
+      if (!cur) break;
+      done.add(cur);
+      cur.lps.forEach((lp) => (lp.seg || []).forEach((o) => {
+        if (o.node === cur) return;
+        const c = cur.cost + o.cost;
+        if (c < o.node.cost) o.node.cost = c;
+      }));
+    }
+  });
+  // セグメントごとの指定ポート: ルートまでのコスト → ブリッジID → ポートID が小さいもの
+  segs.forEach((list) => {
+    if (list.length < 2) return;
+    let best = null;
+    let bv = null;
+    list.forEach((lp) => {
+      const v = [lp.node.cost, lp.node.bid, stpPortId(lp)];
+      if (!bv || cmpVec(v, bv) < 0) {
+        bv = v;
+        best = lp;
+      }
+    });
+    list.forEach((lp) => { lp.desig = best; });
+  });
+  // ルートポート: (相手の指定ポートから見た)コスト → 相手のブリッジID → 相手のポートID → 自分のポートID
+  nodes.forEach((n) => {
+    if (!n.on || n.root === n) return;
+    let bv = null;
+    n.lps.forEach((lp) => {
+      const d = lp.desig;
+      if (!d || d.node === n) return;
+      const v = [d.node.cost + lp.cost, d.node.bid, stpPortId(d), stpPortId(lp)];
+      if (!bv || cmpVec(v, bv) < 0) {
+        bv = v;
+        n.rootPort = lp;
+      }
+    });
+  });
+
+  // ポートの役割
+  nodes.forEach((n) => n.lps.forEach((lp) => {
+    lp.edge = !lp.peer;
+    if (!n.on || !lp.seg) {
+      lp.role = 'Desg';
+      lp.state = 'FWD';
+    } else if (n.rootPort === lp) {
+      lp.role = 'Root';
+      lp.state = 'FWD';
+    } else if (lp.desig === lp) {
+      lp.role = 'Desg';
+      lp.state = 'FWD';
+    } else {
+      lp.role = lp.desig.node === n ? 'Back' : 'Altn';
+      lp.state = 'BLK';
+    }
+  }));
+
+  // ループが残っていないか(転送しているリンクだけで輪ができたらストーム)
+  const parent = new Map(nodes.map((n) => [n, n]));
+  const find = (n) => {
+    while (parent.get(n) !== n) n = parent.get(n);
+    return n;
+  };
+  const loopRoots = new Set();
+  nodes.forEach((n) => n.lps.forEach((lp) => {
+    const p = lp.peer;
+    if (!p || lp.state !== 'FWD' || p.state !== 'FWD') return;
+    // 1本のリンクは両側から見えるので、片側だけ数える
+    if (n.sw.id > p.node.sw.id || (n === p.node && lp.num > p.num)) return;
+    const a = find(n);
+    const b = find(p.node);
+    if (a === b) loopRoots.add(a);
+    else parent.set(a, b);
+  }));
+  const storm = new Set();
+  if (loopRoots.size) {
+    const roots = new Set([...loopRoots].map(find));
+    nodes.forEach((n) => {
+      if (roots.has(find(n))) storm.add(n.sw.id);
+    });
+  }
+
+  const ports = new Map();
+  nodes.forEach((n) => n.lps.forEach((lp) => lp.members.forEach((m) => ports.set(`${n.sw.id}|${m.id}`, lp))));
+  const res = { vlan, nodes, ports, storm };
+  net._stp.set(vlan, res);
+  return res;
+}
+
+// このポートでフレームを止めるか(理由を返す。通すなら null)
+function l2PortBlocked(net, sw, portId, vlan) {
+  const f = etherChannels(net).flagOf.get(`${sw.id}|${portId}`);
+  if (f && f.flag === 's') return 'suspended';
+  const s = stpVlan(net, vlan);
+  if (s.storm.has(sw.id)) {
+    net.stormVlans = net.stormVlans || new Set();
+    net.stormVlans.add(vlan);
+    return 'storm';
+  }
+  const lp = s.ports.get(`${sw.id}|${portId}`);
+  return lp && lp.state === 'BLK' ? 'blocked' : null;
+}
+
+// BPDU ガード: BPDU(スイッチ)を受けたポートを err-disabled にする。止まったら shutdown → no shutdown まで戻らない
+function updateErrDisable(devices, connections) {
+  const tripped = [];
+  connections.forEach((c) => {
+    [[c.fromDevice, c.fromPort, c.toDevice, c.toPort], [c.toDevice, c.toPort, c.fromDevice, c.fromPort]].forEach(([a, ap, b, bp]) => {
+      const me = findDevice(devices, a);
+      const peer = findDevice(devices, b);
+      if (!me || !peer || me.type !== 'switch' || peer.type !== 'switch') return;
+      const port = me.ports.find((p) => p.id === ap);
+      const pp = peer.ports.find((p) => p.id === bp);
+      if (!port || !pp || port.errdis || port.shutdown || pp.shutdown || pp.errdis) return;
+      if (!(port.stp && port.stp.bpduguard)) return;
+      port.errdis = 'bpduguard';
+      tripped.push({ device: me, port });
+    });
+  });
+  return tripped;
+}
+
+// show spanning-tree 用
+function stpInfo(devices, connections, swId) {
+  const net = makeNet(devices, connections);
+  const sw = net.deviceMap.get(swId);
+  const list = [];
+  sw.vlans.map((v) => v.id).sort((a, b) => a - b).forEach((vlan) => {
+    const s = stpVlan(net, vlan);
+    const n = s.nodes.find((x) => x.sw.id === swId);
+    if (!n || !n.lps.length) return;
+    list.push({
+      vlan,
+      enabled: n.on,
+      isRoot: n.on && n.root === n,
+      rootBid: n.on ? n.root.bid : n.bid,
+      rootName: n.on ? n.root.sw.name : sw.name,
+      cost: n.on ? n.cost : 0,
+      rootPort: n.rootPort ? { name: n.rootPort.name, num: n.rootPort.num } : null,
+      bid: n.bid,
+      priority: bridgePriority(sw, vlan),
+      storm: s.storm.has(swId),
+      ports: n.lps.map((lp) => ({
+        id: lp.id,
+        name: lp.name,
+        role: lp.role,
+        state: lp.state,
+        cost: lp.cost,
+        prio: lp.sc.priority,
+        num: lp.num,
+        edge: lp.sc.portfast && lp.edge,
+        peer: lp.peer ? `${lp.peer.node.sw.name} ${lp.peer.name}` : '',
+      })).sort((a, b) => a.num - b.num),
+    });
+  });
+  return list;
+}
+
+// show etherchannel summary 用
+function etherChannelInfo(devices, connections, swId) {
+  const net = makeNet(devices, connections);
+  const groups = etherChannels(net).groups.get(swId);
+  if (!groups) return [];
+  return [...groups.values()].sort((a, b) => a.group - b.group).map((g) => ({
+    group: g.group,
+    up: g.up,
+    protocol: g.protocol,
+    peer: g.peer ? g.peer.name : '',
+    peerGroup: g.peerGroup,
+    po: g.po,
+    members: g.members.map((m) => ({ id: m.port.id, name: m.port.name, mode: m.port.channel.mode, flag: m.flag, why: m.why })),
+  }));
+}
+
+// 画面表示用: スイッチの各ポートの STP / EtherChannel の状態
+function switchPortViews(devices, connections) {
+  const net = makeNet(devices, connections);
+  const ec = etherChannels(net);
+  const views = new Map();
+  net.devices.filter((d) => d.type === 'switch').forEach((sw) => {
+    sw.ports.forEach((p) => {
+      const blk = [];
+      const vlans = p.mode === 'trunk' ? sw.vlans.map((v) => v.id).filter((v) => trunkAllows(p, v)) : [p.accessVlan];
+      vlans.forEach((vlan) => {
+        if (!switchHasVlan(sw, vlan)) return;
+        const lp = stpVlan(net, vlan).ports.get(`${sw.id}|${p.id}`);
+        if (lp && lp.state === 'BLK') blk.push(vlan);
+      });
+      const f = ec.flagOf.get(`${sw.id}|${p.id}`);
+      views.set(`${sw.id}|${p.id}`, { blk, ec: f ? f.flag : null, group: f ? f.group : null });
+    });
+  });
+  const bundles = [];
+  ec.groups.forEach((groups, swId) => groups.forEach((g) => {
+    if (!g.up) return;
+    bundles.push({ swId, group: g.group, peerId: g.peer.id, peerGroup: g.peerGroup, ports: g.members.filter((m) => m.flag === 'P').map((m) => m.port.id) });
+  }));
+  return { views, bundles };
+}
+
+// 機器の設定パネル用のまとめ
+function stpSummary(devices, connections, swId) {
+  return { stp: stpInfo(devices, connections, swId), ec: etherChannelInfo(devices, connections, swId) };
 }
 
 // ---- L3インターフェース ----
@@ -1906,6 +2429,7 @@ function portStatus(devices, connections, deviceId, portId) {
   const port = dev && dev.ports.find((p) => p.id === portId);
   if (!port) return 'down';
   if (port.shutdown) return 'admin';
+  if (port.errdis) return 'err';
   const c = connections.find((x) => (x.fromDevice === deviceId && x.fromPort === portId) || (x.toDevice === deviceId && x.toPort === portId));
   if (!c) return 'down';
   const mine = c.fromDevice === deviceId && c.fromPort === portId;
@@ -1913,7 +2437,7 @@ function portStatus(devices, connections, deviceId, portId) {
   if (!peer) return 'down';
   if (isHost(peer) && peer.conn === 'wifi') return 'down';
   const pp = peer.ports.find((p) => p.id === (mine ? c.toPort : c.fromPort));
-  return pp && pp.shutdown ? 'down' : 'up';
+  return pp && (pp.shutdown || pp.errdis) ? 'down' : 'up';
 }
 
 // ---- 静的ルート + OSPF ----
@@ -2273,10 +2797,13 @@ function macTable(devices, connections, switchId) {
     const key = portKey(sw.id, port.id);
     if (!net.cables.get(key)) return;
     const vlans = port.mode === 'trunk' ? sw.vlans.map((v) => v.id).filter((v) => trunkAllows(port, v)) : [port.accessVlan];
+    const f = etherChannels(net).flagOf.get(`${sw.id}|${port.id}`);
+    const portName = f && f.flag === 'P' ? `Po${f.group}` : port.name;
     vlans.forEach((vlan) => {
       if (!switchHasVlan(sw, vlan)) return;
       const tag = switchEgress(port, vlan);
       if (tag === undefined) return;
+      if (l2PortBlocked(net, sw, port.id, vlan)) return;
       l2Search(net, key, tag, (k, t) => {
         const { dev, port: p } = getPort(net, k);
         if (!dev || !p || dev.type === 'switch') return false;
@@ -2284,7 +2811,7 @@ function macTable(devices, connections, switchId) {
           const id = `${vlan}|${mac}`;
           if (seen.has(id)) return;
           seen.add(id);
-          rows.push({ vlan, mac, portName: port.name, deviceName: dev.name });
+          rows.push({ vlan, mac, portName, deviceName: dev.name });
         });
         return false;
       });
@@ -2354,6 +2881,14 @@ window.NetLogic = {
   natPoolAddrs,
   resolveDestination,
   portStatus,
+  stpInfo,
+  etherChannelInfo,
+  switchPortViews,
+  stpSummary,
+  updateErrDisable,
+  newPortChannel,
+  ecModesOk,
+  stpDefaultCost,
   routingTable,
   ospfInfo,
   sviStatus,

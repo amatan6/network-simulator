@@ -382,6 +382,71 @@ const EXERCISES = [
     ],
   },
   {
+    id: 'stp-root',
+    kind: '設定',
+    level: 3,
+    title: 'STP のルートブリッジを決める',
+    goal: [
+      'SW1・SW2・SW3 が三角形につながっている。STP(PVST+)が1本をブロックしてループを防いでいる',
+      '今は前任者の設定で SW3 がルートブリッジになっている',
+      'VLAN 1 のルートブリッジを SW1 にする(<code>root primary</code>)。SW2 は予備のルート(<code>root secondary</code>)にする',
+      'SW3 に入っている priority の設定は消して、既定(32768)に戻す',
+    ],
+    build(b) {
+      const t = b.triangle();
+      t.sw3.stp.priorities[1] = 28672;
+    },
+    checks: [
+      { label: 'SW1 が VLAN 1 のルートブリッジ', test: (x) => x.isRoot('SW1', 1) },
+      { label: 'SW2 の priority が 28672(予備のルート)', test: (x) => x.stpPrio('SW2', 1) === 28672 },
+      { label: 'SW3 の priority が既定の 32768', test: (x) => x.stpPrio('SW3', 1) === 32768 },
+      { label: 'SW2 と SW3 の間で、SW3 側のポート(Fa0/2)がブロック(Altn)', test: (x) => x.stpRole('SW3', 'Fa0/2', 1) === 'Altn' },
+      { label: 'PC1 → PC2 に ping が通る', test: (x) => x.ping('PC1', 'PC2') },
+    ],
+    hints: [
+      'まず各スイッチで <code>show spanning-tree</code>。「This bridge is the root」が出るスイッチがルートです',
+      'ルートブリッジは priority が小さいスイッチ(同じなら MAC アドレスが小さい方)。SW1 で <code>spanning-tree vlan 1 root primary</code>、SW2 で <code>spanning-tree vlan 1 root secondary</code>',
+      'SW3 は <code>no spanning-tree vlan 1 priority</code> で既定に戻ります。ブロックされるのは、ルートから遠い側の、ブリッジIDが大きいスイッチのポートです',
+    ],
+    answer: [
+      { dev: 'SW1', cli: ['enable', 'configure terminal', 'spanning-tree vlan 1 root primary', 'end', 'show spanning-tree'] },
+      { dev: 'SW2', cli: ['enable', 'configure terminal', 'spanning-tree vlan 1 root secondary', 'end'] },
+      { dev: 'SW3', cli: ['enable', 'configure terminal', 'no spanning-tree vlan 1 priority', 'end', 'show spanning-tree'] },
+    ],
+  },
+  {
+    id: 'etherchannel',
+    kind: '設定',
+    level: 3,
+    title: 'EtherChannel(LACP)でスイッチ間を束ねる',
+    goal: [
+      'SW1 と SW2 は2本のケーブルでつながっているが、STP が1本をブロックしているので1本分しか使えない',
+      'SW1 の Fa0/7・Fa0/8 と SW2 の Fa0/1・Fa0/2 を LACP で束ねて Port-channel 1 にする(SW1 は <code>active</code>、SW2 は <code>passive</code>)',
+      'Port-channel 1 を両側ともトランクにする',
+      'PC1 と PC2 は VLAN 10(設定済み)。PC1 から PC2 に ping が通るようにする',
+    ],
+    build(b) {
+      b.ecTopo();
+    },
+    checks: [
+      { label: 'SW1 の Port-channel 1 が2本とも束ねている(P)', test: (x) => x.bundled('SW1', 1, 2) },
+      { label: 'SW2 の Port-channel 1 が2本とも束ねている(P)', test: (x) => x.bundled('SW2', 1, 2) },
+      { label: 'プロトコルが LACP', test: (x) => x.ec('SW1', 1).protocol === 'LACP' && x.ec('SW2', 1).protocol === 'LACP' },
+      { label: 'Port-channel 1 がトランク(両側)', test: (x) => x.po('SW1', 1).mode === 'trunk' && x.po('SW2', 1).mode === 'trunk' },
+      { label: 'SW1・SW2 間で STP がブロックしているポートがない', test: (x) => x.noBlocked(['SW1', 'SW2'], 1) && x.noBlocked(['SW1', 'SW2'], 10) },
+      { label: 'PC1 → PC2(VLAN 10)に ping が通る', test: (x) => x.ping('PC1', 'PC2') },
+    ],
+    hints: [
+      '2本まとめて設定するので <code>interface range f0/7 - 8</code>(SW2 は <code>f0/1 - 2</code>)',
+      'LACP は <code>channel-group 1 mode active</code>(自分から誘う)か <code>passive</code>(誘われたら応じる)。片方は active が必要です',
+      'トランクは <code>interface port-channel 1</code> → <code>switchport mode trunk</code>。メンバーのポートにも同じ設定が入ります。<code>show etherchannel summary</code> で (P) になれば OK',
+    ],
+    answer: [
+      { dev: 'SW1', cli: ['enable', 'configure terminal', 'interface range f0/7 - 8', 'channel-group 1 mode active', 'interface port-channel 1', 'switchport mode trunk', 'end'] },
+      { dev: 'SW2', cli: ['enable', 'configure terminal', 'interface range f0/1 - 2', 'channel-group 1 mode passive', 'interface port-channel 1', 'switchport mode trunk', 'end', 'show etherchannel summary'] },
+    ],
+  },
+  {
     id: 'trouble-ping',
     kind: '故障',
     level: 1,
@@ -571,6 +636,99 @@ const EXERCISES = [
     ],
   },
   {
+    id: 'trouble-stp',
+    kind: '故障',
+    level: 2,
+    title: 'ループでネットワーク全体が止まった',
+    goal: [
+      'SW1・SW2・SW3 が三角形につながっている。PC1 と PC2 がまったく通信できない',
+      '前任者が「スイッチが重いから」と STP を止めたらしい。直して、ループを防げるようにする',
+      'ヒントになるコマンド: <code>show spanning-tree</code>、<code>show running-config | include spanning</code>',
+    ],
+    build(b) {
+      const t = b.triangle();
+      [t.sw1, t.sw2, t.sw3].forEach((sw) => sw.stp.disabled.push(1));
+    },
+    checks: [
+      { label: 'PC1 → PC2 に ping が通る', test: (x) => x.ping('PC1', 'PC2') },
+      { label: 'どこか1つのポートが STP でブロック(Altn)されている', test: (x) => ['SW1', 'SW2', 'SW3'].some((n) => (x.stp(n, 1) || { ports: [] }).ports.some((p) => p.state === 'BLK')) },
+      { fault: true, label: '3台とも VLAN 1 の STP が止められていた(no spanning-tree vlan 1)', test: (x) => ['SW1', 'SW2', 'SW3'].every((n) => !x.dev(n).stp.disabled.includes(1)) },
+    ],
+    hints: [
+      'スイッチを三角形につなぐと、ブロードキャストがぐるぐる回り続けます(ブロードキャストストーム)。それを止めるのが STP です',
+      '<code>show spanning-tree</code> で何も出ないなら、STP が止まっています。<code>show running-config | include spanning</code> で確認',
+      '<code>spanning-tree vlan 1</code> で STP がもう一度動きます。3台ともそろえましょう',
+    ],
+    answer: ['SW1', 'SW2', 'SW3'].map((dev) => ({ dev, cli: ['enable', 'configure terminal', 'spanning-tree vlan 1', 'end'] })),
+  },
+  {
+    id: 'trouble-etherchannel',
+    kind: '故障',
+    level: 3,
+    title: 'EtherChannel が束ならない',
+    goal: [
+      'SW1 の Fa0/7・Fa0/8 と SW2 の Fa0/1・Fa0/2 を Port-channel 1 で束ねたはずが、うまくいっていない',
+      '原因は <b>2つ</b>。2本とも束ねられる(P)ようにする',
+      'ヒントになるコマンド: <code>show etherchannel summary</code>、<code>show running-config</code>、<code>show interfaces trunk</code>',
+    ],
+    build(b) {
+      const t = b.ecTopo();
+      b.trunk(t.sw1, 'Fa0/7');
+      b.trunk(t.sw1, 'Fa0/8');
+      b.trunk(t.sw2, 'Fa0/1');
+      b.channel(t.sw1, ['Fa0/7', 'Fa0/8'], 1, 'passive');
+      b.channel(t.sw2, ['Fa0/1', 'Fa0/2'], 1, 'passive');
+    },
+    checks: [
+      { label: 'SW1 の Port-channel 1 が2本とも束ねている(P)', test: (x) => x.bundled('SW1', 1, 2) },
+      { label: 'SW2 の Port-channel 1 が2本とも束ねている(P)', test: (x) => x.bundled('SW2', 1, 2) },
+      { label: 'PC1 → PC2(VLAN 10)に ping が通る', test: (x) => x.ping('PC1', 'PC2') },
+      { fault: true, label: '両側とも passive だった(LACP は片側に active が必要)', test: (x) => (x.port('SW1', 'Fa0/7').channel || {}).mode === 'active' || (x.port('SW2', 'Fa0/1').channel || {}).mode === 'active' },
+      { fault: true, label: 'SW2 の Fa0/2 だけ access になっていて suspended(Port-channel 1 は trunk)', test: (x) => x.port('SW2', 'Fa0/2').mode === 'trunk' },
+    ],
+    hints: [
+      '<code>show etherchannel summary</code> の印: P = 束ねている、I = 相手とまとまらず単独、s = suspended(設定が合わない)',
+      'LACP の passive は「誘われたら応じる」だけ。両側とも passive だと、どちらも誘わないので束なりません',
+      'メンバーのポートは Port-channel と同じ設定(access/trunk・VLAN)でないと suspended になります。<code>show running-config</code> で SW2 の Fa0/1 と Fa0/2 を見比べてみましょう',
+    ],
+    answer: [
+      { dev: 'SW1', cli: ['enable', 'configure terminal', 'interface range f0/7 - 8', 'channel-group 1 mode active', 'end'] },
+      { dev: 'SW2', cli: ['enable', 'configure terminal', 'interface f0/2', 'switchport mode trunk', 'end', 'show etherchannel summary'] },
+    ],
+  },
+  {
+    id: 'trouble-bpduguard',
+    kind: '故障',
+    level: 2,
+    title: 'スイッチを増設したら、そのポートが止まった',
+    goal: [
+      '席を増やすため、SW1 の Fa0/8 に SW2 をつないだ。SW2 の PC2 が PC1 と通信できない',
+      'Fa0/8 は前に PC をつないでいたポート。SW2 をつないだまま通信できるようにする',
+      'ヒントになるコマンド: <code>show interfaces status</code>、<code>show running-config</code>',
+    ],
+    build(b) {
+      const sw1 = b.sw('SW1', 760, 150);
+      const sw2 = b.sw('SW2', 1040, 300);
+      Object.assign(b.port(sw1, 'Fa0/8'), { stp: { portfast: true, bpduguard: true, cost: null, priority: 128 } });
+      b.link(sw1, 'Fa0/8', sw2, 'Fa0/1');
+      b.link(b.pc('PC1', 620, 420, '192.168.1.10', '255.255.255.0'), 'NIC', sw1, 'Fa0/1');
+      b.link(b.pc('PC2', 1160, 460, '192.168.1.20', '255.255.255.0'), 'NIC', sw2, 'Fa0/8');
+    },
+    checks: [
+      { label: 'PC2 → PC1 に ping が通る', test: (x) => x.ping('PC2', 'PC1') },
+      { fault: true, label: 'SW1 Fa0/8 に BPDU ガードが入っていた(スイッチをつなぐポートでは外す)', test: (x) => !(x.port('SW1', 'Fa0/8').stp || {}).bpduguard },
+      { fault: true, label: 'err-disabled から戻していなかった(shutdown → no shutdown)', test: (x) => !x.port('SW1', 'Fa0/8').errdis && !x.port('SW1', 'Fa0/8').shutdown },
+    ],
+    hints: [
+      'SW1 で <code>show interfaces status</code>。Fa0/8 の Status が err-disabled になっていませんか',
+      'PortFast と BPDU ガードは PC 用のポートの設定。スイッチ(BPDU を出す機器)がつながると、ループを防ぐためにポートを止めます',
+      '<code>interface f0/8</code> → <code>no spanning-tree bpduguard</code>(PortFast も外す)。止まったポートは <code>shutdown</code> → <code>no shutdown</code> で戻します',
+    ],
+    answer: [
+      { dev: 'SW1', cli: ['enable', 'configure terminal', 'interface f0/8', 'no spanning-tree bpduguard', 'no spanning-tree portfast', 'shutdown', 'no shutdown', 'end', 'show interfaces status'] },
+    ],
+  },
+  {
     id: 'ws3-firewall',
     kind: '業務',
     level: 2,
@@ -711,6 +869,37 @@ function exBuilder(ids) {
       }
       return { sw, r1, isp };
     },
+    // EtherChannel のメンバーにする(Port-channel も作る)
+    channel(sw, pnames, group, mode) {
+      pnames.forEach((n) => { port(sw, n).channel = { group, mode }; });
+      if (!sw.portChannels.some((p) => p.id === group)) sw.portChannels.push(window.NetLogic.newPortChannel(group, port(sw, pnames[0])));
+    },
+    // SW1・SW2・SW3 の三角形(VLAN 1)。PC1 は SW2、PC2 は SW3
+    triangle() {
+      const sw1 = b.sw('SW1', 800, 110);
+      const sw2 = b.sw('SW2', 580, 290);
+      const sw3 = b.sw('SW3', 1020, 290);
+      b.link(sw1, 'Fa0/1', sw2, 'Fa0/8');
+      b.link(sw1, 'Fa0/2', sw3, 'Fa0/1');
+      b.link(sw2, 'Fa0/7', sw3, 'Fa0/2');
+      b.link(b.pc('PC1', 480, 460, '192.168.1.10', '255.255.255.0'), 'NIC', sw2, 'Fa0/1');
+      b.link(b.pc('PC2', 1130, 460, '192.168.1.20', '255.255.255.0'), 'NIC', sw3, 'Fa0/8');
+      return { sw1, sw2, sw3 };
+    },
+    // SW1(Fa0/7・Fa0/8)═ SW2(Fa0/1・Fa0/2)の2本。PC1・PC2 は VLAN 10
+    ecTopo() {
+      const sw1 = b.sw('SW1', 600, 200);
+      const sw2 = b.sw('SW2', 980, 200);
+      b.link(sw1, 'Fa0/7', sw2, 'Fa0/1');
+      b.link(sw1, 'Fa0/8', sw2, 'Fa0/2');
+      [[sw1, 'Fa0/1'], [sw2, 'Fa0/8']].forEach(([sw, pn]) => {
+        b.vlan(sw, 10, 'SALES');
+        b.access(sw, pn, 10);
+      });
+      b.link(b.pc('PC1', 500, 420, '192.168.10.11', '255.255.255.0'), 'NIC', sw1, 'Fa0/1');
+      b.link(b.pc('PC2', 1080, 420, '192.168.10.12', '255.255.255.0'), 'NIC', sw2, 'Fa0/8');
+      return { sw1, sw2 };
+    },
     ospf(r, cfg) {
       r.ospf = Object.assign({ pid: 1, routerId: '', networks: [], passive: [], defaultOriginate: false }, cfg);
     },
@@ -771,6 +960,18 @@ function exContext(ids) {
     svi: (sw, vlan, ip, mask) => dev(sw).svis.some((v) => v.vlan === vlan && v.ip === ip && v.mask === mask && !v.shutdown),
     acl: (r, name) => N.findAcl(dev(r), name),
     aclPermits: (r, name, pkt) => Boolean(N.findAcl(dev(r), name)) && N.aclEvaluate(dev(r), name, pkt).permit,
+    stp: (sw, vlan) => N.stpInfo(...all(), dev(sw).id).find((v) => v.vlan === vlan),
+    isRoot: (sw, vlan) => Boolean((x.stp(sw, vlan) || {}).isRoot),
+    stpPrio: (sw, vlan) => (Number.isInteger(dev(sw).stp.priorities[vlan]) ? dev(sw).stp.priorities[vlan] : 32768),
+    stpRole(sw, pname, vlan) {
+      const v = x.stp(sw, vlan);
+      const p = v && v.ports.find((q) => q.name === pname);
+      return p ? p.role : null;
+    },
+    noBlocked: (sws, vlan) => sws.every((n) => (x.stp(n, vlan) || { ports: [] }).ports.every((p) => p.state !== 'BLK')),
+    ec: (sw, group) => N.etherChannelInfo(...all(), dev(sw).id).find((g) => g.group === group) || { members: [], protocol: '-' },
+    bundled: (sw, group, n) => x.ec(sw, group).up === true && x.ec(sw, group).members.filter((m) => m.flag === 'P').length >= n,
+    po: (sw, group) => dev(sw).portChannels.find((p) => p.id === group) || {},
   };
   return x;
 }

@@ -10,7 +10,7 @@
 
 const IOS_QUICK = {
   router: ['enable', 'configure terminal', 'show ip interface brief', 'show ip route', 'show ip ospf neighbor', 'show access-lists', 'show ip nat translations', 'show running-config', 'end'],
-  switch: ['enable', 'configure terminal', 'show vlan brief', 'show interfaces trunk', 'show interfaces status', 'show mac address-table', 'show running-config', 'end'],
+  switch: ['enable', 'configure terminal', 'show vlan brief', 'show interfaces trunk', 'show spanning-tree', 'show etherchannel summary', 'show mac address-table', 'show running-config', 'end'],
 };
 
 const IOS_MODE_SUFFIX = {
@@ -153,7 +153,13 @@ function iosPortById(device, id) {
 }
 
 function iosCurPorts(c) {
-  return c.st.ports.map((id) => iosPortById(c.device, id)).filter(Boolean);
+  const ports = c.st.ports.map((id) => iosPortById(c.device, id)).filter(Boolean);
+  // interface port-channel N のときは、Port-channel 自身とメンバー全部に同じ設定を入れる
+  if (c.st.mode === 'if' && c.st.po != null) {
+    const po = iosPo(c.device, c.st.po);
+    if (po) ports.push(po);
+  }
+  return ports;
 }
 
 function iosCurSvi(c) {
@@ -223,6 +229,16 @@ function iosShowTree(device, priv) {
     k.mac = { h: 'MACアドレス', k: { 'address-table': { h: 'MACアドレステーブル', run: showMacTable } } };
     k['mac-address-table'] = { h: 'MACアドレステーブル(旧書式)', run: showMacTable };
     k.monitor = { h: 'SPAN(ポートミラーリング)', run: showMonitor, k: { session: { h: 'セッション番号', arg: '<1-66>', run: showMonitor } } };
+    k['spanning-tree'] = {
+      h: 'STP(スパニングツリー)の状態',
+      run: (c) => showSpanningTree(c, false),
+      k: { vlan: { h: 'VLAN を指定', arg: '<VLAN番号>', run: (c) => showSpanningTree(c, true) } },
+    };
+    k.etherchannel = {
+      h: 'EtherChannel の状態',
+      run: showEtherchannel,
+      k: { summary: { h: '一覧(P = 束ねている)', run: showEtherchannel } },
+    };
   } else {
     k.ip.k.route = { h: 'ルーティングテーブル', run: showIpRoute };
     k.ip.k.ospf = {
@@ -320,8 +336,23 @@ function iosConfigTree(device) {
     k.no.k.vlan = { h: 'VLANを消す', arg: '<VLAN番号>', run: cfgNoVlan };
     k.ip.k['default-gateway'] = { h: '管理用のデフォルトゲートウェイ', arg: '<IPアドレス>', run: cfgDefaultGateway };
     k.no.k.ip.k['default-gateway'] = { h: 'デフォルトゲートウェイを消す', arg: '<IPアドレス>', run: cfgNoDefaultGateway };
-    k.no.k.interface = { h: 'SVI(interface vlan)を消す', arg: '<vlan 番号>', run: cfgNoInterface };
+    k.no.k.interface = { h: 'SVI(interface vlan)・Port-channel を消す', arg: '<vlan 番号 | port-channel 番号>', run: cfgNoInterface };
     k.no.k.monitor = { h: 'SPANを消す', k: { session: { h: 'セッション', arg: '<1>', run: cfgNoMonitor } } };
+    k['spanning-tree'] = {
+      h: 'STP(スパニングツリー)の設定',
+      k: {
+        mode: {
+          h: 'STP の種類',
+          k: {
+            pvst: { h: 'PVST+(VLAN ごとの STP。既定)', run: (c) => cfgStpMode(c, 'pvst') },
+            'rapid-pvst': { h: 'Rapid PVST+(RSTP。切り替えが速い)', run: (c) => cfgStpMode(c, 'rapid-pvst') },
+            mst: { h: 'MST(未対応)', run: (c) => cfgStpMode(c, 'mst') },
+          },
+        },
+        vlan: { h: 'VLAN ごとの設定', arg: '<VLAN> priority <0-61440> | root primary|secondary', run: cfgStpVlan },
+      },
+    };
+    k.no.k['spanning-tree'] = { h: 'STP の設定を戻す', k: { vlan: { h: 'VLAN の STP を止める / priority を戻す', arg: '<VLAN> [priority|root]', run: cfgNoStpVlan } } };
   } else {
     k.ip.k.route = { h: '静的ルート', arg: '<宛先> <マスク> <ネクストホップ>', run: cfgIpRoute };
     k.ip.k.routing = { h: 'ルーティングを有効にする(既定でON)', run: () => Promise.resolve() };
@@ -406,7 +437,27 @@ function iosInterfaceTree(device, mode) {
         nonegotiate: { h: 'DTPを送らない', run: ifNoop },
       },
     };
-    k['spanning-tree'] = { h: 'STP(この画面では変化なし)', k: { portfast: { h: 'PortFast', run: ifNoop } } };
+    k['spanning-tree'] = {
+      h: 'STP のポート設定',
+      k: {
+        portfast: { h: 'PortFast(PC 用。すぐ転送を始める)', run: (c) => ifPortfast(c, true), k: { disable: { h: 'PortFast をやめる', run: (c) => ifPortfast(c, false) } } },
+        bpduguard: { h: 'BPDU ガード(スイッチがつながったら止める)', k: { enable: { h: '有効にする', run: (c) => ifBpduGuard(c, true) }, disable: { h: '無効にする', run: (c) => ifBpduGuard(c, false) } } },
+        cost: { h: 'ポートのコスト', arg: '<1-200000000>', run: (c) => ifStpCost(c, false) },
+        'port-priority': { h: 'ポートの優先度(16 刻み)', arg: '<0-240>', run: (c) => ifStpPriority(c, false) },
+      },
+    };
+    k['channel-group'] = { h: 'EtherChannel に入れる', arg: '<1-6> mode active|passive|desirable|auto|on', run: ifChannelGroup };
+    k['channel-protocol'] = { h: 'EtherChannel のプロトコル(mode で決まる)', arg: '<lacp|pagp>', run: ifNoop };
+    k.no.k['spanning-tree'] = {
+      h: 'STP のポート設定を戻す',
+      k: {
+        portfast: { h: 'PortFast をやめる', run: (c) => ifPortfast(c, false) },
+        bpduguard: { h: 'BPDU ガードをやめる', run: (c) => ifBpduGuard(c, false) },
+        cost: { h: 'コストを既定に戻す', run: (c) => ifStpCost(c, true) },
+        'port-priority': { h: '優先度を 128 に戻す', run: (c) => ifStpPriority(c, true) },
+      },
+    };
+    k.no.k['channel-group'] = { h: 'EtherChannel から外す', run: ifNoChannelGroup };
     k.no.k.switchport = {
       h: 'スイッチポートの設定を戻す',
       k: {
@@ -723,10 +774,15 @@ async function runIosCommand(device, raw) {
   cs.stop = false;
   paintConsole(device);
   const ospfBefore = iosOspfSnapshot(device);
+  const ecBefore = device.type === 'switch' ? iosEcSnapshot() : null;
   try {
     await iosExecute(device, line, textWidth(prompt));
     const adj = iosOspfDiff(device, ospfBefore);
     if (adj.length) cs.lines.push(...adj);
+    if (ecBefore) {
+      const ec = iosEcDiff(device, ecBefore);
+      if (ec.length) cs.lines.push(...ec);
+    }
   } finally {
     if (cs.lines.length > 600) cs.lines.splice(0, cs.lines.length - 600);
     cs.busy = false;
@@ -1103,7 +1159,8 @@ async function showInterfaces(c) {
     const s = iosStatus(device, p);
     const name = sub ? `${fullIfName(p.name)}.${N.subifNum(sub)}` : fullIfName(p.name);
     const head = s === 'admin' ? 'is administratively down, line protocol is down (disabled)'
-      : s === 'up' ? 'is up, line protocol is up (connected)' : 'is down, line protocol is down (notconnect)';
+      : s === 'err' ? 'is down, line protocol is down (err-disabled)'
+        : s === 'up' ? 'is up, line protocol is up (connected)' : 'is down, line protocol is down (notconnect)';
     const mac = ciscoMac(N.ifaceMac(device.id, p.id));
     lines.push(`${name} ${head}`);
     lines.push(`  Hardware is ${device.type === 'router' ? 'CN Gigabit Ethernet' : 'Fast Ethernet'}, address is ${mac} (bia ${mac})`);
@@ -1121,7 +1178,15 @@ async function showInterfaces(c) {
 
 async function showIfTrunk(c) {
   const { device } = c;
-  const trunks = device.ports.filter((p) => p.mode === 'trunk' && iosStatus(device, p) === 'up');
+  const N = window.NetLogic;
+  const ecs = N.etherChannelInfo(state.devices, state.connections, device.id);
+  const bundled = new Set(ecs.flatMap((g) => g.members.filter((m) => m.flag === 'P').map((m) => m.id)));
+  const trunks = device.ports.filter((p) => p.mode === 'trunk' && iosStatus(device, p) === 'up' && !bundled.has(p.id));
+  ecs.filter((g) => g.up && g.po && g.po.mode === 'trunk').forEach((g) => trunks.push({ ...g.po, name: `Po${g.group}`, stpId: `po${g.group}` }));
+  // STP でブロックしている VLAN は「forwarding state」の欄から外す
+  const stp = N.stpInfo(state.devices, state.connections, device.id);
+  const fwd = (p) => vlanSetText(new Set([...vlanSetOf(p.allowedVlans)].filter((v) => device.vlans.some((x) => x.id === v)
+    && !stp.some((s) => s.vlan === v && s.ports.some((x) => x.id === (p.stpId || p.id) && x.state === 'BLK')))));
   if (!trunks.length) {
     await iosOut(device, '', '(trunking 中のポートはありません。switchport mode trunk にして、ケーブルの相手も up になっている必要があります)');
     return;
@@ -1135,7 +1200,7 @@ async function showIfTrunk(c) {
   lines.push('', `${'Port'.padEnd(12)}Vlans allowed and active in management domain`);
   trunks.forEach((p) => lines.push(`${p.name.padEnd(12)}${active(p)}`));
   lines.push('', `${'Port'.padEnd(12)}Vlans in spanning tree forwarding state and not pruned`);
-  trunks.forEach((p) => lines.push(`${p.name.padEnd(12)}${active(p)}`));
+  trunks.forEach((p) => lines.push(`${p.name.padEnd(12)}${fwd(p)}`));
   await iosOut(device, ...lines);
 }
 
@@ -1144,10 +1209,14 @@ async function showIfStatus(c) {
   const lines = ['', `${'Port'.padEnd(10)}${'Name'.padEnd(19)}${'Status'.padEnd(13)}${'Vlan'.padEnd(11)}Duplex  Speed Type`];
   device.ports.forEach((p) => {
     const s = iosStatus(device, p);
-    const st = s === 'admin' ? 'disabled' : s === 'up' ? 'connected' : 'notconnect';
+    const st = s === 'admin' ? 'disabled' : s === 'err' ? 'err-disabled' : s === 'up' ? 'connected' : 'notconnect';
     const vlan = p.mode === 'trunk' ? 'trunk' : String(p.accessVlan);
     const dup = s === 'up' ? 'a-full  a-100' : '  auto   auto';
     lines.push(`${p.name.padEnd(10)}${padEndW((p.description || '').slice(0, 18), 19)}${st.padEnd(13)}${vlan.padEnd(11)}${dup} 10/100BaseTX`);
+  });
+  window.NetLogic.etherChannelInfo(state.devices, state.connections, device.id).forEach((g) => {
+    const vlan = g.po && g.po.mode === 'trunk' ? 'trunk' : String(g.po ? g.po.accessVlan : 1);
+    lines.push(`${`Po${g.group}`.padEnd(10)}${padEndW(((g.po && g.po.description) || '').slice(0, 18), 19)}${(g.up ? 'connected' : 'notconnect').padEnd(13)}${vlan.padEnd(11)}${g.up ? 'a-full  a-100' : '  auto   auto'}`);
   });
   await iosOut(device, ...lines);
 }
@@ -1252,16 +1321,18 @@ function iosRunningConfig(device) {
     L.push('!');
     L.push(...iosAclConfigLines(device));
   } else {
+    L.push(...iosStpGlobalLines(device));
+    (device.portChannels || []).forEach((po) => {
+      L.push(`interface Port-channel${po.id}`);
+      if (po.description) L.push(` description ${po.description}`);
+      L.push(...iosSwitchportLines(po), ...iosStpPortLines(po));
+      if (po.shutdown) L.push(' shutdown');
+      L.push('!');
+    });
     device.ports.forEach((p) => {
       L.push(`interface ${fullIfName(p.name)}`);
       if (p.description) L.push(` description ${p.description}`);
-      if (p.mode === 'trunk') {
-        if (p.nativeVlan !== 1) L.push(` switchport trunk native vlan ${p.nativeVlan}`);
-        if (p.allowedVlans !== 'all') L.push(` switchport trunk allowed vlan ${p.allowedVlans}`);
-        L.push(' switchport mode trunk');
-      } else if (p.accessVlan !== 1) {
-        L.push(` switchport access vlan ${p.accessVlan}`, ' switchport mode access');
-      }
+      L.push(...iosSwitchportLines(p), ...iosStpPortLines(p));
       if (p.shutdown) L.push(' shutdown');
       L.push('!');
     });
@@ -1327,6 +1398,20 @@ async function cfgInterface(c) {
     await iosOut(device, '% Incomplete command.');
     return;
   }
+  st.po = null;
+  const poNo = device.type === 'switch' ? parsePoToken(c.rest.join('')) : null;
+  if (poNo !== null) {
+    if (poNo < 1 || poNo > 6) return iosBad(c, 0);
+    if (!iosPo(device, poNo)) {
+      device.portChannels.push(window.NetLogic.newPortChannel(poNo, null));
+      device.portChannels.sort((a, b) => a.id - b.id);
+      iosApplied();
+    }
+    st.mode = 'if';
+    st.po = poNo;
+    st.ports = device.ports.filter((p) => p.channel && p.channel.group === poNo).map((p) => p.id);
+    return;
+  }
   const vlanNo = device.type === 'switch' ? parseSviToken(c.rest.join('')) : null;
   if (vlanNo) {
     let v = device.svis.find((x) => x.vlan === vlanNo);
@@ -1374,10 +1459,20 @@ async function cfgIfRange(c) {
     return;
   }
   c.st.mode = 'range';
+  c.st.po = null;
   c.st.ports = ports.map((p) => p.id);
 }
 
 async function cfgNoInterface(c) {
+  const poNo = c.device.type === 'switch' ? parsePoToken(c.rest.join('')) : null;
+  if (poNo !== null) {
+    c.device.portChannels = c.device.portChannels.filter((p) => p.id !== poNo);
+    c.device.ports.forEach((p) => {
+      if (p.channel && p.channel.group === poNo) delete p.channel;
+    });
+    iosApplied();
+    return;
+  }
   const vlanNo = c.device.type === 'switch' ? parseSviToken(c.rest.join('')) : null;
   if (vlanNo) {
     if (vlanNo === 1) {
@@ -1608,11 +1703,21 @@ async function ifShutdown(c, down) {
     return;
   }
   const msgs = [];
+  const N = window.NetLogic;
   iosCurPorts(c).forEach((p) => {
     const before = iosStatus(device, p);
     p.shutdown = down;
-    const after = iosStatus(device, p);
+    // err-disabled は shutdown → no shutdown で戻す(原因が残っていれば、またすぐ止まる)
+    if (down) delete p.errdis;
     const full = fullIfName(p.name);
+    if (!down && before === 'admin' && N.updateErrDisable(state.devices, state.connections).some((t) => t.port === p)) {
+      msgs.push(`%LINK-5-CHANGED: Interface ${full}, changed state to up`,
+        `%SPANTREE-2-BLOCK_BPDUGUARD: Received BPDU on port ${full} with BPDU Guard enabled. Disabling port.`,
+        `%PM-4-ERR_DISABLE: bpduguard error detected on ${p.name}, putting ${p.name} in err-disable state`,
+        `%LINK-3-UPDOWN: Interface ${full}, changed state to down`);
+      return;
+    }
+    const after = iosStatus(device, p);
     if (down && before !== 'admin') {
       msgs.push(`%LINK-5-CHANGED: Interface ${full}, changed state to administratively down`);
       if (before === 'up') msgs.push(`%LINEPROTO-5-UPDOWN: Line protocol on Interface ${full}, changed state to down`);
@@ -2535,5 +2640,352 @@ function iosAclConfigLines(device) {
     a.entries.forEach((e) => L.push(`access-list ${a.name} ${N.aclEntryText(a, e, 'cfg')}`));
   });
   if (L.length) L.push('!');
+  return L;
+}
+
+// ---- STP / EtherChannel ----
+
+function iosPo(device, group) {
+  return (device.portChannels || []).find((p) => p.id === group) || null;
+}
+
+// "po1" "Port-channel 1" -> 1
+function parsePoToken(text) {
+  const m = String(text).replace(/\s+/g, '').match(/^([a-z-]+)(\d+)$/i);
+  if (!m || m[1].length < 2 || !'port-channel'.startsWith(m[1].toLowerCase())) return null;
+  return Number(m[2]);
+}
+
+function stpPortObj(p) {
+  if (!p.stp) p.stp = { portfast: false, bpduguard: false, cost: null, priority: 128 };
+  return p.stp;
+}
+
+// Port-channel の up/down(全スイッチ分)。設定の前後で比べてログを出す
+function iosEcSnapshot() {
+  const snap = new Map();
+  state.devices.filter((d) => d.type === 'switch').forEach((sw) => {
+    window.NetLogic.etherChannelInfo(state.devices, state.connections, sw.id).forEach((g) => snap.set(`${sw.id}|${g.group}`, g.up));
+  });
+  return snap;
+}
+
+function iosEcDiff(device, before) {
+  const after = iosEcSnapshot();
+  const mine = [];
+  after.forEach((up, key) => {
+    const was = Boolean(before.get(key));
+    if (up === was) return;
+    const [swId, group] = key.split('|');
+    const name = `Port-channel${group}`;
+    const lines = up
+      ? [`%LINK-5-CHANGED: Interface ${name}, changed state to up`, `%LINEPROTO-5-UPDOWN: Line protocol on Interface ${name}, changed state to up`]
+      : [`%LINEPROTO-5-UPDOWN: Line protocol on Interface ${name}, changed state to down`, `%LINK-3-UPDOWN: Interface ${name}, changed state to down`];
+    if (swId === device.id) mine.push(...lines);
+    else {
+      const other = state.devices.find((d) => d.id === swId);
+      if (other) getConsole(other).lines.push(...lines);
+    }
+  });
+  return mine;
+}
+
+async function ifChannelGroup(c) {
+  const { device, st } = c;
+  if (st.po != null) {
+    await iosOut(device, '% channel-group はメンバーにする物理ポート(interface fa0/1 など)で設定します');
+    return;
+  }
+  const [num, kw, modeWord] = c.rest;
+  if (!num) return iosOut(device, '% Incomplete command.');
+  const group = Number(num);
+  if (!Number.isInteger(group) || group < 1 || group > 6) return iosBad(c, 0);
+  if (!kw) return iosOut(device, '% Incomplete command.');
+  if (!'mode'.startsWith(kw.toLowerCase())) return iosBad(c, 1);
+  if (!modeWord) return iosOut(device, '% Incomplete command.');
+  const modes = ['active', 'passive', 'desirable', 'auto', 'on'].filter((m) => m.startsWith(modeWord.toLowerCase()));
+  if (modes.length > 1) return iosOut(device, `% Ambiguous command:  "${c.line.trim()}"`);
+  if (!modes.length || c.rest.length > 3) return iosBad(c, modes.length ? 3 : 2);
+  const mode = modes[0];
+  const ports = iosCurPorts(c);
+  const N = window.NetLogic;
+  // 同じグループの中で LACP と PAgP は混ぜられない
+  const others = device.ports.filter((p) => p.channel && p.channel.group === group && !ports.includes(p));
+  const proto = (m) => ({ active: 'lacp', passive: 'lacp', desirable: 'pagp', auto: 'pagp', on: 'on' }[m]);
+  if (others.some((p) => proto(p.channel.mode) !== proto(mode))) {
+    await iosOut(device, `Command rejected (Port-channel${group}, ${ports[0].name}): Invalid etherchnl mode`, `(Port-channel${group} のほかのポートは ${others[0].channel.mode} です。LACP・PAgP・on は混ぜられません)`);
+    return;
+  }
+  let po = iosPo(device, group);
+  if (!po) {
+    po = N.newPortChannel(group, ports[0]);
+    device.portChannels.push(po);
+    device.portChannels.sort((a, b) => a.id - b.id);
+    await iosOut(device, `Creating a port-channel interface Port-channel ${group}`);
+  }
+  ports.forEach((p) => {
+    // Port-channel の設定(access/trunk・VLAN)をメンバーにも合わせる
+    Object.assign(p, { mode: po.mode, accessVlan: po.accessVlan, allowedVlans: po.allowedVlans, nativeVlan: po.nativeVlan });
+    p.channel = { group, mode };
+  });
+  iosApplied();
+  if (mode === 'passive' || mode === 'auto') log(`💡 ${mode} は自分からは誘わない待ちのモードです。相手が ${mode === 'passive' ? 'active' : 'desirable'} でないと束ねられません`);
+}
+
+async function ifNoChannelGroup(c) {
+  iosCurPorts(c).forEach((p) => {
+    delete p.channel;
+  });
+  iosApplied();
+}
+
+async function ifPortfast(c, on) {
+  const ports = iosCurPorts(c);
+  ports.forEach((p) => {
+    stpPortObj(p).portfast = on;
+  });
+  iosApplied();
+  if (!on) return;
+  const lines = [
+    '%Warning: portfast should only be enabled on ports connected to a single',
+    ' host. Connecting hubs, concentrators, switches, bridges, etc... to this',
+    ' interface  when portfast is enabled, can cause temporary bridging loops.',
+    ' Use with CAUTION',
+    '',
+  ];
+  ports.filter((p) => p.name).forEach((p) => {
+    lines.push(`%Portfast has been configured on ${fullIfName(p.name)} but will only`, ' have effect when the interface is in a non-trunking mode.');
+  });
+  await iosOut(c.device, ...lines);
+}
+
+async function ifBpduGuard(c, on) {
+  iosCurPorts(c).forEach((p) => {
+    stpPortObj(p).bpduguard = on;
+  });
+  iosApplied();
+}
+
+async function ifStpCost(c, reset) {
+  let v = null;
+  if (!reset) {
+    if (!c.rest.length) return iosOut(c.device, '% Incomplete command.');
+    v = Number(c.rest[0]);
+    if (!Number.isInteger(v) || v < 1 || v > 200000000) return iosBad(c, 0);
+  }
+  iosCurPorts(c).forEach((p) => {
+    stpPortObj(p).cost = v;
+  });
+  iosApplied();
+}
+
+async function ifStpPriority(c, reset) {
+  let v = 128;
+  if (!reset) {
+    if (!c.rest.length) return iosOut(c.device, '% Incomplete command.');
+    v = Number(c.rest[0]);
+    if (!Number.isInteger(v) || v < 0 || v > 240) return iosBad(c, 0);
+    if (v % 16) {
+      await iosOut(c.device, '% Port Priority in increments of 16 is required', 'Allowed values are:', '  0   16  32  48  64  80  96  112 128 144 160 176 192 208 224 240');
+      return;
+    }
+  }
+  iosCurPorts(c).forEach((p) => {
+    stpPortObj(p).priority = v;
+  });
+  iosApplied();
+}
+
+async function cfgStpMode(c, mode) {
+  if (mode === 'mst') {
+    await iosOut(c.device, '※ このシミュレーターは pvst と rapid-pvst に対応しています(MST は未対応)');
+    return;
+  }
+  c.device.stp.mode = mode;
+  iosApplied();
+}
+
+// spanning-tree vlan <一覧> [priority <値> | root primary|secondary]
+async function cfgStpVlan(c) {
+  const { device } = c;
+  const N = window.NetLogic;
+  if (!c.rest.length) return iosOut(device, '% Incomplete command.');
+  const set = N.parseVlanList(c.rest[0]);
+  if (!set || set === 'all') return iosBad(c, 0);
+  const vlans = [...set].sort((a, b) => a - b);
+  const kw = (c.rest[1] || '').toLowerCase();
+  if (!kw) {
+    device.stp.disabled = device.stp.disabled.filter((v) => !set.has(v));
+    iosApplied();
+    return;
+  }
+  if ('priority'.startsWith(kw)) {
+    if (!c.rest[2]) return iosOut(device, '% Incomplete command.');
+    const v = Number(c.rest[2]);
+    if (!Number.isInteger(v) || v < 0 || v > 61440) return iosBad(c, 2);
+    if (v % 4096) {
+      await iosOut(device, '% Bridge Priority must be in increments of 4096.', '% Allowed values are:',
+        '  0     4096  8192  12288 16384 20480 24576 28672',
+        '  32768 36864 40960 45056 49152 53248 57344 61440');
+      return;
+    }
+    vlans.forEach((vl) => { device.stp.priorities[vl] = v; });
+    iosApplied();
+    return;
+  }
+  if ('root'.startsWith(kw) && kw.length >= 2) {
+    const which = (c.rest[2] || '').toLowerCase();
+    if (!which) return iosOut(device, '% Incomplete command.');
+    const primary = 'primary'.startsWith(which);
+    if (!primary && !'secondary'.startsWith(which)) return iosBad(c, 2);
+    for (const vl of vlans) {
+      if (!primary) {
+        device.stp.priorities[vl] = 28672;
+        continue;
+      }
+      // root primary: 24576。ほかにもっと小さいスイッチがあれば、それより 4096 小さくする
+      const others = state.devices.filter((d) => d.type === 'switch' && d.id !== device.id && d.vlans.some((x) => x.id === vl))
+        .map((d) => (Number.isInteger(d.stp.priorities[vl]) ? d.stp.priorities[vl] : 32768));
+      const low = others.length ? Math.min(...others) : 32768;
+      const target = low > 24576 ? 24576 : low - 4096;
+      if (target < 0) {
+        await iosOut(device, `% Failed to make the bridge root for vlan ${vl}`);
+        continue;
+      }
+      device.stp.priorities[vl] = target;
+    }
+    iosApplied();
+    return;
+  }
+  await iosBad(c, 1);
+}
+
+async function cfgNoStpVlan(c) {
+  const { device } = c;
+  if (!c.rest.length) return iosOut(device, '% Incomplete command.');
+  const set = window.NetLogic.parseVlanList(c.rest[0]);
+  if (!set || set === 'all') return iosBad(c, 0);
+  const kw = (c.rest[1] || '').toLowerCase();
+  if (kw) {
+    if (!'priority'.startsWith(kw) && !'root'.startsWith(kw)) return iosBad(c, 1);
+    set.forEach((v) => { delete device.stp.priorities[v]; });
+  } else {
+    set.forEach((v) => { if (!device.stp.disabled.includes(v)) device.stp.disabled.push(v); });
+    log(`⚠ ${device.name}: VLAN ${[...set].join(',')} の STP を止めました。スイッチ間にループがあるとブロードキャストストームになります`);
+  }
+  iosApplied();
+}
+
+function stpBidLines(bid) {
+  return ciscoMac(bid.mac);
+}
+
+async function showSpanningTree(c, vlanFilter) {
+  const { device } = c;
+  const N = window.NetLogic;
+  let filter = null;
+  if (vlanFilter) {
+    if (!c.rest.length) return iosOut(device, '% Incomplete command.');
+    filter = Number(c.rest[0]);
+    if (!Number.isInteger(filter) || filter < 1 || filter > 4094) return iosBad(c, 0);
+  }
+  const all = N.stpInfo(state.devices, state.connections, device.id);
+  const list = all.filter((v) => filter === null || v.vlan === filter);
+  if (filter !== null && !list.length) {
+    await iosOut(device, `Spanning tree instance(s) for vlan ${filter} does not exist.`);
+    return;
+  }
+  if (!list.length) {
+    await iosOut(device, 'No spanning tree instance exists.', '(up しているポートがありません)');
+    return;
+  }
+  const proto = device.stp.mode === 'rapid-pvst' ? 'rstp' : 'ieee';
+  const timers = 'Hello Time  2 sec  Max Age 20 sec  Forward Delay 15 sec';
+  const lines = [];
+  list.forEach((v) => {
+    const vname = `VLAN${String(v.vlan).padStart(4, '0')}`;
+    if (!v.enabled) {
+      lines.push(vname, '  Spanning tree disabled (no spanning-tree vlan)', '');
+      return;
+    }
+    lines.push(vname, `  Spanning tree enabled protocol ${proto}`);
+    lines.push(`  Root ID    Priority    ${v.rootBid.prio}`, `             Address     ${stpBidLines(v.rootBid)}`);
+    if (v.isRoot) lines.push('             This bridge is the root');
+    else lines.push(`             Cost        ${v.cost}`, `             Port        ${v.rootPort.num}(${fullIfName(v.rootPort.name).replace(/^Po(\d+)$/, 'Port-channel$1')})`);
+    lines.push(`             ${timers}`, '');
+    lines.push(`  Bridge ID  Priority    ${v.bid.prio}  (priority ${v.priority} sys-id-ext ${v.vlan})`, `             Address     ${stpBidLines(v.bid)}`);
+    lines.push(`             ${timers}`, '             Aging Time  20', '');
+    lines.push('Interface        Role Sts Cost      Prio.Nbr Type', '---------------- ---- --- --------- -------- --------------------------------');
+    v.ports.forEach((p) => {
+      lines.push(`${padEndW(p.name, 17)}${p.role} ${p.state} ${String(p.cost).padEnd(10)}${`${p.prio}.${p.num}`.padEnd(9)}${p.edge ? 'P2p Edge' : 'P2p'}`);
+    });
+    lines.push('');
+  });
+  await iosOut(device, ...lines);
+  const blk = list.filter((v) => v.enabled).flatMap((v) => v.ports.filter((p) => p.state === 'BLK').map((p) => `VLAN ${v.vlan} ${p.name}`));
+  if (blk.length) log(`💡 ${device.name}: ${blk.join(', ')} は Altn BLK(ループを防ぐためにブロック中)。ルートポートが切れると代わりに使われます`);
+}
+
+async function showEtherchannel(c) {
+  const { device } = c;
+  const groups = window.NetLogic.etherChannelInfo(state.devices, state.connections, device.id);
+  const lines = [
+    'Flags:  D - down        P - bundled in port-channel',
+    '        I - stand-alone s - suspended',
+    '        H - Hot-standby (LACP only)',
+    '        R - Layer3      S - Layer2',
+    '        U - in use      f - failed to allocate aggregator',
+    '',
+    '        M - not in use, minimum links not met',
+    '        u - unsuitable for bundling',
+    '        w - waiting to be aggregated',
+    '        d - default port',
+    '',
+    '',
+    `Number of channel-groups in use: ${groups.length}`,
+    `Number of aggregators:           ${groups.length}`,
+    '',
+    'Group  Port-channel  Protocol    Ports',
+    '------+-------------+-----------+----------------------------------------------',
+  ];
+  groups.forEach((g) => {
+    const po = `Po${g.group}(S${g.up ? 'U' : 'D'})`;
+    const ports = g.members.map((m) => `${m.name}(${m.flag})`).join(' ');
+    lines.push(`${String(g.group).padEnd(7)}${po.padEnd(18)}${g.protocol.padEnd(8)}${ports}`);
+  });
+  await iosOut(device, ...lines);
+  groups.forEach((g) => g.members.filter((m) => m.flag !== 'P' && m.why).forEach((m) => log(`💡 ${device.name} ${m.name}(${m.flag}): ${m.why}`)));
+}
+
+// running-config: スイッチポートの L2 設定
+function iosSwitchportLines(p) {
+  const L = [];
+  if (p.mode === 'trunk') {
+    if (p.nativeVlan !== 1) L.push(` switchport trunk native vlan ${p.nativeVlan}`);
+    if (p.allowedVlans !== 'all') L.push(` switchport trunk allowed vlan ${p.allowedVlans}`);
+    L.push(' switchport mode trunk');
+  } else if (p.accessVlan !== 1) {
+    L.push(` switchport access vlan ${p.accessVlan}`, ' switchport mode access');
+  }
+  return L;
+}
+
+function iosStpPortLines(p) {
+  const L = [];
+  if (p.channel) L.push(` channel-group ${p.channel.group} mode ${p.channel.mode}`);
+  const s = p.stp || {};
+  if (s.portfast) L.push(' spanning-tree portfast');
+  if (s.bpduguard) L.push(' spanning-tree bpduguard enable');
+  if (s.cost) L.push(` spanning-tree cost ${s.cost}`);
+  if (Number.isInteger(s.priority) && s.priority !== 128) L.push(` spanning-tree port-priority ${s.priority}`);
+  return L;
+}
+
+function iosStpGlobalLines(device) {
+  const L = [`spanning-tree mode ${device.stp.mode}`, 'spanning-tree extend system-id'];
+  Object.keys(device.stp.priorities).map(Number).sort((a, b) => a - b)
+    .forEach((v) => L.push(`spanning-tree vlan ${v} priority ${device.stp.priorities[v]}`));
+  device.stp.disabled.slice().sort((a, b) => a - b).forEach((v) => L.push(`no spanning-tree vlan ${v}`));
+  L.push('!');
   return L;
 }

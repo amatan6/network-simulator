@@ -1117,3 +1117,10 @@ body[data-mode="delete"] .port-dot:hover {
 #config-content h3 .dev-svg { flex-shrink: 0; }
 #config-content h3 input { flex: 1; min-width: 0; margin-top: 0; }
 .cli-open { display: inline-flex; align-items: center; gap: 5px; }
+
+/* STP でブロック中のポート(オレンジのランプ)・EtherChannel の束ね */
+.port-dot.stp-blk { background: #f59e0b; border-color: #b45309; }
+.ec-ring { fill: none; stroke: #0f766e; stroke-width: 2; }
+.ec-tag { fill: #0f766e; }
+.stp-blk-text { color: #b45309; font-weight: 600; }
+.stp-blk-mark { fill: #f59e0b; stroke: #fff; stroke-width: 1.5; }

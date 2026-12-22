@@ -528,6 +528,15 @@ function render() {
 // DHCPの機器にWS3からアドレスを割り当て直す(構成が変わるたびに呼ぶ)
 function refreshDhcp() {
   window.NetLogic.applyDhcp(state.devices, state.connections);
+  // BPDU ガードで止まったポート(err-disabled)を知らせる
+  window.NetLogic.updateErrDisable(state.devices, state.connections).forEach(({ device, port }) => {
+    const full = port.name.replace(/^Fa/, 'FastEthernet').replace(/^Gi/, 'GigabitEthernet');
+    getConsole(device).lines.push(
+      `%SPANTREE-2-BLOCK_BPDUGUARD: Received BPDU on port ${full} with BPDU Guard enabled. Disabling port.`,
+      `%PM-4-ERR_DISABLE: bpduguard error detected on ${port.name}, putting ${port.name} in err-disable state`,
+    );
+    log(`⛔ ${device.name} ${port.name}: BPDU ガードが有効なポートにスイッチがつながったため err-disabled になりました(直すには原因を取り除いて shutdown → no shutdown)`);
+  });
 }
 
 // 機器アイコンの下に出す1行
@@ -571,6 +580,7 @@ function deviceBadge(device) {
 
 function renderDevices() {
   refreshDhcp();
+  const swViews = window.NetLogic.switchPortViews(state.devices, state.connections).views;
   canvasEl.querySelectorAll('.device').forEach((el) => el.remove());
   state.devices.forEach((device) => {
     const def = DEVICE_TYPES[device.type];
@@ -598,8 +608,10 @@ function renderDevices() {
       const connected = isPortConnected(device.id, port.id);
       const pending = pendingPort && pendingPort.deviceId === device.id && pendingPort.portId === port.id;
       const link = window.NetLogic.portStatus(state.devices, state.connections, device.id, port.id);
+      const sv = swViews.get(`${device.id}|${port.id}`);
       dot.className = 'port-dot' + (connected ? ' connected' : ' unconnected') + (pending ? ' pending' : '')
-        + (port.shutdown ? ' shut' : '') + (connected && link === 'down' ? ' linkdown' : '');
+        + (port.shutdown ? ' shut' : '') + (connected && (link === 'down' || link === 'err') ? ' linkdown' : '')
+        + (link === 'up' && sv && sv.blk.length ? ' stp-blk' : '');
       dot.dataset.name = port.name;
       dot.style.left = `${offset.x}px`;
       dot.style.top = `${offset.y}px`;
@@ -618,8 +630,11 @@ function renderDevices() {
         if (subs.length > 0) vlanInfo = ` [サブIF: ${subs.map((s) => `.${window.NetLogic.subifNum(s)} ${s.ip || ''}`).join(', ')}]`;
       }
       if (isHostDevice(device) && device.conn === 'wifi') dot.classList.add('wifi-off');
-      const linkText = port.shutdown ? '(shutdown)' : !connected ? '(未接続)' : link === 'up' ? '(リンク up)' : '(リンク down)';
-      dot.title = `${port.name}${port.ip ? ` : ${port.ip}` : ''}${vlanInfo} ${linkText}`;
+      const linkText = port.shutdown ? '(shutdown)' : link === 'err' ? '(err-disabled)' : !connected ? '(未接続)' : link === 'up' ? '(リンク up)' : '(リンク down)';
+      let extra = '';
+      if (sv && sv.ec) extra += ` [Port-channel${sv.group}: ${{ P: '束ねている', I: '束ねられていない', s: 'suspended', D: 'down' }[sv.ec]}]`;
+      if (sv && sv.blk.length && link === 'up') extra += ` [STP: VLAN ${sv.blk.join(',')} でブロック中]`;
+      dot.title = `${port.name}${port.ip ? ` : ${port.ip}` : ''}${vlanInfo} ${linkText}${extra}`;
       dot.addEventListener('click', (e) => {
         e.stopPropagation();
         onPortClick(device.id, port.id);
@@ -642,6 +657,8 @@ function renderDevices() {
 
 function renderCables() {
   svgEl.innerHTML = '';
+  const swState = window.NetLogic.switchPortViews(state.devices, state.connections);
+  const inBundle = (dev, portId) => (swState.views.get(`${dev.id}|${portId}`) || {}).ec === 'P';
   state.connections.forEach((conn) => {
     const fromDevice = getDevice(conn.fromDevice);
     const toDevice = getDevice(conn.toDevice);
@@ -678,9 +695,25 @@ function renderCables() {
       if (mode === 'delete') deleteConnection(conn.id);
     });
     svgEl.appendChild(line);
-    if (trunk && !unused) {
+    if (trunk && !unused && !inBundle(fromDevice, conn.fromPort)) {
       cableText((p1.x + p2.x) / 2, (p1.y + p2.y) / 2, 'trunk', 'cable-tag trunk-tag');
     }
+    // STP でブロックしている側は、ケーブルの上にもオレンジの印(パケットトレーサーのリンクランプと同じ)
+    [[fromDevice, conn.fromPort, p1, p2], [toDevice, conn.toPort, p2, p1]].forEach(([dev, portId, a, b]) => {
+      const v = swState.views.get(`${dev.id}|${portId}`);
+      if (!v || !v.blk.length || shut) return;
+      const len = Math.hypot(b.x - a.x, b.y - a.y) || 1;
+      const d = Math.min(boxExitT(dev, a, b) * len + 7, len * 0.4);
+      const mark = document.createElementNS('http://www.w3.org/2000/svg', 'circle');
+      mark.setAttribute('cx', a.x + ((b.x - a.x) / len) * d);
+      mark.setAttribute('cy', a.y + ((b.y - a.y) / len) * d);
+      mark.setAttribute('r', 5);
+      mark.setAttribute('class', 'stp-blk-mark');
+      const t = document.createElementNS('http://www.w3.org/2000/svg', 'title');
+      t.textContent = `${dev.name} ${portOf(dev, portId).name}: STP でブロック中(VLAN ${v.blk.join(',')})`;
+      mark.appendChild(t);
+      svgEl.appendChild(mark);
+    });
     if (showPortLabels && !radio) {
       [[fromDevice, conn.fromPort, p1, p2], [toDevice, conn.toPort, p2, p1]].forEach(([dev, portId, a, b]) => {
         if (!PORT_LABEL_TYPES.has(dev.type)) return;
@@ -693,6 +726,34 @@ function renderCables() {
         cableText(a.x + ((b.x - a.x) / len) * d, a.y + ((b.y - a.y) / len) * d, name, 'port-label');
       });
     }
+  });
+
+  // EtherChannel で束ねたケーブルを楕円で囲む(パケットトレーサーと同じ見せ方)
+  swState.bundles.forEach((b) => {
+    if (b.swId > b.peerId) return;
+    const sw = getDevice(b.swId);
+    const mids = [];
+    b.ports.forEach((pid) => {
+      const conn = findConnectionByPort(b.swId, pid);
+      if (!conn) return;
+      const p1 = getPortAbsolutePos(getDevice(conn.fromDevice), conn.fromPort);
+      const p2 = getPortAbsolutePos(getDevice(conn.toDevice), conn.toPort);
+      mids.push({ x: (p1.x + p2.x) / 2, y: (p1.y + p2.y) / 2 });
+    });
+    if (!mids.length || !sw) return;
+    const cx = mids.reduce((a, m) => a + m.x, 0) / mids.length;
+    const cy = mids.reduce((a, m) => a + m.y, 0) / mids.length;
+    const r = Math.max(14, ...mids.map((m) => Math.hypot(m.x - cx, m.y - cy) + 10));
+    const ring = document.createElementNS('http://www.w3.org/2000/svg', 'ellipse');
+    ring.setAttribute('cx', cx);
+    ring.setAttribute('cy', cy);
+    ring.setAttribute('rx', r);
+    ring.setAttribute('ry', r);
+    ring.setAttribute('class', 'ec-ring');
+    svgEl.appendChild(ring);
+    const po = (sw.portChannels || []).find((x) => x.id === b.group);
+    const label = (b.group === b.peerGroup ? `Po${b.group}` : `Po${b.group}/Po${b.peerGroup}`) + (po && po.mode === 'trunk' ? ' trunk' : '');
+    cableText(cx, cy - r - 7, label, 'cable-tag ec-tag');
   });
 
   // Wi-Fiの接続(ケーブルではないので点線で表示)
@@ -754,6 +815,7 @@ function setPortLabels(on) {
 // ポートの状態ランプ(緑 = リンク up / 赤 = down・shutdown / 灰 = 未接続)
 function portStateIcon(device, port) {
   if (port.shutdown) return '<span class="lamp down" title="shutdown 中"></span>';
+  if (port.errdis) return '<span class="lamp down" title="err-disabled(BPDU ガード)"></span>';
   if (!isPortConnected(device.id, port.id)) return '<span class="lamp off" title="未接続"></span>';
   return window.NetLogic.portStatus(state.devices, state.connections, device.id, port.id) === 'up'
     ? '<span class="lamp up" title="リンク up"></span>'
@@ -830,6 +892,7 @@ function renderConfigPanel() {
     html += renderVlanDatabase(device);
     html += renderSwitchports(device);
     html += renderSvis(device);
+    html += renderStpSummary(device);
 
     html += '<h4>ポートミラーリング(Wireshark等でのキャプチャ検証用)</h4>';
     html += '<label>ミラー先ポート(キャプチャ機器を接続するポート)'
@@ -1313,6 +1376,33 @@ function bindSviEvents(device) {
 }
 
 // OSPF の状態(設定は CLI で行う)
+// STP と EtherChannel の状態(見るだけ。設定は CLI で)
+function renderStpSummary(device) {
+  const N = window.NetLogic;
+  const { stp, ec } = N.stpSummary(state.devices, state.connections, device.id);
+  let html = '<h4>STP / EtherChannel</h4>';
+  const mode = device.stp.mode === 'rapid-pvst' ? 'Rapid PVST+' : 'PVST+';
+  if (!stp.length) html += `<p class="cfg-note">${mode}。up しているポートがありません。</p>`;
+  html += '<ul class="ospf-list">';
+  stp.forEach((v) => {
+    if (!v.enabled) {
+      html += `<li class="muted">VLAN ${v.vlan}: STP 停止中(no spanning-tree vlan ${v.vlan})${v.storm ? ' ⚠ ループでストーム発生中' : ''}</li>`;
+      return;
+    }
+    const blk = v.ports.filter((p) => p.state === 'BLK').map((p) => p.name);
+    const who = v.isRoot ? '<b>このスイッチがルートブリッジ</b>' : `ルート ${escapeHtml(v.rootName)}(コスト ${v.cost}、ルートポート ${v.rootPort ? v.rootPort.name : '-'})`;
+    html += `<li>VLAN ${v.vlan}: ${who} / priority ${v.priority}${blk.length ? ` / <span class="stp-blk-text">ブロック: ${blk.join(', ')}</span>` : ''}</li>`;
+  });
+  html += '</ul>';
+  html += `<p class="cfg-note">${mode}。ルートブリッジは priority が小さい(同じなら MAC が小さい)スイッチ。CLI の <code>show spanning-tree</code> で詳しく見られます。</p>`;
+  ec.forEach((g) => {
+    const flags = g.members.map((m) => `${m.name}(${m.flag})`).join(' ');
+    html += `<p class="cfg-note">Port-channel${g.group}: ${g.up ? `<span class="lamp up"></span>${escapeHtml(g.protocol)}で ${escapeHtml(g.peer)} と束ねている` : '<span class="lamp down"></span>束ねられていない'} / ${flags || 'メンバーなし'}</p>`;
+    g.members.filter((m) => m.why && m.flag !== 'P').forEach((m) => { html += `<p class="cfg-note warn">⚠ ${escapeHtml(m.name)}: ${escapeHtml(m.why)}</p>`; });
+  });
+  return html;
+}
+
 function renderOspfSummary(device) {
   let html = '<h4>OSPF</h4>';
   if (!device.ospf) {
