@@ -186,6 +186,7 @@ function normalizeDevice(device) {
   normalizeTimelog(device); // js/timelog.js
   normalizeLogin(device); // js/login.js
   normalizeSnmp(device); // js/snmp.js
+  normalizeQos(device); // js/qos.js
   normalizeV6(device); // js/ipv6.js
   if (device.type === 'ws3') {
     const d = defaultWs3();

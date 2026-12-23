@@ -30,9 +30,12 @@ const IOS_MODE_SUFFIX = {
   radius: '(config-radius-server)#',
   'arp-nacl': '(config-arp-nacl)#',
   line: '(config-line)#',
+  cmap: '(config-cmap)#',
+  pmap: '(config-pmap)#',
+  'pmap-c': '(config-pmap-c)#',
 };
 
-const IOS_SUB_MODES = ['if', 'range', 'subif', 'svi', 'vlan', 'router', 'nacl-std', 'nacl-ext', 'dhcp', 'radius', 'arp-nacl', 'line'];
+const IOS_SUB_MODES = ['if', 'range', 'subif', 'svi', 'vlan', 'router', 'nacl-std', 'nacl-ext', 'dhcp', 'radius', 'arp-nacl', 'line', 'cmap', 'pmap', 'pmap-c'];
 
 // [入力の先頭, 機器上の略称, 正式名]
 const IF_TYPES = [
@@ -326,6 +329,7 @@ function iosShowTree(device, priv) {
   iosTimelogShowKeys(k); // js/timelog-ui.js
   iosLoginShowKeys(k, device, priv); // js/login-ui.js
   iosSnmpShowKeys(k); // js/snmp-ui.js
+  iosQosShowKeys(k, device); // js/qos-ui.js
   if (priv) {
     k['running-config'] = { h: '今動いている設定', run: showRunningConfig };
     k['startup-config'] = { h: '保存済みの設定(起動時に読み込む)', run: showStartupConfig };
@@ -534,6 +538,7 @@ function iosConfigTree(device) {
   iosTimelogConfigKeys(k); // js/timelog-ui.js
   iosLoginConfigKeys(k, device); // js/login-ui.js
   iosSnmpConfigKeys(k); // js/snmp-ui.js
+  iosQosConfigKeys(k, device); // js/qos-ui.js
   return { k };
 }
 
@@ -796,6 +801,7 @@ function iosInterfaceTree(device, mode) {
     iosDaiIfKeys(k, l3 ? (n) => iosPortKindGuard(n, false) : null); // js/arp-ui.js
     iosIpsgIfKeys(k, l3 ? (n) => iosPortKindGuard(n, false) : null); // js/ipsg-ui.js
   }
+  iosQosIfKeys(k, device, mode); // js/qos-ui.js
   return { k };
 }
 
@@ -844,6 +850,8 @@ function iosTree(device, mode) {
   if (mode === 'radius') return iosRadiusTree();
   if (mode === 'arp-nacl') return iosArpAclTree();
   if (mode === 'line') return iosLineTree(); // js/login-ui.js
+  if (mode === 'cmap') return iosClassMapTree(); // js/qos-ui.js
+  if (mode === 'pmap' || mode === 'pmap-c') return iosPolicyTree(mode);
   return iosInterfaceTree(device, mode);
 }
 
@@ -1175,7 +1183,7 @@ function iosEnd(c) {
 
 function iosExit(c) {
   if (c.st.mode === 'config') return iosEnd(c);
-  c.st.mode = 'config';
+  c.st.mode = c.st.mode === 'pmap-c' ? 'pmap' : 'config';
   return Promise.resolve();
 }
 
@@ -1520,6 +1528,7 @@ async function showInterfaces(c) {
     }
   }
   const lines = [];
+  const qosRes = qosNow(); // js/qos-ui.js
   ports.forEach((p) => {
     const s = iosStatus(device, p);
     const name = sub ? `${fullIfName(p.name)}.${N.subifNum(sub)}` : fullIfName(p.name);
@@ -1534,10 +1543,11 @@ async function showInterfaces(c) {
     const ip = sub ? sub.ip : p.ip;
     const mask = sub ? sub.mask : p.mask;
     if ((device.type === 'router' || p.routed) && N.isValidIp(ip) && N.isValidIp(mask)) lines.push(`  Internet address is ${ip}/${N.maskLength(mask)}`);
-    lines.push(`  MTU 1500 bytes, BW ${device.type === 'router' ? '1000000' : '100000'} Kbit/sec, DLY 10 usec,`);
+    lines.push(`  MTU 1500 bytes, BW ${s === 'up' && Number.isFinite(portCapNow(device, p)) ? portCapNow(device, p) : device.type === 'router' ? '1000000' : '100000'} Kbit/sec, DLY 10 usec,`);
     if (sub) lines.push(`  Encapsulation 802.1Q Virtual LAN, Vlan ID  ${Number.isInteger(sub.vlan) ? sub.vlan : '(未設定)'}.`);
     else lines.push('  Encapsulation ARPA, loopback not set');
-    if (!sub) lines.push(s === 'up' ? `  Full-duplex, ${device.type === 'router' ? '1000Mb/s' : '100Mb/s'}, media type is RJ45` : '  Auto-duplex, Auto-speed, media type is RJ45');
+    if (!sub) lines.push(s === 'up' ? `  Full-duplex, ${(Number.isFinite(portCapNow(device, p)) ? portCapNow(device, p) : 1000000) / 1000}Mb/s, media type is RJ45` : `  Auto-duplex, ${p.speed ? `${p.speed}Mb/s` : 'Auto-speed'}, media type is RJ45`);
+    if (!sub) lines.push(...iosQosIfStats(device, p, qosRes)); // js/qos-ui.js
   });
   if (!c.rest.length && device.type === 'switch') device.portChannels.forEach((po) => lines.push(...iosPoLines(device, po.id)));
   await iosOut(device, ...lines);
@@ -1695,6 +1705,7 @@ function iosRunningConfig(device) {
   const l3 = N.isL3Switch(device);
   if (device.type === 'switch') L.push(...iosDot1xGlobalLines(device), ...iosSnoopGlobalLines(device), ...iosIpsgGlobalLines(device), ...iosDaiGlobalLines(device));
   if (l3 && device.ipRouting) L.push('ip routing', '!');
+  L.push(...iosQosGlobalLines(device)); // js/qos-ui.js
   if (device.type === 'router' || l3) L.push(...iosDhcpConfigLines(device));
   if (device.type === 'router' && device.v6.routing) L.push('ipv6 unicast-routing', '!');
   if (device.type === 'router') {
@@ -1704,7 +1715,7 @@ function iosRunningConfig(device) {
       L.push(N.isValidIp(p.ip) && N.isValidIp(p.mask) ? ` ip address ${p.ip} ${p.mask}` : ' no ip address');
       L.push(...iosIfAclNatLines(p));
       if (p.shutdown) L.push(' shutdown');
-      L.push(' duplex auto', ' speed auto', ...iosV6IfLines(p), '!');
+      L.push(' duplex auto', ` speed ${p.speed || 'auto'}`, ...iosV6IfLines(p), ...iosQosPortLines(p), '!');
       device.subinterfaces.filter((s) => s.parentPort === p.id)
         .sort((a, b) => N.subifNum(a) - N.subifNum(b))
         .forEach((s) => {
@@ -1737,6 +1748,8 @@ function iosRunningConfig(device) {
       if (p.routed && p.channel) L.push(' no switchport', ' no ip address', ` channel-group ${p.channel.group} mode ${p.channel.mode}`);
       else if (p.routed) L.push(' no switchport', N.isValidIp(p.ip) && N.isValidIp(p.mask) ? ` ip address ${p.ip} ${p.mask}` : ' no ip address', ...iosIfAclNatLines(p));
       else L.push(...iosSwitchportLines(p), ...iosPsecLines(p), ...iosDot1xPortLines(p), ...iosStpPortLines(p), ...iosSnoopPortLines(p), ...iosIpsgPortLines(p), ...iosDaiPortLines(p));
+      if (p.speed) L.push(` speed ${p.speed}`);
+      L.push(...iosQosPortLines(p));
       if (p.shutdown) L.push(' shutdown');
       L.push('!');
     });

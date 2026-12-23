@@ -624,6 +624,7 @@ function refreshDhcp() {
   notifyIpsg(); // js/ipsg-ui.js
   notifyArp(); // js/arp-ui.js
   notifyNtp(); // js/timelog-ui.js
+  notifyQos(); // js/qos-ui.js
 }
 
 // 機器アイコンの下に出す1行
@@ -888,6 +889,17 @@ function renderCables() {
     cableText(cx, cy - r - 7, label, 'cable-tag ec-tag');
   });
 
+  // 混んでいる線(js/qos-ui.js)
+  qosCableTags((devId, portId, text, cls, tip) => {
+    const conn = findConnectionByPort(devId, portId);
+    if (!conn) return;
+    const mine = conn.fromDevice === devId;
+    const a = getPortAbsolutePos(getDevice(conn.fromDevice), conn.fromPort);
+    const b = getPortAbsolutePos(getDevice(conn.toDevice), conn.toPort);
+    const [p1, p2] = mine ? [a, b] : [b, a];
+    cableText(p1.x + (p2.x - p1.x) * 0.45, p1.y + (p2.y - p1.y) * 0.45 - 12, text, cls, tip);
+  });
+
   // Wi-Fiの接続(ケーブルではないので点線で表示)
   const wifi = state.devices.filter((d) => isHostDevice(d) && d.conn === 'wifi');
   const assoc = wifi.length ? refreshAir().assoc : null; // ドラッグ中も、いちばん近い AP に付け替える
@@ -913,7 +925,7 @@ function renderCables() {
 }
 
 // ケーブルの上に文字を出す(白いふちどり付き)
-function cableText(x, y, text, cls) {
+function cableText(x, y, text, cls, tip) {
   const t = document.createElementNS('http://www.w3.org/2000/svg', 'text');
   t.setAttribute('x', x);
   t.setAttribute('y', y);
@@ -921,6 +933,11 @@ function cableText(x, y, text, cls) {
   t.setAttribute('text-anchor', 'middle');
   t.setAttribute('dominant-baseline', 'central');
   t.textContent = text;
+  if (tip) {
+    const title = document.createElementNS('http://www.w3.org/2000/svg', 'title');
+    title.textContent = tip;
+    t.appendChild(title);
+  }
   svgEl.appendChild(t);
 }
 
@@ -1125,6 +1142,7 @@ function renderConfigPanel() {
     html += renderDhcpSummary(device);
     html += renderTimelog(device); // js/timelog-ui.js
     html += renderSnmp(device); // js/snmp-ui.js
+    html += renderQos(device); // js/qos-ui.js
     html += renderLogin(device); // js/login-ui.js
     html += renderConsole(device);
   } else if (device.type === 'switch') {
@@ -1150,6 +1168,7 @@ function renderConfigPanel() {
     html += renderDai(device); // js/arp-ui.js
     html += renderTimelog(device); // js/timelog-ui.js
     html += renderSnmp(device); // js/snmp-ui.js
+    html += renderQos(device); // js/qos-ui.js
     html += renderLogin(device); // js/login-ui.js
     html += renderStpSummary(device);
     html += renderEcBalance(device);
@@ -1315,6 +1334,7 @@ function renderHostConfig(device) {
   html += renderDot1xHost(device); // js/dot1x-ui.js
   html += renderTimelogServer(device); // js/timelog-ui.js
   html += renderSnmpServer(device); // js/snmp-ui.js
+  html += renderTraffic(device); // js/qos-ui.js
   html += renderArpSpoof(device); // js/arp-ui.js
   html += renderConsole(device);
   return html;
@@ -1955,6 +1975,7 @@ function bindVlanEvents(device) {
   bindDai(device, redraw);
   bindTimelog(device, redraw); // js/timelog-ui.js
   bindSnmp(device, redraw); // js/snmp-ui.js
+  bindQos(device, () => { redraw(); renderCables(); }); // js/qos-ui.js
   bindLogin(device, redraw); // js/login-ui.js
 
   const refresh = () => {
@@ -2155,6 +2176,7 @@ function bindConfigEvents(device) {
     bindDot1xHost(device);
     bindTimelogServer(device);
     bindSnmpServer(device); // js/snmp-ui.js
+    bindTraffic(device); // js/qos-ui.js
     bindConsole(device);
   } else if (window.NetLogic.isAirDevice(device)) {
     bindAirEvents(device);
@@ -2166,6 +2188,7 @@ function bindConfigEvents(device) {
     bindConsole(device);
     bindTimelog(device, () => afterConfigChange(true)); // js/timelog-ui.js
     bindSnmp(device, () => afterConfigChange(true)); // js/snmp-ui.js
+    bindQos(device, () => afterConfigChange(true)); // js/qos-ui.js
     bindLogin(device, () => afterConfigChange(true)); // js/login-ui.js
     configContentEl.querySelectorAll('.cfg-port-shut').forEach((cb) => {
       cb.addEventListener('change', () => {

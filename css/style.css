@@ -1284,3 +1284,20 @@ body[data-mode="delete"] .port-dot:hover {
 .snmp-card { margin: 6px 0; padding: 6px 8px; border: 1px solid #d1d5db; border-left: 4px solid #16a34a; border-radius: 6px; font-size: 12px; line-height: 1.5; overflow-wrap: anywhere; }
 .snmp-card.bad { border-left-color: #dc2626; }
 .snmp-card > span { color: #4b5563; }
+
+/* QoS: 流す通信と、混んだ線 */
+.qos-over { fill: #dc2626; }
+.qos-use { fill: #047857; }
+.traffic-row { margin: 6px 0; padding: 6px 8px; border: 1px solid #d1d5db; border-left: 4px solid #16a34a; border-radius: 6px; font-size: 12px; }
+.traffic-row.bad { border-left-color: #dc2626; }
+.traffic-row.slow { border-left-color: #d97706; }
+.traffic-row > div { display: flex; align-items: center; gap: 4px; margin-bottom: 4px; }
+.traffic-row select, .traffic-row .tf-ip { flex: 1; min-width: 0; margin: 0; }
+#config-content .traffic-row .tf-kbps { width: 72px; flex: none; margin: 0; }
+.tf-result { margin: 4px 0 0; font-weight: 600; }
+.traffic-row.bad .tf-result { color: #b91c1c; }
+.traffic-row.slow .tf-result { color: #b45309; }
+.traffic-row.ok .tf-result { color: #15803d; }
+.tf-sim { margin-left: 4px; padding: 2px 8px; border: 1px solid #bfdbfe; border-radius: 5px; background: #eff6ff; color: #1d4ed8; font-size: 11px; cursor: pointer; }
+.qos-table { width: 100%; font-size: 12px; }
+.qos-table select { width: 100%; margin: 0; padding: 3px; font-size: 12px; }

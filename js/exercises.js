@@ -1793,6 +1793,83 @@ const EXERCISES = [
     ],
   },
   {
+    id: 'qos-voice',
+    kind: '設定',
+    level: 3,
+    title: '混んだ回線で、音声とビデオ会議を優先する(QoS)',
+    goal: [
+      '東京(PC1・PC2)と大阪(PC3)をつなぐ R1─R2 の回線は <b>10 Mbps</b>。PC2 が大きなファイルをコピーすると回線があふれて、PC1 の音声(電話 20 人分で 2 Mbps)とビデオ会議(3 Mbps)が途切れる',
+      'R1 で、音声とビデオを優先する。PC1 は、音声に <code>ef</code>、ビデオに <code>af41</code> の印(DSCP)を付けて送っている',
+      '<b>分ける</b>: クラス <code>VOICE</code> は DSCP <code>ef</code>、クラス <code>VIDEO</code> は DSCP <code>af41</code>',
+      '<b>扱いを決める</b>: ポリシー <code>WAN</code> で、VOICE は最優先(<code>priority</code>)で 2000 kbps、VIDEO は最低 3000 kbps を約束(<code>bandwidth</code>)、残り(<code>class-default</code>)は公平に分ける(<code>fair-queue</code>)',
+      '<b>付ける</b>: R1 の回線側 <code>Gi0/1</code> の、出ていく向き',
+    ],
+    build(b) {
+      b.qosTopo();
+    },
+    checks: [
+      { label: 'PC1 の音声が途切れない(捨てられる分が 0 で、待ち時間が 10 ミリ秒より短い)', test: (x) => { const f = x.flow('PC1', 'voice'); return f.ok && f.loss === 0 && f.delay < 10; } },
+      { label: 'PC1 のビデオ会議が乱れない', test: (x) => { const f = x.flow('PC1', 'video'); return f.ok && f.loss === 0; } },
+      { label: 'PC2 のファイルのコピーも、残りの帯域(4 Mbps 以上)で続いている', test: (x) => { const f = x.flow('PC2', 'file'); return f.ok && f.got >= 4000; } },
+      { label: 'R1 の Gi0/1 の出口に、ポリシー WAN が付いている', test: (x) => x.port('R1', 'Gi0/1').qosOut === 'WAN' },
+      { label: 'VOICE が priority 2000、VIDEO が bandwidth 3000、class-default が fair-queue', test: (x) => { const c = (n) => x.policyClass('R1', 'WAN', n); return (c('VOICE').priority || {}).kbps === 2000 && (c('VIDEO').bandwidth || {}).kbps === 3000 && Boolean(c('class-default').fair); } },
+    ],
+    hints: [
+      '3段階で作ります。<code>class-map</code>(分ける)→ <code>policy-map</code>(どう扱うか)→ <code>service-policy</code>(付ける)',
+      '<code>class-map match-all VOICE</code> に入って <code>match ip dscp ef</code>。VIDEO は <code>match ip dscp af41</code>',
+      '<code>policy-map WAN</code> → <code>class VOICE</code> → <code>priority 2000</code>。続けて <code>class VIDEO</code> → <code>bandwidth 3000</code>、<code>class class-default</code> → <code>fair-queue</code>',
+      '混むのは、速い LAN から遅い回線へ<b>出ていく所</b>。<code>interface g0/1</code> で <code>service-policy output WAN</code>',
+      '<code>show policy-map interface</code> で、クラスごとに捨てた量(drop rate)を確かめます。PC1 の設定の「通信を流す」にも結果が出ます',
+    ],
+    answer: [
+      {
+        dev: 'R1',
+        cli: ['enable', 'show interfaces g0/1', 'configure terminal', 'class-map match-all VOICE', 'match ip dscp ef', 'class-map match-all VIDEO', 'match ip dscp af41', 'exit',
+          'policy-map WAN', 'class VOICE', 'priority 2000', 'class VIDEO', 'bandwidth 3000', 'class class-default', 'fair-queue', 'exit', 'exit', 'interface g0/1', 'service-policy output WAN', 'end', 'show policy-map interface g0/1'],
+      },
+    ],
+  },
+  {
+    id: 'trouble-qos',
+    kind: '故障',
+    level: 3,
+    title: 'QoS を入れたのに、電話の音声が途切れる',
+    goal: [
+      '東京(PC1)から大阪(PC3)への音声(電話 20 人分で 2 Mbps)が途切れないように、SW1 と R1 に QoS を入れた。ところが、PC2 がファイルをコピーすると、<b>やっぱり途切れる</b>',
+      '原因は <b>3つ</b>(SW1 に1つ、R1 に2つ)。R1─R2 の回線は 10 Mbps。SW1 の <code>mls qos</code> は入れたままにする',
+      'ヒントになるコマンド: SW1 で <code>show mls qos interface f0/1</code>、R1 で <code>show policy-map interface</code>、<code>show running-config</code>',
+    ],
+    build(b) {
+      const { sw, r1, pc1 } = b.qosTopo();
+      pc1.traffic = pc1.traffic.filter((t) => t.kind === 'voice');
+      sw.mlsQos = true;
+      b.port(sw, 'Fa0/8').qosTrust = true;
+      r1.qos = {
+        classes: [{ name: 'VOICE', any: false, matches: [{ kind: 'dscp', val: [46] }] }],
+        policies: [{ name: 'WAN', classes: [{ name: 'VOICE', priority: { kbps: 500 } }, { name: 'class-default' }] }],
+      };
+      b.port(r1, 'Gi0/0').qosOut = 'WAN';
+    },
+    checks: [
+      { label: 'PC1 の音声が途切れない(捨てられる分が 0 で、待ち時間が 10 ミリ秒より短い)', test: (x) => { const f = x.flow('PC1', 'voice'); return f.ok && f.loss === 0 && f.delay < 10; } },
+      { label: 'PC2 のファイルのコピーも続いている(7 Mbps 以上)', test: (x) => { const f = x.flow('PC2', 'file'); return f.ok && f.got >= 7000; } },
+      { label: 'SW1 の mls qos は入ったままで、PC2 のポート(Fa0/3)の印は信じていない', test: (x) => x.dev('SW1').mlsQos && !x.port('SW1', 'Fa0/3').qosTrust },
+      { fault: true, label: 'SW1 の Fa0/1 に mls qos trust dscp が無く、音声の印(ef)が消されていた', test: (x) => Boolean(x.port('SW1', 'Fa0/1').qosTrust) },
+      { fault: true, label: 'R1 のポリシーが、LAN 側(Gi0/0)の出口に付いていた(混むのは回線側の Gi0/1)', test: (x) => x.port('R1', 'Gi0/1').qosOut === 'WAN' },
+      { fault: true, label: 'VOICE の priority が 500 kbps で、音声の量(2000 kbps)に足りなかった', test: (x) => { const p = x.policyClass('R1', 'WAN', 'VOICE').priority || {}; return (p.kbps || (p.percent || 0) * 100) >= 2000; } },
+    ],
+    hints: [
+      'まず R1 の <code>show policy-map interface</code>。VOICE のクラスに、通信が1つも入っていません。ポリシーが付いている場所と向きは、混んでいる所と合っている?',
+      '付ける場所を直しても VOICE は 0 のまま。印(DSCP)が途中で消えています。<code>mls qos</code> が入ったスイッチは、信じていないポートから来た印を 0 にします。SW1 の <code>show mls qos interface f0/1</code> を見ます',
+      'VOICE に通信が入っても、まだ捨てられます。<code>priority</code> は「最優先」と同時に「混んだらここまで」という上限です。音声の量と見くらべます',
+    ],
+    answer: [
+      { dev: 'R1', cli: ['enable', 'show policy-map interface', 'configure terminal', 'interface g0/0', 'no service-policy output WAN', 'interface g0/1', 'service-policy output WAN', 'end', 'show policy-map interface g0/1'] },
+      { dev: 'SW1', cli: ['enable', 'show mls qos interface f0/1', 'configure terminal', 'interface f0/1', 'mls qos trust dscp', 'end'] },
+      { dev: 'R1', cli: ['show policy-map interface g0/1', 'configure terminal', 'policy-map WAN', 'class VOICE', 'priority 2000', 'end', 'show policy-map interface g0/1'] },
+    ],
+  },
+  {
     id: 'ssh-login',
     kind: '設定',
     level: 2,
@@ -2222,6 +2299,30 @@ function exBuilder(ids) {
       b.link(sv, 'NIC', r1, 'Gi0/1');
       return { sw, r1, sv };
     },
+    // 東京(PC1・PC2)─ R1 ═10 Mbps═ R2 ─ 大阪(PC3)。PC1 は音声とビデオ、PC2 はファイルを流し続ける
+    qosTopo() {
+      const sw = b.sw('SW1', 540, 280);
+      const r1 = b.router('R1', 540, 120);
+      const r2 = b.router('R2', 790, 120);
+      const pc1 = b.pc('PC1', 460, 430, '192.168.1.10', '255.255.255.0', '192.168.1.1');
+      const pc2 = b.pc('PC2', 620, 430, '192.168.1.20', '255.255.255.0', '192.168.1.1');
+      const pc3 = b.pc('PC3', 790, 290, '192.168.2.10', '255.255.255.0', '192.168.2.1');
+      b.ip(r1, 'Gi0/0', '192.168.1.1', '255.255.255.0');
+      b.ip(r1, 'Gi0/1', '10.0.12.1', '255.255.255.252');
+      b.ip(r2, 'Gi0/1', '10.0.12.2', '255.255.255.252');
+      b.ip(r2, 'Gi0/0', '192.168.2.1', '255.255.255.0');
+      r1.staticRoutes.push({ network: '192.168.2.0', mask: '255.255.255.0', nextHop: '10.0.12.2' });
+      r2.staticRoutes.push({ network: '192.168.1.0', mask: '255.255.255.0', nextHop: '10.0.12.1' });
+      [r1, r2].forEach((r) => { b.port(r, 'Gi0/1').speed = 10; });
+      b.link(pc1, 'NIC', sw, 'Fa0/1');
+      b.link(pc2, 'NIC', sw, 'Fa0/3');
+      b.link(sw, 'Fa0/8', r1, 'Gi0/0');
+      b.link(r1, 'Gi0/1', r2, 'Gi0/1');
+      b.link(r2, 'Gi0/0', pc3, 'NIC');
+      pc1.traffic.push({ kind: 'voice', ip: '192.168.2.10', kbps: 2000, mark: true }, { kind: 'video', ip: '192.168.2.10', kbps: 3000, mark: true });
+      pc2.traffic.push({ kind: 'file', ip: '192.168.2.10', kbps: 20000, mark: false });
+      return { sw, r1, r2, pc1, pc2, pc3 };
+    },
     // DHCP スヌーピングを、VLAN 1 で動かしておく(R1 が受け取れるように、オプション82は付けない)
     snoopOn(sw, trustPort) {
       Object.assign(sw.snoop, { enabled: true, vlans: '1', option82: false });
@@ -2483,6 +2584,9 @@ function exContext(ids) {
       const l = dev(name).logging;
       return l.on && l.trap !== null && l.hosts.includes(ip) && N.syslogProbe(...all(), dev(name), ip).ok;
     },
+    // QoS: その PC が流している通信の結果 / ポリシーの中のクラス
+    flow: (name, kind) => N.qosRun(...all()).flows.find((f) => f.hostId === dev(name).id && f.row.kind === kind) || { ok: false },
+    policyClass: (name, policy, cls) => (((dev(name).qos.policies.find((p) => p.name === policy) || {}).classes || []).find((c) => c.name === cls)) || {},
     // SNMP: a から ip の機器に聞けるか / トラップがサーバーに届くか
     snmp: (a, ip, community) => N.snmpAsk(...all(), dev(a).id, ip, community),
     trapTo(name, ip, kinds, version) {

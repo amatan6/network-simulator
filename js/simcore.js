@@ -865,7 +865,7 @@ function simDhcp(net, b, o) {
 function simulatePackets(devices, connections, jobs, opts) {
   const net = makeNet(devices, connections);
   const b = simBuilder(net, { arp: true, ...opts });
-  const run = { icmp: simIcmp, tcp: simTcp, dns: simDns, dhcp: simDhcp, icmp6: simIcmp6, slaac: simSlaac, dot1x: simDot1x, ntp: simNtp, syslog: simSyslog, snmp: simSnmp };
+  const run = { icmp: simIcmp, tcp: simTcp, dns: simDns, dhcp: simDhcp, icmp6: simIcmp6, slaac: simSlaac, dot1x: simDot1x, ntp: simNtp, syslog: simSyslog, snmp: simSnmp, flow: simFlow };
   let last = { success: false, message: '' };
   let failed = null;
   for (const job of jobs) {
