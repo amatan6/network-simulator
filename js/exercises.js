@@ -1490,6 +1490,82 @@ const EXERCISES = [
     ],
   },
   {
+    id: 'ip-source-guard',
+    kind: '設定',
+    level: 3,
+    title: 'IP ソースガードで、勝手な固定 IP を使わせない',
+    goal: [
+      '<code>192.168.1.50</code> は管理者用に空けてある IP。R1 の ACL は、この IP からだけ SV の TCP/22 を通す。ところが、GUEST が勝手に <code>192.168.1.50</code> を付けて、ACL をすり抜けている(GUEST で <code>Test-NetConnection 10.0.0.10 -Port 22</code> を試そう)',
+      'GUEST は<b>つないだまま・設定も変えず</b>に、SW1 の IP ソースガードで止める。検査するのは、機器をつなぐ <code>Fa0/1</code>・<code>Fa0/2</code>・<code>Fa0/3</code>・<code>Fa0/5</code>。DHCP スヌーピングは設定済み(SW2 は設定しない)',
+      'PRT(プリンター、<code>Fa0/3</code>)は固定 IP <code>192.168.1.5</code> なので、DHCP の表に載らない。<code>ip source binding</code> で組を手書きして、PC1 から使えるようにする',
+      '確認は <code>show ip verify source</code>。シミュレーションを ON にして GUEST から ping すると、ARP は通るのに、そのあとのパケットが捨てられるのが見られる',
+    ],
+    build(b) {
+      const { sw, r1 } = b.snoopTopo();
+      b.snoopOn(sw, 'Fa0/8');
+      state.devices.find((d) => d.name === 'SV').openPorts = '22,53,80';
+      b.acl(r1, '100', 'extended', ['permit tcp host 192.168.1.50 host 10.0.0.10 eq 22', 'deny tcp any host 10.0.0.10 eq 22', 'permit ip any any']);
+      b.port(r1, 'Gi0/0').aclIn = '100';
+      b.link(b.dhcpPc('PC1', 430, 420), 'NIC', sw, 'Fa0/1');
+      b.link(b.dhcpPc('PC2', 550, 420), 'NIC', sw, 'Fa0/2');
+      b.printer(670, 420, sw, 'Fa0/3');
+      b.link(b.pc('GUEST', 790, 420, '192.168.1.50', '255.255.255.0', '192.168.1.1'), 'NIC', sw, 'Fa0/5');
+    },
+    checks: [
+      { label: 'SW1 の Fa0/1・2・3・5 で IP ソースガードが動いている', test: (x) => ['Fa0/1', 'Fa0/2', 'Fa0/3', 'Fa0/5'].every((p) => x.sourceGuard('SW1', p)) },
+      { label: 'GUEST はつながったまま、192.168.1.50 を名乗っている', test: (x) => x.linked('GUEST', 'NIC') && x.dev('GUEST').ports[0].ip === '192.168.1.50' },
+      { label: 'GUEST から SV には、ping も TCP/22 も届かない', test: (x) => !x.ping('GUEST', 'SV') && !x.tcp('GUEST', '10.0.0.10', 22) },
+      { label: 'PC1・PC2 → SV に ping が通る', test: (x) => x.ping('PC1', 'SV') && x.ping('PC2', 'SV') },
+      { label: 'PC1 → PRT に ping が通る(手書きの組で許可)', test: (x) => x.sourceBound('SW1', '192.168.1.5', 'Fa0/3') && x.ping('PC1', 'PRT') },
+    ],
+    hints: [
+      '<code>interface range f0/1 - 3 , f0/5</code> に入って <code>ip verify source</code>。R1 の側の Fa0/8 には入れません(R1 は、ほかのネットワークの IP も運んでくるため)',
+      'PC1・PC2 は DHCP の表に載っているので、そのまま通ります。止まるのは固定 IP の GUEST と PRT。<code>show ip verify source</code> で <code>deny-all</code> になっているポートがそうです',
+      'PRT の MAC は、PRT の <code>ipconfig /all</code> で分かります。組は <code>ip source binding 0000.5e00.5305 vlan 1 192.168.1.5 interface f0/3</code>(MAC・VLAN・IP・ポートの順)',
+    ],
+    answer: [
+      { dev: 'GUEST', cli: ['Test-NetConnection 10.0.0.10 -Port 22'] },
+      { dev: 'SW1', cli: ['enable', 'show ip dhcp snooping binding', 'configure terminal', 'ip source binding 0000.5e00.5305 vlan 1 192.168.1.5 interface f0/3', 'interface range f0/1 - 3 , f0/5', 'ip verify source', 'end', 'show ip verify source', 'show ip source binding'] },
+      { dev: 'GUEST', cli: ['Test-NetConnection 10.0.0.10 -Port 22'] },
+    ],
+  },
+  {
+    id: 'trouble-ip-source-guard',
+    kind: '故障',
+    level: 3,
+    title: 'IP ソースガードを入れたら、プリンターだけ使えない',
+    goal: [
+      'SW1・SW2 に IP ソースガードを入れたら、PRT(固定 IP のプリンター <code>192.168.1.5</code>、SW1 の Fa0/5)が使えなくなった。PC1(SW1)からも PC2(SW2)からも ping が通らない。PC どうしや SV へは通る',
+      '原因は <b>2つ</b>。<b>PC と PRT のポートの検査は動かしたまま</b>、PC1・PC2・SV から PRT に ping が通るようにする',
+      'ヒントになるコマンド: SW1・SW2 で <code>show ip verify source</code>、<code>show ip source binding</code>',
+    ],
+    build(b) {
+      const { sw, sw2 } = b.snoopTopo();
+      [sw, sw2].forEach((s) => b.snoopOn(s, 'Fa0/8'));
+      [[sw, 'Fa0/1'], [sw, 'Fa0/5'], [sw2, 'Fa0/1'], [sw2, 'Fa0/2']].forEach(([s, p]) => { b.port(s, p).ipsg = { mac: false }; });
+      sw.ipBindings.push({ mac: '00:00:5e:00:53:05', vlan: 1, ip: '192.168.1.5', port: b.port(sw, 'Fa0/6').id });
+      b.link(b.dhcpPc('PC1', 430, 420), 'NIC', sw, 'Fa0/1');
+      b.printer(570, 420, sw, 'Fa0/5');
+      b.link(b.dhcpPc('PC2', 720, 420), 'NIC', sw2, 'Fa0/2');
+    },
+    checks: [
+      { label: 'PC1 → PRT に ping が通る', test: (x) => x.ping('PC1', 'PRT') },
+      { label: 'PC2 → PRT、SV → PRT に ping が通る', test: (x) => x.ping('PC2', 'PRT') && x.ping('SV', 'PRT') },
+      { label: '検査は動いたまま(SW1 の Fa0/1・Fa0/5、SW2 の Fa0/2)、PC1・PC2 → SV も通る', test: (x) => x.sourceGuard('SW1', 'Fa0/1') && x.sourceGuard('SW1', 'Fa0/5') && x.sourceGuard('SW2', 'Fa0/2') && x.ping('PC1', 'SV') && x.ping('PC2', 'SV') },
+      { fault: true, label: 'SW1 の PRT の組が、Fa0/5 ではなく Fa0/6 で登録されていた', test: (x) => x.sourceBound('SW1', '192.168.1.5', 'Fa0/5') },
+      { fault: true, label: 'SW2 の SW1 につながるポート(Fa0/1)でも検査していて、表に無い PRT を捨てていた', test: (x) => !x.sourceGuard('SW2', 'Fa0/1') || x.sourceBound('SW2', '192.168.1.5', 'Fa0/1') },
+    ],
+    hints: [
+      'PC1 から PRT に ping すると、下のログに「どのスイッチの、どのポートで捨てたか」が出ます。行きは届いていて、捨てられているのは PRT の<b>返事</b>です',
+      'SW1 の <code>show ip verify source</code> で、Fa0/5 が <code>deny-all</code>。<code>show ip source binding</code> の PRT の行の Interface と、実際につながっているポートを見くらべます',
+      'SW1 を直すと PC1 からは通るのに、PC2 と SV からはまだだめ。IP ソースガードは「機器を直接つなぐポート」に入れるものです。スイッチどうしをつなぐ SW2 の Fa0/1 は <code>no ip verify source</code>',
+    ],
+    answer: [
+      { dev: 'SW1', cli: ['enable', 'show ip verify source', 'show ip source binding', 'configure terminal', 'no ip source binding 0000.5e00.5305 vlan 1 192.168.1.5 interface f0/6', 'ip source binding 0000.5e00.5305 vlan 1 192.168.1.5 interface f0/5', 'end'] },
+      { dev: 'SW2', cli: ['enable', 'show ip verify source', 'configure terminal', 'interface f0/1', 'no ip verify source', 'end'] },
+    ],
+  },
+  {
     id: 'arp-inspection',
     kind: '設定',
     level: 3,
@@ -2307,6 +2383,9 @@ function exContext(ids) {
     // DHCP スヌーピング: その VLAN で動いているか / 信頼ポートの一覧 / ケーブルがつながっているか
     snooping: (sw, vlan) => N.snoopOn(dev(sw), vlan),
     trusted: (sw) => dev(sw).ports.filter((p) => N.snoopTrusted(dev(sw), p)).map((p) => p.name).join(','),
+    // IP ソースガード: そのポートで働いているか / その IP がポートの表にあるか
+    sourceGuard: (sw, port) => N.ipsgRows(state.devices, dev(sw)).some((r) => r.port.name === port && r.mode === 'active'),
+    sourceBound: (sw, ip, port) => N.ipsgTable(state.devices, dev(sw)).some((r) => r.port.name === port && r.ip === ip),
     // ARP の検査: その VLAN で動いているか / 信頼ポートの一覧 / IP と MAC の組を ARP ACL で許可しているか / 嘘の ARP を流しているか
     arpCheck: (sw, vlan) => N.daiOn(dev(sw), vlan),
     arpTrusted: (sw) => dev(sw).ports.filter((p) => N.daiTrusted(dev(sw), p)).map((p) => p.name).join(','),

@@ -11,7 +11,7 @@
 const IOS_QUICK = {
   l3switch: ['enable', 'configure terminal', 'show ip interface brief', 'show ip route', 'show vlan brief', 'show interfaces trunk', 'show interfaces status', 'show ip ospf neighbor', 'show ip dhcp binding', 'show standby brief', 'show spanning-tree', 'show logging', 'show ntp status', 'show running-config', 'end'],
   router: ['enable', 'configure terminal', 'show ip interface brief', 'show ip route', 'show ip ospf neighbor', 'show access-lists', 'show ip nat translations', 'show ip dhcp binding', 'show standby brief', 'show ipv6 interface brief', 'show ipv6 route', 'show logging', 'show ntp status', 'show running-config', 'end'],
-  switch: ['enable', 'configure terminal', 'show vlan brief', 'show interfaces trunk', 'show spanning-tree', 'show etherchannel summary', 'show mac address-table', 'show ip dhcp snooping', 'show ip arp inspection', 'show logging', 'show ntp status', 'show running-config', 'end'],
+  switch: ['enable', 'configure terminal', 'show vlan brief', 'show interfaces trunk', 'show spanning-tree', 'show etherchannel summary', 'show mac address-table', 'show ip dhcp snooping', 'show ip verify source', 'show ip arp inspection', 'show logging', 'show ntp status', 'show running-config', 'end'],
 };
 
 const IOS_MODE_SUFFIX = {
@@ -322,6 +322,7 @@ function iosShowTree(device, priv) {
   }
   if (sw) iosAddDhcpKey(k, 'snooping', iosSnoopShowKey()); // js/snoop-ui.js
   if (sw) iosDaiShowKeys(k); // js/arp-ui.js
+  if (sw) iosIpsgShowKeys(k); // js/ipsg-ui.js
   iosTimelogShowKeys(k); // js/timelog-ui.js
   iosLoginShowKeys(k, device, priv); // js/login-ui.js
   if (priv) {
@@ -527,6 +528,7 @@ function iosConfigTree(device) {
     iosAddDhcpKey(k, 'snooping', iosSnoopConfigKey(false)); // js/snoop-ui.js
     iosAddDhcpKey(k.no.k, 'snooping', iosSnoopConfigKey(true));
     iosDaiConfigKeys(k); // js/arp-ui.js
+    iosIpsgConfigKeys(k); // js/ipsg-ui.js
   }
   iosTimelogConfigKeys(k); // js/timelog-ui.js
   iosLoginConfigKeys(k, device); // js/login-ui.js
@@ -612,6 +614,7 @@ function setPortRouted(p, routed) {
     delete p.dot1x;
     delete p.snoop;
     delete p.dai;
+    delete p.ipsg;
     return;
   }
   delete p.routed;
@@ -789,6 +792,7 @@ function iosInterfaceTree(device, mode) {
     iosAddDhcpKey(k, 'snooping', on);
     iosAddDhcpKey(k.no.k, 'snooping', off);
     iosDaiIfKeys(k, l3 ? (n) => iosPortKindGuard(n, false) : null); // js/arp-ui.js
+    iosIpsgIfKeys(k, l3 ? (n) => iosPortKindGuard(n, false) : null); // js/ipsg-ui.js
   }
   return { k };
 }
@@ -1686,7 +1690,7 @@ function iosRunningConfig(device) {
   if (device.ios.enableSecret) L.push(`enable secret 5 ${fakeMd5Crypt(device.ios.enableSecret)}`, '!');
   if (!device.ios.domainLookup) L.push('no ip domain-lookup', '!');
   const l3 = N.isL3Switch(device);
-  if (device.type === 'switch') L.push(...iosDot1xGlobalLines(device), ...iosSnoopGlobalLines(device), ...iosDaiGlobalLines(device));
+  if (device.type === 'switch') L.push(...iosDot1xGlobalLines(device), ...iosSnoopGlobalLines(device), ...iosIpsgGlobalLines(device), ...iosDaiGlobalLines(device));
   if (l3 && device.ipRouting) L.push('ip routing', '!');
   if (device.type === 'router' || l3) L.push(...iosDhcpConfigLines(device));
   if (device.type === 'router' && device.v6.routing) L.push('ipv6 unicast-routing', '!');
@@ -1729,7 +1733,7 @@ function iosRunningConfig(device) {
       if (p.description) L.push(` description ${p.description}`);
       if (p.routed && p.channel) L.push(' no switchport', ' no ip address', ` channel-group ${p.channel.group} mode ${p.channel.mode}`);
       else if (p.routed) L.push(' no switchport', N.isValidIp(p.ip) && N.isValidIp(p.mask) ? ` ip address ${p.ip} ${p.mask}` : ' no ip address', ...iosIfAclNatLines(p));
-      else L.push(...iosSwitchportLines(p), ...iosPsecLines(p), ...iosDot1xPortLines(p), ...iosStpPortLines(p), ...iosSnoopPortLines(p), ...iosDaiPortLines(p));
+      else L.push(...iosSwitchportLines(p), ...iosPsecLines(p), ...iosDot1xPortLines(p), ...iosStpPortLines(p), ...iosSnoopPortLines(p), ...iosIpsgPortLines(p), ...iosDaiPortLines(p));
       if (p.shutdown) L.push(' shutdown');
       L.push('!');
     });
@@ -3141,6 +3145,11 @@ async function ifChannelGroup(c) {
   const authed = ports.find(dot1xInUse);
   if (authed) {
     await iosOut(device, `% ${fullIfName(authed.name)} は 802.1X が有効なので、EtherChannel に入れられません(先に no authentication port-control)`);
+    return;
+  }
+  const guarded = ports.find((p) => p.ipsg);
+  if (guarded) {
+    await iosOut(device, `% ${fullIfName(guarded.name)} は IP ソースガードが有効なので、EtherChannel に入れられません(先に no ip verify source)`);
     return;
   }
   // 同じグループの中で LACP と PAgP は混ぜられない

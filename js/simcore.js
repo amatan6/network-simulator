@@ -423,6 +423,7 @@ function simBuilder(net, opts) {
     (ph.trace || []).forEach((t) => { if (t.outIf) outs.set(t.dev, t); });
     const path = ph.path && ph.path.length ? ph.path : [];
     const list = txOf(path);
+    let cut = false; // 途中のスイッチの IP ソースガードで捨てられた
     let pkt = { ...ph.pkt };
     const firstDev = path.length ? simDev(net, path[0]) : null;
     let ttl = ph.ttl || (firstDev ? simStartTtl(firstDev) : 128);
@@ -500,7 +501,17 @@ function simBuilder(net, opts) {
         tagSegment(seg, outIf.tag, originKey);
         srcMac = simMac(dev, outIf.portId);
         dstMac = frameDst(eg, endDev, endKey);
-        if (eg) arp(dev, outIf, eg.nh, seg, dstMac, v6Of(outIf));
+        // 失敗して、L2 スイッチのポートで終わっている = IP ソースガード。ARP は済んでいるので、本当の宛先を調べ直す
+        const goal = ph.fail && !ph.v6 && eg && j === list.length - 1 && endDev.type === 'switch' && !seg[seg.length - 1].l3 ? ipsgGoal(net, outIf, eg.nh) : null;
+        let arpSeg = seg;
+        if (goal) {
+          cut = true;
+          arpSeg = txOf(goal).map((x) => ({ ...x }));
+          tagSegment(arpSeg, outIf.tag, originKey);
+          const goalKey = arpSeg[arpSeg.length - 1].l3 || arpSeg[arpSeg.length - 1].to;
+          dstMac = frameDst(eg, simDev(net, goalKey), goalKey);
+        }
+        if (eg) arp(dev, outIf, eg.nh, arpSeg, dstMac, v6Of(outIf));
       }
 
       const run = airExpand(net, seg);
@@ -509,7 +520,7 @@ function simBuilder(net, opts) {
         const isLast = j === list.length - 1 && k === run.length - 1;
         let note;
         if (tx.airNote) note = tx.airNote;
-        else if (k < run.length - 1) note = switchNote(tx, run[k + 1], dstMac, opts.arp ? null : srcMac, srcMac, pkt);
+        else if (k < run.length - 1) note = (ph.v6 ? '' : ipsgNote(net, tx.to, tx.vlan, pkt.src, srcMac)) + switchNote(tx, run[k + 1], dstMac, opts.arp ? null : srcMac, srcMac, pkt);
         else if (isLast && !ph.fail) note = ph.okNote || '';
         else note = `${label(endDev)} に届いた`;
         add({
@@ -535,12 +546,12 @@ function simBuilder(net, opts) {
     if (!at) return false;
     let gaveArp = false;
     // 転送しないスイッチ(L2、または ip routing が OFF の L3)に、よそ宛てのパケットが届いた: ARP はせずに捨てる
-    const noForward = hopped && at.type === 'switch' && !canRoute(at);
+    const noForward = !cut && hopped && at.type === 'switch' && !canRoute(at);
     if (noForward) {
       const prev = events[events.length - 1];
       if (prev && prev.to.id === at.id && prev.frame) prev.note = `自分宛ての MAC なので IP を見る。宛先 ${pkt.dst} は自分の IP ではないが、ルーティングをしないので転送できない`;
     }
-    if (!noForward && !ph.noArpFail && !['satellite', 'internet'].includes(at.type) && !(hopped && isHost(at))) {
+    if (!cut && !noForward && !ph.noArpFail && !['satellite', 'internet'].includes(at.type) && !(hopped && isHost(at))) {
       const eg = outs.get(at.id) || (!ph.v6 && (isHost(at) || (at.type === 'switch' && !canRoute(at))) ? egressOf(at, null, null, pkt, outs) : null);
       const usable = ph.v6 ? Boolean(eg) : eg && eg.outIf && isValidIp(eg.nh) && sameSubnet(eg.outIf.ip, eg.outIf.mask, eg.nh)
         && !(isHost(at) && hostSetupProblem(net, at));

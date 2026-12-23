@@ -621,6 +621,7 @@ function refreshDhcp() {
   window.NetLogic.applyDhcp(state.devices, state.connections);
   notifyDot1x(); // js/dot1x-ui.js
   notifyDhcp(); // js/snoop-ui.js
+  notifyIpsg(); // js/ipsg-ui.js
   notifyArp(); // js/arp-ui.js
   notifyNtp(); // js/timelog-ui.js
 }
@@ -764,6 +765,7 @@ function renderDevices() {
         dot.classList.add('snoop-trust');
         extra += ' [ARP の検査: 信頼ポート]';
       }
+      if (port.ipsg) extra += ' [IP ソースガード]';
       dot.title = `${port.name}${port.ip ? ` : ${port.ip}` : ''}${vlanInfo} ${linkText}${extra}`;
       dot.addEventListener('click', (e) => {
         e.stopPropagation();
@@ -1143,6 +1145,7 @@ function renderConfigPanel() {
     }
     html += renderDot1xSwitch(device); // js/dot1x-ui.js
     html += renderSnoop(device); // js/snoop-ui.js
+    html += renderIpsg(device); // js/ipsg-ui.js
     html += renderDai(device); // js/arp-ui.js
     html += renderTimelog(device); // js/timelog-ui.js
     html += renderLogin(device); // js/login-ui.js
@@ -1945,6 +1948,7 @@ function bindVlanEvents(device) {
   bindPortSecurity(device, redraw);
   bindDot1xSwitch(device, redraw);
   bindSnoop(device, redraw);
+  bindIpsg(device, redraw);
   bindDai(device, redraw);
   bindTimelog(device, redraw); // js/timelog-ui.js
   bindLogin(device, redraw); // js/login-ui.js

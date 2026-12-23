@@ -155,10 +155,11 @@ function arpSpoofers(net) {
 }
 
 /**
- * 自分のインターフェース from から、同じネットワークの to へフレームを渡す
+ * 自分のインターフェース from から、同じネットワークの to へフレームを渡す(ARP で調べて、IP パケットを送る)
+ * arpOnly: ARP だけを見る。false なら、途中の IP ソースガード(js/ipsg.js)も見る
  * @returns 渡せるなら { path }。渡せないなら { path: null, why(空なら L2 でつながっていない), at(届いてしまった所までの経路), spoof(吸い込んだ機器) }
  */
-function arpSearch(net, from, to) {
+function arpSearch(net, from, to, arpOnly = false) {
   const startKey = portKey(from.deviceId, from.portId);
   const startTag = from.tag == null ? null : from.tag;
   const me = { ip: from.realIp || from.ip, mac: keyMac(net, startKey) };
@@ -166,20 +167,24 @@ function arpSearch(net, from, to) {
     if (a.arpSpoof.ip !== to.ip || a.id === from.deviceId || a.id === to.deviceId) continue;
     const p = l2Search(net, startKey, startTag, ifaceTarget(hostIface(a)));
     if (!p || arpHeld(net, p, startKey, startTag, me, { ip: to.ip, mac: a.mac })) continue;
+    const held = !arpOnly && !isDhcpPkt(net.pkt) && ipsgHeld(net, p, startKey, startTag, ipsgSource(net, from));
+    if (held) return { path: null, ...held };
     return { path: null, at: p, spoof: a, why: `${to.ip} の MAC アドレスが、${a.name} のものに書き換えられています(ARP のなりすまし)。通信が ${a.name} に吸い込まれて、本物には届きません` };
   }
   const path = l2Search(net, startKey, startTag, ifaceTarget(to));
   if (!path) return { path: null, why: '' };
   const why = arpHeld(net, path, startKey, startTag, me, { ip: to.ip, mac: to.mac || keyMac(net, portKey(to.deviceId, to.portId)) });
-  return why ? { path: null, why } : { path };
+  if (why) return { path: null, why };
+  const held = !arpOnly && !isDhcpPkt(net.pkt) && ipsgHeld(net, path, startKey, startTag, ipsgSource(net, from));
+  return held ? { path: null, ...held } : { path };
 }
 
-// 数を増やさずに調べる(一覧や画面の表示用)
+// ARP だけを、数を増やさずに調べる(一覧や画面の表示用)
 function arpSearchQuiet(net, from, to) {
   const keep = quietProbe;
   quietProbe = true;
   try {
-    return arpSearch(net, from, to);
+    return arpSearch(net, from, to, true);
   } finally {
     quietProbe = keep;
   }

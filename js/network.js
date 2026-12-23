@@ -182,6 +182,7 @@ function normalizeDevice(device) {
   normalizeDot1x(device); // js/dot1x.js
   normalizeSnoop(device); // js/snoop.js
   normalizeArp(device); // js/arp.js
+  normalizeIpsg(device); // js/ipsg.js
   normalizeTimelog(device); // js/timelog.js
   normalizeLogin(device); // js/login.js
   normalizeV6(device); // js/ipv6.js
@@ -1667,7 +1668,11 @@ function hsrpState(net) {
 
   // Hello が届く相手どうしでグループを作る
   const live = rows.filter((x) => !x.why);
-  const wired = (a, b) => l2Search(net, portKey(a.r.id, a.i.portId), a.i.tag, ifaceTarget(b.i));
+  const heard = (a, b) => { // a の Hello が b に届くか(IP パケットなので、IP ソースガードも見る)
+    const path = l2Search(net, portKey(a.r.id, a.i.portId), a.i.tag, ifaceTarget(b.i));
+    return Boolean(path) && !ipsgHeld(net, path, portKey(a.r.id, a.i.portId), a.i.tag, a.i.ip);
+  };
+  const wired = (a, b) => heard(a, b) && heard(b, a);
   const done = new Set();
   live.forEach((first) => {
     if (done.has(first)) return;
@@ -2855,6 +2860,9 @@ function hostToInternet(net, src, dstIp, protocol, port) {
     };
   }
   const ws3 = gw.gwDevice;
+  // 帰りのパケットは、送信元がインターネットのアドレスのまま LAN に入ってくる
+  const held = ipsgHeld(net, reversePath(gw.portPath), portKey(ws3.id, gw.gwIf.portId), null, dstIp);
+  if (held) return { success: false, portPath: gw.portPath, message: `${dstIp} からの返事が戻れません: ${held.why}` };
   const up = ws3Uplink(net, ws3);
   if (!up.ok) return { success: false, portPath: joinPaths(gw.portPath, up.path), message: up.message };
 
@@ -3440,7 +3448,8 @@ function ospfState(net) {
       const b = ifs[y];
       if (a.r === b.r || !a.up || !b.up || a.passive || b.passive) continue;
       if (!sameSubnet(a.i.ip, a.i.mask, b.i.ip) && !sameSubnet(b.i.ip, b.i.mask, a.i.ip)) continue;
-      if (!l2Search(net, portKey(a.r.id, a.i.portId), a.i.tag, ifaceTarget(b.i))) continue;
+      const link = l2Search(net, portKey(a.r.id, a.i.portId), a.i.tag, ifaceTarget(b.i));
+      if (!link) continue;
       const where = `${a.r.name} ${a.i.ifName} ↔ ${b.r.name} ${b.i.ifName}`;
       const issue = (text) => issues.push({ routers: [a.r.id, b.r.id], text: `${where}: ${text}` });
       if (a.i.mask !== b.i.mask) { issue(`サブネットマスクが違う(${a.i.mask} / ${b.i.mask})ためネイバーになれません`); continue; }
@@ -3448,6 +3457,8 @@ function ospfState(net) {
       if (a.rid === b.rid) { issue(`ルーターIDが同じ(${a.rid})ためネイバーになれません`); continue; }
       const blocked = ospfAclBlock(a, b) || ospfAclBlock(b, a);
       if (blocked) { issue(blocked); continue; }
+      const held = ipsgHeld(net, link, portKey(a.r.id, a.i.portId), a.i.tag, a.i.ip) || ipsgHeld(net, reversePath(link), portKey(b.r.id, b.i.portId), b.i.tag, b.i.ip);
+      if (held) { issue(held.why); continue; }
       adj.push([a, b]);
     }
   }
