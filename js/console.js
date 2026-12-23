@@ -39,10 +39,11 @@ const HELP_LINES = [
 const COMMON_TCP_PORTS = { HTTP: 80, RDP: 3389, SMB: 445, WINRM: 5985 };
 
 function hasConsole(device) {
-  return Boolean(device) && (isHostDevice(device) || isIosDevice(device));
+  return Boolean(device) && (isHostDevice(device) || isIosDevice(device) || window.NetLogic.isAirDevice(device));
 }
 
 function consolePrompt(device) {
+  if (window.NetLogic.isAirDevice(device)) return airPrompt(device);
   return isIosDevice(device) ? iosPrompt(device) : 'C:\\>';
 }
 
@@ -51,7 +52,9 @@ function getConsole(device) {
     consoleState[device.id] = {
       lines: isIosDevice(device)
         ? ['(IOS 風 CLI のシミュレーション)  ? でコマンド一覧 / Tab で補完 / enable → configure terminal で設定', '', 'Press RETURN to get started.', '']
-        : ['コマンドプロンプト(シミュレーション)  help でコマンド一覧', ''],
+        : window.NetLogic.isAirDevice(device)
+          ? [`${device.type === 'wlc' ? 'WLC(AireOS 風)' : 'AP'} の CLI(シミュレーション)  help でコマンド一覧`, '']
+          : ['コマンドプロンプト(シミュレーション)  help でコマンド一覧', ''],
       history: [],
       histIdx: 0,
       busy: false,
@@ -65,7 +68,7 @@ function getConsole(device) {
 // ---- 表示 ----
 
 function consoleLineClass(t) {
-  if (/^C:\\>/.test(t) || t === '^C') return 'c-prompt';
+  if (/^C:\\>|^\(Cisco Controller\) >/.test(t) || t === '^C') return 'c-prompt';
   if (/^[!.]+$/.test(t)) return t.includes('!') ? 'c-ok' : 'c-err';
   if (/^%[A-Z0-9]+-\d-/.test(t)) return 'c-sys';
   if (/^%|^ *\^$|Success rate is 0 percent|^Bad mask|^Translating "/.test(t)) return 'c-err';
@@ -77,7 +80,7 @@ function consoleLineClass(t) {
 
 function consoleBodyHtml(device, docked) {
   const ios = isIosDevice(device);
-  const quick = (ios ? IOS_QUICK[device.layer3 ? 'l3switch' : device.type] : QUICK_COMMANDS).map((c) => `<button class="cmd-quick-btn" data-cmd="${escapeHtml(c)}">${escapeHtml(c)}</button>`).join('');
+  const quick = (ios ? IOS_QUICK[device.layer3 ? 'l3switch' : device.type] : AIR_QUICK[device.type] || QUICK_COMMANDS).map((c) => `<button class="cmd-quick-btn" data-cmd="${escapeHtml(c)}">${escapeHtml(c)}</button>`).join('');
   return `<div class="console${docked ? ' docked' : ''}" data-dev="${device.id}">
     <div class="cmd-bar">
       ${docked ? '' : '<button class="cmd-big" title="画面の下に大きく開く">⤢ 大きく開く</button>'}
@@ -97,7 +100,7 @@ function renderConsole(device) {
       <p class="cfg-note">画面下の大きいウィンドウで開いています。</p>
       <button class="cmd-undock add-btn">⤡ パネルに戻す</button>`;
   }
-  return `<h4>${isIosDevice(device) ? 'CLI (IOS)' : 'コマンドプロンプト'}</h4>${consoleBodyHtml(device, false)}`;
+  return `<h4>${consoleTitle(device)}</h4>${consoleBodyHtml(device, false)}`;
 }
 
 function paintConsole(device) {
@@ -202,8 +205,13 @@ function focusConsole(device) {
 
 // ---- 大きいウィンドウ(ドック) ----
 
+function consoleTitle(device) {
+  if (window.NetLogic.isAirDevice(device)) return airConsoleTitle(device);
+  return isIosDevice(device) ? 'CLI (IOS)' : 'コマンドプロンプト';
+}
+
 function dockTitle(device) {
-  return `${device.name} - ${isIosDevice(device) ? 'CLI (IOS)' : 'コマンドプロンプト'}`;
+  return `${device.name} - ${consoleTitle(device)}`;
 }
 
 function openDock(device) {
@@ -381,7 +389,7 @@ function ipconfigLines(device, all) {
     lines.push(`   ホスト名. . . . . . . . . . . . . . .: ${device.name}`, '');
   }
   lines.push(wifi ? 'Wireless LAN adapter Wi-Fi:' : 'イーサネット アダプター イーサネット:', '');
-  const a = wifi ? window.NetLogic.wifiAssociate(state.devices, device) : null;
+  const a = wifi ? window.NetLogic.wifiAssociate(state.devices, state.connections, device) : null;
   const linked = wifi ? a && a.ok : isPortConnected(device.id, p.id);
   if (!linked) {
     lines.push('   メディアの状態. . . . . . . . . . . .: メディアは接続されていません');
@@ -643,8 +651,8 @@ async function cmdRoute(device, args) {
   await say(device, ...lines);
 }
 
-function wifiAuthLabel(ws3) {
-  return ws3.ws3.wifi.security === 'wpa2' ? ['WPA2-パーソナル', 'CCMP'] : ['オープン', 'なし'];
+function wifiAuthLabel(net) {
+  return { wpa2: ['WPA2-パーソナル', 'CCMP'], wpa3: ['WPA3-パーソナル', 'CCMP'] }[net.security] || ['オープン', 'なし'];
 }
 
 async function cmdNetsh(device, args) {
@@ -660,19 +668,22 @@ async function cmdNetsh(device, args) {
   const N = window.NetLogic;
   if (a[2].startsWith('network')) {
     const bssid = a.includes('mode=bssid');
-    const aps = state.devices.filter((d) => d.type === 'ws3' && d.ws3.wifi.enabled);
-    const lines = ['', 'インターフェイス名 : Wi-Fi', `現在 ${aps.length} 個のネットワークが見えています。`];
-    aps.forEach((ap, i) => {
-      const [auth, enc] = wifiAuthLabel(ap);
-      lines.push('', `SSID ${i + 1} : ${ap.ws3.wifi.broadcast ? ap.ws3.wifi.ssid : ''}`);
+    const nets = N.airNetworks(state.devices, state.connections);
+    const lines = ['', 'インターフェイス名 : Wi-Fi', `現在 ${nets.length} 個のネットワークが見えています。`];
+    nets.forEach((x, i) => {
+      const [auth, enc] = wifiAuthLabel(x);
+      lines.push('', `SSID ${i + 1} : ${x.broadcast ? x.ssid : ''}`);
       lines.push('    ネットワークの種類      : インフラストラクチャ', `    認証                    : ${auth}`, `    暗号化                  : ${enc}`);
       if (bssid) {
-        lines.push(`    BSSID 1                 : ${N.ifaceMac(ap.id, 'wlan')}`);
-        lines.push('         シグナル           : 88%', '         無線の種類         : 802.11n', '         バンド             : 5 GHz');
-        lines.push(`         チャネル           : ${N.wifiChannel(ap)}`);
+        x.radios.forEach((r, k) => {
+          lines.push(`    BSSID ${k + 1}                 : ${r.bssid}`);
+          lines.push(`         シグナル           : ${x.from === 'ap' ? N.airSignal(r.dev, device) : 88}%`, `         無線の種類         : ${x.from === 'ap' ? '802.11ac' : '802.11n'}`, '         バンド             : 5 GHz');
+          lines.push(`         チャネル           : ${r.channel}`);
+        });
       }
     });
-    if (aps.some((ap) => !ap.ws3.wifi.broadcast)) lines.push('', '※ SSIDが空欄のものは「SSIDを通知しない(ステルス)」設定のWS3です。接続するにはSSIDを手入力します');
+    if (nets.some((x) => !x.broadcast)) lines.push('', '※ SSIDが空欄のものは「SSIDを通知しない(ステルス)」設定です。接続するにはSSIDを手入力します');
+    if (bssid && nets.some((x) => x.radios.length > 1)) lines.push('', '※ 同じ SSID に BSSID が複数あるのは、AP が複数あるからです(図の上で近い AP につながります)');
     await say(device, ...lines);
     return;
   }
@@ -680,7 +691,7 @@ async function cmdNetsh(device, args) {
     await say(device, '', '※ この機器はWi-Fiを使用していません(接続方法が「有線」)。設定パネルで Wi-Fi に切り替えられます');
     return;
   }
-  const assoc = N.wifiAssociate(state.devices, device);
+  const assoc = N.wifiAssociate(state.devices, state.connections, device);
   const lines = ['', 'システムに 1 インターフェイスがあります:', ''];
   lines.push('    名前                   : Wi-Fi', '    説明                   : Wi-Fi アダプター');
   lines.push(`    物理アドレス           : ${device.mac}`);
@@ -690,24 +701,28 @@ async function cmdNetsh(device, args) {
     await say(device, ...lines);
     return;
   }
-  const ap = assoc.ws3;
-  const [auth, enc] = wifiAuthLabel(ap);
-  const speed = ap.ws3.wifi.width === '40' ? 150 : 72;
+  // つながっている電波(WS3 か AP)
+  const air = N.airNetworks(state.devices, state.connections).find((x) => x.ssid === (assoc.ap ? assoc.wlan.ssid : assoc.ws3.ws3.wifi.ssid) && x.radios.some((r) => r.dev === (assoc.ap || assoc.ws3)));
+  const radio = air.radios.find((r) => r.dev === (assoc.ap || assoc.ws3));
+  const [auth, enc] = wifiAuthLabel(air);
+  const signal = assoc.ap ? N.airSignal(assoc.ap, device) : 88;
+  const speed = assoc.ap ? 867 : assoc.ws3.ws3.wifi.width === '40' ? 150 : 72;
   lines.push(
     '    状態                   : 接続されました',
-    `    SSID                   : ${ap.ws3.wifi.ssid}`,
-    `    BSSID                  : ${N.ifaceMac(ap.id, 'wlan')}`,
+    `    SSID                   : ${air.ssid}`,
+    `    BSSID                  : ${radio.bssid}`,
     '    ネットワークの種類     : インフラストラクチャ',
-    '    無線の種類             : 802.11n',
+    `    無線の種類             : ${assoc.ap ? '802.11ac' : '802.11n'}`,
     `    認証                   : ${auth}`,
     `    暗号                   : ${enc}`,
     '    接続モード             : プロファイル',
     '    バンド                 : 5 GHz',
-    `    チャネル               : ${N.wifiChannel(ap)}${ap.ws3.wifi.channel === '0' ? ' (WS3側は「自動」)' : ''}`,
+    `    チャネル               : ${radio.channel}${assoc.ws3 && assoc.ws3.ws3.wifi.channel === '0' ? ' (WS3側は「自動」)' : ''}`,
     `    受信速度 (Mbps)        : ${speed}`,
     `    送信速度 (Mbps)        : ${speed}`,
-    '    シグナル               : 88%',
-    `    プロファイル           : ${ap.ws3.wifi.ssid}`,
+    `    シグナル               : ${signal}%`,
+    `    プロファイル           : ${air.ssid}`,
+    ...(assoc.ap ? ['', `※ つながっている AP は ${assoc.ap.name}(${assoc.wlc.name} が管理)`] : []),
   );
   await say(device, ...lines);
 }
@@ -773,7 +788,7 @@ async function cmdTestNetConnection(device, args) {
 
 async function cmdGetmac(device) {
   const linked = device.conn === 'wifi'
-    ? (window.NetLogic.wifiAssociate(state.devices, device) || {}).ok
+    ? (window.NetLogic.wifiAssociate(state.devices, state.connections, device) || {}).ok
     : isPortConnected(device.id, device.ports[0].id);
   await say(
     device,
@@ -787,6 +802,10 @@ async function cmdGetmac(device) {
 async function runCommand(device, raw) {
   if (isIosDevice(device)) {
     await runIosCommand(device, raw);
+    return;
+  }
+  if (window.NetLogic.isAirDevice(device)) {
+    await runAirCommand(device, raw);
     return;
   }
   const cs = getConsole(device);

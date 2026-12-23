@@ -1194,6 +1194,112 @@ const EXERCISES = [
     ],
   },
   {
+    id: 'wlan-basic',
+    kind: '設定',
+    level: 2,
+    title: 'WLC で SSID を作って、ノート PC をつなぐ',
+    goal: [
+      'AP1 は WLC1 に登録済み。SW1 のトランクと R1(ゲートウェイ・DHCP)も設定済み',
+      'WLC1 に、社員用のダイナミックインターフェース <code>staff</code>(VLAN 10)を作る',
+      'WLAN 1 を作って電波を出す: SSID <code>OFFICE</code>、WPA2-PSK、パスワード <code>sample-pass1</code>、つなぐ先は <code>staff</code>',
+      'NOTE1 を SSID <code>OFFICE</code> につなぎ、DHCP で 192.168.10.x をもらって SV(<code>172.16.0.10</code>)に ping が通る',
+    ],
+    build(b) {
+      b.wlanTopo();
+    },
+    checks: [
+      { label: 'WLC1 に VLAN 10 のインターフェースがある', test: (x) => x.dev('WLC1').wlc.interfaces.some((i) => i.vlan === 10) },
+      { label: 'WLAN「OFFICE」が有効で、WPA2 + PSK になっている', test: (x) => { const w = x.wlan('WLC1', 'OFFICE'); return w.enabled && w.security === 'wpa2' && w.psk === 'sample-pass1'; } },
+      { label: 'WLAN「OFFICE」が VLAN 10 につながっている', test: (x) => x.wlanVlan('WLC1', 'OFFICE') === 10 },
+      { label: 'NOTE1 が AP1 につながり、DHCP で 192.168.10.x をもらえた', test: (x) => x.onAp('NOTE1') === 'AP1' && x.dhcpGot('NOTE1', '192.168.10.0', '255.255.255.0') },
+      { label: 'NOTE1 → SV に ping が通る', test: (x) => x.ping('NOTE1', 'SV') },
+    ],
+    hints: [
+      'SSID と VLAN の対応は、AP ではなく WLC で決めます。WLC1 の設定パネルか CLI で、先にインターフェース(VLAN)、次に WLAN の順に作ります',
+      'CLI なら <code>config interface create staff 10</code> → <code>config wlan create 1 OFFICE</code> → <code>config wlan interface 1 staff</code> → <code>config wlan security wpa akm psk set-key ascii sample-pass1 1</code> → <code>config wlan enable 1</code>',
+      'NOTE1 は設定パネルで接続先 SSID とパスワードを入れます。つながったか・どの VLAN に入ったかは WLC1 の <code>show client summary</code> で確認',
+    ],
+    answer: [
+      { dev: 'WLC1', cli: ['config interface create staff 10', 'config wlan create 1 OFFICE', 'config wlan interface 1 staff', 'config wlan security wpa akm psk set-key ascii sample-pass1 1', 'config wlan enable 1', 'show wlan summary'] },
+      { dev: 'NOTE1', gui: '設定パネルで接続先 SSID を OFFICE、Wi-Fiパスワードを sample-pass1', apply: (d) => { d.wifi = { ssid: 'OFFICE', password: 'sample-pass1' }; } },
+    ],
+  },
+  {
+    id: 'wlan-capwap',
+    kind: '設定',
+    level: 3,
+    title: '別のネットワークにいる AP を WLC に登録する(オプション43)',
+    goal: [
+      'AP1 は支店側(<code>192.168.50.0/24</code>)、WLC1(<code>192.168.1.5</code>)は本社側。AP1 は R1 の DHCP で IP をもらえるが、WLC の場所が分からず登録できない',
+      'R1 の DHCP プール <code>AP</code> に<b>オプション43</b>を足して、WLC1 の IP を AP1 に教える',
+      'SW1 の Fa0/7(WLC1 をつなぐポート)を<b>トランク</b>にする。WLAN「OFFICE」は VLAN 10 につながっている',
+      'NOTE1(設定済み)が AP1 につながり、支店にいるのに本社の VLAN 10(<code>192.168.10.x</code>)の IP をもらって、SV に ping が通る',
+    ],
+    build(b) {
+      const { r1, sw } = b.wlanTopo({ branch: true, noTrunk: true });
+      b.wlan('WLC1', 'OFFICE', 'staff', 10);
+      b.noteWifi('NOTE1', 'OFFICE', 'sample-pass1');
+      const sw2 = b.sw('SW2', 1010, 250);
+      b.ip(r1, 'Gi0/2', '192.168.50.1', '255.255.255.0');
+      b.link(sw2, 'Fa0/8', r1, 'Gi0/2');
+      b.link(b.add('ap', 1010, 400, 'AP1'), 'Gi0', sw2, 'Fa0/1');
+      r1.dhcp.excluded.push({ start: '192.168.50.1', end: '192.168.50.10' });
+      b.pool(r1, 'AP', '192.168.50.0', '255.255.255.0', '192.168.50.1');
+      return sw;
+    },
+    checks: [
+      { label: 'R1 のプール AP に、オプション43(192.168.1.5)が入っている', test: (x) => x.dhcpPool('R1', '192.168.50.0').option43 === '192.168.1.5' },
+      { label: 'AP1 が WLC1 に登録できた', test: (x) => x.joined('AP1') === 'WLC1' },
+      { label: 'SW1 の Fa0/7 がトランクで、VLAN 10 を通す', test: (x) => x.trunk('SW1', 'Fa0/7') && x.allowsVlan('SW1', 'Fa0/7', 10) },
+      { label: 'NOTE1 が AP1 につながり、192.168.10.x をもらえた', test: (x) => x.onAp('NOTE1') === 'AP1' && x.dhcpGot('NOTE1', '192.168.10.0', '255.255.255.0') },
+      { label: 'NOTE1 → SV に ping が通る', test: (x) => x.ping('NOTE1', 'SV') },
+    ],
+    hints: [
+      'AP は、同じネットワークへのブロードキャストで WLC を探します。ブロードキャストはルーターを越えないので、別のネットワークの WLC は DHCP のオプション43 で教えます',
+      'R1 で <code>ip dhcp pool AP</code> → <code>option 43 ip 192.168.1.5</code>(実機でよく使う書き方は <code>option 43 hex f104.c0a8.0105</code>。f1 = 種類、04 = 長さ、後ろが IP の16進)。結果は AP1 の <code>show capwap client rcb</code>',
+      'WLC は VLAN 10 の通信をタグ付きで出します。SW1 の Fa0/7 が access のままだと捨てられます。<code>interface fa0/7</code> → <code>switchport mode trunk</code>',
+    ],
+    answer: [
+      { dev: 'R1', cli: ['enable', 'configure terminal', 'ip dhcp pool AP', 'option 43 hex f104.c0a8.0105', 'end'] },
+      { dev: 'SW1', cli: ['enable', 'configure terminal', 'interface fa0/7', 'switchport mode trunk', 'end'] },
+      { dev: 'WLC1', cli: ['show ap summary', 'show client summary'] },
+    ],
+  },
+  {
+    id: 'trouble-wlan',
+    kind: '故障',
+    level: 3,
+    title: 'Wi-Fi につないだのに社内サーバーが使えない',
+    goal: [
+      'NOTE1 を SSID <code>OFFICE</code> につないで、SV(<code>172.16.0.10</code>)を使いたい。原因を<b>3つ</b>見つけて直す',
+      '正しい状態: OFFICE は VLAN 10(<code>staff</code>)につながり、パスワードは <code>sample-pass1</code>。NOTE1 は 192.168.10.x をもらう',
+      'R1 の設定は正しい。AP1 は WLC1 に登録できている',
+      'ヒントになるコマンド: WLC1 の <code>show wlan summary</code>・<code>show client summary</code>、SW1 の <code>show interfaces trunk</code>、NOTE1 の <code>netsh wlan show interfaces</code>・<code>ipconfig</code>',
+    ],
+    build(b) {
+      const { sw } = b.wlanTopo();
+      b.wlan('WLC1', 'OFFICE', 'staff', 10).iface = 'mgmt';
+      b.noteWifi('NOTE1', 'OFFICE', 'sample-pass2');
+      b.trunk(sw, 'Fa0/7', '1,20');
+    },
+    checks: [
+      { label: 'NOTE1 → SV に ping が通る', test: (x) => x.onAp('NOTE1') === 'AP1' && x.ping('NOTE1', 'SV') },
+      { fault: true, label: 'NOTE1 の Wi-Fi パスワードが違った(正しくは sample-pass1)', test: (x) => x.dev('NOTE1').wifi.password === 'sample-pass1' && x.wlan('WLC1', 'OFFICE').psk === 'sample-pass1' },
+      { fault: true, label: 'WLAN「OFFICE」が staff(VLAN 10)ではなく management につながっていた', test: (x) => x.wlanVlan('WLC1', 'OFFICE') === 10 },
+      { fault: true, label: 'SW1 の Fa0/7(WLC1 側のトランク)が VLAN 10 を通していなかった', test: (x) => x.allowsVlan('SW1', 'Fa0/7', 10) },
+    ],
+    hints: [
+      'まず Wi-Fi につながっているか。NOTE1 の <code>netsh wlan show interfaces</code> に「切断されました」と理由が出ます',
+      'つながったら <code>ipconfig</code>。192.168.1.x(管理用の VLAN)をもらっていたら、WLAN のつなぎ先が違います。WLC1 の <code>show wlan summary</code> の Interface Name を確認し、<code>config wlan interface 1 staff</code> で直します',
+      '169.254.x.x になったら、VLAN 10 の DHCP に届いていません。WLC1 と SW1 の間のトランクが VLAN 10 を許可しているか、SW1 の <code>show interfaces trunk</code> で確認します',
+    ],
+    answer: [
+      { dev: 'NOTE1', gui: '設定パネルで Wi-Fiパスワードを sample-pass1', apply: (d) => { d.wifi.password = 'sample-pass1'; } },
+      { dev: 'WLC1', cli: ['show wlan summary', 'config wlan interface 1 staff', 'show client summary'] },
+      { dev: 'SW1', cli: ['enable', 'show interfaces trunk', 'configure terminal', 'interface fa0/7', 'switchport trunk allowed vlan add 10', 'end'] },
+    ],
+  },
+  {
     id: 'ws3-firewall',
     kind: '業務',
     level: 2,
@@ -1247,6 +1353,7 @@ const EXERCISES = [
 function exBuilder(ids) {
   const port = (dev, name) => dev.ports.find((p) => p.name === name);
   const b = {
+    dev: (name) => state.devices.find((d) => d.id === ids[name]),
     add(type, x, y, name) {
       const d = createDevice(type, x, y, name);
       ids[name] = d.id;
@@ -1365,6 +1472,44 @@ function exBuilder(ids) {
       b.link(b.dhcpPc('PC2', 720, 430), 'NIC', sw1, 'Fa0/2');
       b.link(b.dhcpPc('PC3', 980, 430), 'NIC', sw2, 'Fa0/1');
       return { r1, r2 };
+    },
+    // R1(Gi0/0 = 管理 192.168.1.0/24、.10 = VLAN 10、.20 = VLAN 20。DHCP あり)─ SW1 ─ WLC1(Fa0/7)・AP1(Fa0/1)。R1 の先に SV
+    // branch: AP1 は置かない(支店側に別に置く)、noTrunk: WLC1 のポートを access のままにする
+    wlanTopo(opt = {}) {
+      const r1 = b.router('R1', 800, 110);
+      const sw = b.sw('SW1', 640, 250);
+      b.link(sw, 'Fa0/8', r1, 'Gi0/0');
+      b.trunk(sw, 'Fa0/8');
+      b.vlan(sw, 10, 'STAFF');
+      b.vlan(sw, 20, 'GUEST');
+      b.ip(r1, 'Gi0/0', '192.168.1.1', '255.255.255.0');
+      b.subif(r1, 'Gi0/0', 10, 10, '192.168.10.1', '255.255.255.0');
+      b.subif(r1, 'Gi0/0', 20, 20, '192.168.20.1', '255.255.255.0');
+      b.ip(r1, 'Gi0/1', '172.16.0.1', '255.255.255.0');
+      b.link(b.server('SV', 1040, 110, '172.16.0.10', '255.255.255.0', '172.16.0.1', '80,443'), 'NIC', r1, 'Gi0/1');
+      [['MGMT', '192.168.1'], ['STAFF', '192.168.10'], ['GUEST', '192.168.20']].forEach(([name, n]) => {
+        r1.dhcp.excluded.push({ start: `${n}.1`, end: `${n}.10` });
+        b.pool(r1, name, `${n}.0`, '255.255.255.0', `${n}.1`);
+      });
+      const wlc = b.add('wlc', 440, 160, 'WLC1');
+      Object.assign(wlc.ports[0], { ip: '192.168.1.5', mask: '255.255.255.0' });
+      wlc.gateway = '192.168.1.1';
+      b.link(wlc, 'Gi1', sw, 'Fa0/7');
+      if (!opt.noTrunk) b.trunk(sw, 'Fa0/7');
+      if (!opt.branch) b.link(b.add('ap', 560, 400, 'AP1'), 'Gi0', sw, 'Fa0/1');
+      const note = b.dhcpPc('NOTE1', opt.branch ? 1010 : 560, 550);
+      note.conn = 'wifi';
+      return { r1, sw, wlc, note };
+    },
+    // WLC1 に WLAN 1 を作って、VLAN につなぐ
+    wlan(name, ssid, ifName, vlan) {
+      const w = Object.assign(window.NetLogic.newWlan(1), { profile: ssid, ssid, psk: 'sample-pass1', enabled: true, iface: '1' });
+      b.dev(name).wlc.interfaces.push({ id: 1, name: ifName, vlan });
+      b.dev(name).wlc.wlans.push(w);
+      return w;
+    },
+    noteWifi(name, ssid, password) {
+      b.dev(name).wifi = { ssid, password };
     },
     natTopo(serverInside) {
       const sw = b.sw('SW1', 540, 280);
@@ -1585,6 +1730,17 @@ function exContext(ids) {
     },
     helper: (r, pname) => (port(r, pname).helpers || []).slice(),
     dnsOf: (name) => N.hostDnsServer(dev(name)),
+    wlan: (name, ssid) => dev(name).wlc.wlans.find((w) => w.ssid === ssid) || {},
+    wlanVlan(name, ssid) {
+      const w = x.wlan(name, ssid);
+      return w.id ? N.wlanVlan(dev(name), w) : null;
+    },
+    // その AP が登録している WLC の名前 / その端末がつながっている AP の名前(なければ空)
+    joined: (name) => ((N.airInfo(...all()).joins.get(dev(name).id) || {}).wlc || {}).name || '',
+    onAp(name) {
+      const a = N.wifiAssociate(...all(), dev(name));
+      return a && a.ok && a.ap ? a.ap.name : '';
+    },
   };
   return x;
 }

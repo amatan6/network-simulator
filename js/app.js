@@ -26,6 +26,15 @@ const DEVICE_TYPES = {
     label: 'ルーター', icon: '📡', width: 100, height: 80,
     portNames: ['Gi0/0', 'Gi0/1', 'Gi0/2', 'Gi0/3'],
   },
+  // 無線LAN(js/wlan.js・js/wlan-ui.js)
+  ap: {
+    label: 'アクセスポイント(AP)', namePrefix: 'AP', icon: '📶', width: 80, height: 64,
+    portNames: ['Gi0'],
+  },
+  wlc: {
+    label: '無線LANコントローラー(WLC)', namePrefix: 'WLC', icon: '📶', width: 112, height: 64,
+    portNames: ['Gi1'],
+  },
   ws3: {
     label: 'WS3(衛星端末)', namePrefix: 'WS3-', icon: '📶', width: 104, height: 72,
     portNames: ['LAN', 'アンテナ'],
@@ -71,9 +80,10 @@ function getDevice(id) {
 }
 
 function getPortOffset(type, index, def) {
-  if (type === 'pc' || type === 'server') {
+  if (type === 'pc' || type === 'server' || type === 'wlc') {
     return { x: def.width / 2, y: def.height };
   }
+  if (type === 'ap') return { x: def.width / 2, y: 0 };
   if (type === 'switch') {
     return { x: ((index + 1) * def.width) / (def.portNames.length + 1), y: def.height };
   }
@@ -227,6 +237,8 @@ function addDevice(type, x, y) {
   const device = createDevice(type, x, y);
   log(`${device.name} をキャンバスに配置しました`);
   if (type === 'l3switch') log(`${device.name}: VLAN どうしをつなぐには、ip routing を入れて、interface vlan にゲートウェイの IP を付けます`);
+  if (type === 'wlc') log(`${device.name}: 管理用の IP を付けて、WLAN(SSID)を作ります。スイッチにつなぐポートは trunk にします`);
+  if (type === 'ap') log(`${device.name}: スイッチにつなぐと、WLC を探して登録します。SSID は WLC で作ります`);
   if (type === 'ws3') log(`${device.name}: アンテナ(上の●)を衛星へ、LAN(下の●)をPC/スイッチへつなぎます。Wi-FiはPC側で接続先SSIDを選びます`);
   render();
   autoSave();
@@ -293,7 +305,7 @@ function updateModeIndicator() {
   const texts = {
     select: ['select', '選択/移動', '機器をドラッグで移動、クリックで設定を開きます'],
     connect: ['cable', 'ケーブル接続', '2つのポート(●)を順にクリックして接続します'],
-    ping: ['ping', 'Ping', '送信元のPC/サーバーをクリック→宛先(PC・ルーター・WS3・インターネット)をクリックすると疎通確認します'],
+    ping: ['ping', 'Ping', '送信元のPC/サーバーをクリック→宛先(PC・ルーター・AP・WLC・WS3・インターネット)をクリックすると疎通確認します'],
     delete: ['delete', '削除', '機器やケーブル、ポート(●)をクリックして削除します'],
   };
   const t = texts[mode];
@@ -392,6 +404,7 @@ function pingTargetIp(src, dst) {
     const v = window.NetLogic.l3Interfaces(dst)[0] || (dst.svis || []).find((x) => !x.shutdown && window.NetLogic.isValidIp(x.ip));
     return v ? v.ip : '';
   }
+  if (window.NetLogic.isAirDevice(dst)) return dst.ports[0].ip;
   return '';
 }
 
@@ -413,7 +426,7 @@ function onDeviceClickForPing(deviceId) {
       return;
     }
     if (!ip) {
-      log(`${device.name}: 宛先に選べるのはPC・サーバー・ルーター・WS3・インターネット・管理IPのあるスイッチです(IPアドレスが必要)`);
+      log(`${device.name}: 宛先に選べるのはPC・サーバー・ルーター・AP・WLC・WS3・インターネット・管理IPのあるスイッチです(IPアドレスが必要)`);
       return;
     }
     pendingPingDevice = null;
@@ -521,6 +534,7 @@ function startDrag(e, deviceId) {
   const origX = device.x;
   const origY = device.y;
   dragMoved = false;
+  const places = airPlaces();
 
   function onMove(ev) {
     const dx = ev.clientX - startX;
@@ -538,7 +552,9 @@ function startDrag(e, deviceId) {
   function onUp() {
     window.removeEventListener('mousemove', onMove);
     window.removeEventListener('mouseup', onUp);
-    if (dragMoved) autoSave();
+    if (!dragMoved) return;
+    logRoaming(places);
+    autoSave();
   }
   window.addEventListener('mousemove', onMove);
   window.addEventListener('mouseup', onUp);
@@ -622,9 +638,11 @@ function deviceSubLabel(device) {
 }
 
 function deviceBadge(device) {
+  if (window.NetLogic.isAirDevice(device)) return airBadge(device);
   if (isHostDevice(device)) {
     if (device.conn === 'wifi') {
-      const a = window.NetLogic.wifiAssociate(state.devices, device);
+      const a = airNow.assoc.get(device.id);
+      if (a && a.ok && a.vlan) return `<div class="vlan-badge" style="background:${vlanColor(a.vlan)}" title="${escapeHtml(a.ap.name)} につながって VLAN ${a.vlan} に入っている">${uiIcon('wifi', 10)}VLAN ${a.vlan}</div>`;
       return a && a.ok
         ? `<div class="vlan-badge wifi-badge">${uiIcon('wifi', 10)}Wi-Fi</div>`
         : `<div class="vlan-badge wifi-badge ng" title="Wi-Fi未接続">${uiIcon('wifi', 10)}未接続</div>`;
@@ -657,6 +675,7 @@ function deviceBadge(device) {
 
 function renderDevices() {
   refreshDhcp();
+  refreshAir();
   const swViews = window.NetLogic.switchPortViews(state.devices, state.connections).views;
   canvasEl.querySelectorAll('.device').forEach((el) => el.remove());
   state.devices.forEach((device) => {
@@ -842,11 +861,14 @@ function renderCables() {
   });
 
   // Wi-Fiの接続(ケーブルではないので点線で表示)
-  state.devices.filter((d) => isHostDevice(d) && d.conn === 'wifi').forEach((host) => {
-    const a = window.NetLogic.wifiAssociate(state.devices, host);
+  const wifi = state.devices.filter((d) => isHostDevice(d) && d.conn === 'wifi');
+  const assoc = wifi.length ? refreshAir().assoc : null; // ドラッグ中も、いちばん近い AP に付け替える
+  wifi.forEach((host) => {
+    const a = assoc.get(host.id);
     if (!a || !a.ok) return;
+    const ap = a.ap || a.ws3;
     const p1 = centerOf(host);
-    const p2 = centerOf(a.ws3);
+    const p2 = centerOf(ap);
     const line = document.createElementNS('http://www.w3.org/2000/svg', 'line');
     line.setAttribute('x1', p1.x);
     line.setAttribute('y1', p1.y);
@@ -854,7 +876,7 @@ function renderCables() {
     line.setAttribute('y2', p2.y);
     line.setAttribute('class', 'wifi-link');
     const title = document.createElementNS('http://www.w3.org/2000/svg', 'title');
-    title.textContent = `Wi-Fi: ${host.name} → ${a.ws3.name} (SSID ${host.wifi.ssid})`;
+    title.textContent = `Wi-Fi: ${host.name} → ${ap.name} (SSID ${host.wifi.ssid})`;
     line.appendChild(title);
     svgEl.appendChild(line);
   });
@@ -937,6 +959,10 @@ function renderConfigPanel() {
 
   if (device.type === 'pc' || device.type === 'server') {
     html += renderHostConfig(device);
+  } else if (device.type === 'ap') {
+    html += renderApConfig(device);
+  } else if (device.type === 'wlc') {
+    html += renderWlcConfig(device);
   } else if (device.type === 'ws3') {
     html += renderWs3Config(device);
   } else if (device.type === 'satellite') {
@@ -1052,6 +1078,8 @@ const PATH_CHECKS = {
   rtt: (v) => (v < 1 || v > 5000 ? 'RTTは 1〜5000 ms で入力してください' : ''),
   v6: (v) => (v !== '' && !window.NetLogic.canon6(v) ? 'IPv6 アドレスの形式が正しくありません(例: 2001:db8:1::10。/64 は下の欄に書きます)' : ''),
   v6len: (v) => (v < 1 || v > 128 || !Number.isInteger(v) ? 'プレフィックス長は 1〜128 で入力してください(ふつうは 64)' : ''),
+  vlanid: (v) => (v < 1 || v > 4094 || !Number.isInteger(v) ? 'VLAN 番号は 1〜4094 で入力してください' : ''),
+  ifname: (v) => (!/^[\w-]{1,32}$/.test(v) || v.toLowerCase() === 'management' ? 'インターフェース名は、半角の英数字・_・- で入力してください(management は使えません)' : ''),
   port: (v) => (v < 0 || v > 65535 || !Number.isInteger(v) ? 'ポート番号は 1〜65535 で入力してください' : ''),
 };
 
@@ -1101,17 +1129,16 @@ function renderHostConfig(device) {
   let html = '<h4>ネットワーク接続</h4>';
   html += `<label>接続方法${pathSelect(device, 'conn', [['wired', '有線(LANケーブル)'], ['wifi', 'Wi-Fi']], { rerender: true })}</label>`;
   if (device.conn === 'wifi') {
-    const ssids = [...new Set(state.devices
-      .filter((d) => d.type === 'ws3' && d.ws3.wifi.enabled && d.ws3.wifi.broadcast)
-      .map((d) => d.ws3.wifi.ssid))];
+    const nets = window.NetLogic.airNetworks(state.devices, state.connections);
+    const ssids = [...new Set(nets.filter((x) => x.broadcast).map((x) => x.ssid))];
     html += `<label>接続先SSID${pathInput(device, 'wifi.ssid', '一覧から選ぶか入力', { rerender: true, attrs: 'list="ssid-list" autocomplete="off"' })}</label>`;
     html += `<datalist id="ssid-list">${ssids.map((s) => `<option value="${escapeHtml(s)}">`).join('')}</datalist>`;
-    html += `<label>Wi-Fiパスワード${pathInput(device, 'wifi.password', 'WPA2のパスワード', { rerender: true })}</label>`;
-    const a = window.NetLogic.wifiAssociate(state.devices, device);
+    html += `<label>Wi-Fiパスワード${pathInput(device, 'wifi.password', 'WPA2 / WPA3 のパスワード', { rerender: true })}</label>`;
+    const a = window.NetLogic.wifiAssociate(state.devices, state.connections, device);
     html += a.ok
-      ? `<p class="port-status"><span class="lamp up"></span>${escapeHtml(a.ws3.name)} のWi-Fiに接続中</p>`
+      ? `<p class="port-status"><span class="lamp up"></span>${a.ap ? `${escapeHtml(a.ap.name)} に接続中(${escapeHtml(window.NetLogic.wlanVlanText(a.vlan))}${a.flex ? '、AP から直接' : `、${escapeHtml(a.wlc.name)} 経由`})` : `${escapeHtml(a.ws3.name)} のWi-Fiに接続中`}</p>`
       : `<p class="port-status warn">⚠ ${escapeHtml(a.message)}</p>`;
-    if (ssids.length === 0) html += '<p class="cfg-note">見えるSSIDがありません(SSIDを通知しないWS3は直接入力)</p>';
+    if (ssids.length === 0) html += '<p class="cfg-note">見えるSSIDがありません(SSIDを通知しない設定のものは直接入力)</p>';
   } else {
     html += `<p class="port-status">ポート状態: ${portStateIcon(device, port)} ${isPortConnected(device.id, port.id) ? '接続済み' : '未接続'}</p>`;
   }
@@ -1720,6 +1747,7 @@ function renderDhcpSummary(device) {
       const parts = [p.network ? `${p.network}/${N.maskLength(p.mask)}` : 'network 未設定'];
       parts.push(p.defaultRouter ? `GW ${p.defaultRouter}` : 'GW なし');
       if (p.dns && p.dns.length) parts.push(`DNS ${p.dns.join(', ')}`);
+      if (p.option43) parts.push(`オプション43(WLC) ${p.option43}`);
       html += `<li><b>${escapeHtml(p.name)}</b>: ${escapeHtml(parts.join(' / '))} — ${n}台に配布中</li>`;
     });
     if (d.excluded.length) html += `<li class="muted">配らない: ${escapeHtml(d.excluded.map((e) => (e.start === e.end ? e.start : `${e.start}〜${e.end}`)).join(', '))}</li>`;
@@ -1932,6 +1960,8 @@ function bindConfigEvents(device) {
 
   if (device.type === 'pc' || device.type === 'server') {
     bindConsole(device);
+  } else if (window.NetLogic.isAirDevice(device)) {
+    bindAirEvents(device);
   } else if (device.type === 'ws3') {
     bindWs3Events(device);
   } else if (device.type === 'internet') {

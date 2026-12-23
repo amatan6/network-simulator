@@ -66,6 +66,14 @@
           <span class="palette-icon" data-device-icon="router"></span>
           <span class="palette-text"><span class="palette-label">ルーター</span><span class="palette-desc">LAN と LAN をつなぐ(L3)</span></span>
         </div>
+        <div class="palette-item" draggable="true" data-type="ap" title="AP: Wi-Fi の電波を出す(設定は WLC から)">
+          <span class="palette-icon" data-device-icon="ap"></span>
+          <span class="palette-text"><span class="palette-label">AP</span><span class="palette-desc">Wi-Fi の電波を出す</span></span>
+        </div>
+        <div class="palette-item" draggable="true" data-type="wlc" title="WLC: AP と SSID をまとめて管理する">
+          <span class="palette-icon" data-device-icon="wlc"></span>
+          <span class="palette-text"><span class="palette-label">WLC</span><span class="palette-desc">AP と SSID をまとめて管理</span></span>
+        </div>
         <div class="palette-item" draggable="true" data-type="ws3" title="WS3: 衛星回線の端末・Wi-Fi">
           <span class="palette-icon" data-device-icon="ws3"></span>
           <span class="palette-text"><span class="palette-label">WS3</span><span class="palette-desc">衛星回線の端末・Wi-Fi</span></span>
@@ -146,11 +154,13 @@
   <script src="js/network.js"></script>
   <script src="js/simcore.js"></script>
   <script src="js/ipv6.js"></script>
+  <script src="js/wlan.js"></script>
   <script src="js/app.js"></script>
   <script src="js/simulation.js"></script>
   <script src="js/console.js"></script>
   <script src="js/ios.js"></script>
   <script src="js/ipv6-cli.js"></script>
+  <script src="js/wlan-ui.js"></script>
   <script src="js/exercises.js"></script>
 </body>
 </html>

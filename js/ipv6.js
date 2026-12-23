@@ -493,8 +493,8 @@ function simSlaac(net, b, o) {
         const to = simDev(net, tx.to);
         const end = tx.state === 'end' ? endNote(to, tx) : null;
         b.add({
-          fromKey: tx.from, toKey: tx.to, type: 'NDP', flow, info: text,
-          note: tx.state === 'drop' ? `捨てる: ${tx.why}` : tx.state === 'relay' ? `宛先がマルチキャストなので、VLAN ${tx.vlan} のほかのポート全部に流す` : end.note,
+          tx, fromKey: tx.from, toKey: tx.to, type: 'NDP', flow, info: text,
+          note: tx.state === 'drop' ? `捨てる: ${tx.why}` : tx.state === 'relay' ? `宛先がマルチキャストなので、VLAN ${tx.vlan} のほかのポート全部に流す` : tx.state === 'air' ? tx.airNote : end.note,
           frame: b.mkFrame(from.mac, dstMac, tx.tag, tx.from),
           ip: { src: from.ll, dst: dstIp, ttl: 255, proto: 'ICMPv6(58)', v6: true }, l4,
           discard: tx.state === 'drop' || Boolean(end && !end.use),
@@ -520,7 +520,7 @@ function simSlaac(net, b, o) {
         const mine = me.addrs.filter((a) => x.prefixes.includes(fmt6(net6(parse6(a.ip), 64)))).map((a) => a.ip);
         return { use: true, note: mine.length ? `プレフィックスの後ろに、MAC から作った EUI-64 を付けて ${mine.join('、')} を自分のアドレスにする。デフォルトゲートウェイは送信元の ${x.iface.ll}` : `使える /64 のプレフィックスが無い。デフォルトゲートウェイだけ ${x.iface.ll} にする` };
       }
-      return isHost(to) && to.v6.mode === 'auto' ? { use: true, note: '全員宛てなので、この機器もアドレスとゲートウェイを更新する' } : { note: '自動設定ではないので使わない' };
+      return isHost(to) && to.v6 && to.v6.mode === 'auto' ? { use: true, note: '全員宛てなので、この機器もアドレスとゲートウェイを更新する' } : { note: '自動設定ではないので使わない' };
     });
   });
   if (me.addrs.length) return { success: true, message: `${host.name} が ${me.addrs.map((a) => a.ip).join('、')} を作りました` };

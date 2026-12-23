@@ -215,12 +215,18 @@ function simRenderDetail() {
   const pf = p && p.frame;
   const mac = (m, n) => `${m}${n ? `  ${n}` : ''}`;
   const tag = (x) => (x.tag == null ? 'なし' : `VLAN ${x.tag}`);
+  const out = e.inner ? '外側の' : ''; // CAPWAP で包まれている区間
   let html = '';
-  if (e.l4.length) html += sec(e.type === 'ARP' ? 'ARP の中身' : e.type === 'NDP' ? 'NDP(ICMPv6)の中身' : e.type.startsWith('ICMP') ? e.type : 'トランスポート層から上(L4〜L7)', e.l4.map(([k, v]) => [k, v]));
+  if (e.inner) {
+    const n = e.inner;
+    const rows = [['中身', `${n.type}(802.11 フレームのまま包んである)`], ['送信元 MAC', mac(n.frame.src, n.frame.srcName)], ['宛先 MAC', mac(n.frame.dst, n.frame.dstName)]];
+    if (n.ip) rows.push(['送信元 IP', n.ip.src], ['宛先 IP', n.ip.dst], ['TTL', n.ip.ttl]);
+    html += sec('包まれている端末のパケット', rows) + sec('CAPWAP(AP と WLC の間のトンネル)', e.l4);
+  } else if (e.l4.length) html += sec(e.type === 'ARP' ? 'ARP の中身' : e.type === 'NDP' ? 'NDP(ICMPv6)の中身' : e.type.startsWith('ICMP') ? e.type : 'トランスポート層から上(L4〜L7)', e.l4.map(([k, v]) => [k, v]));
   if (e.ip) {
     const pi = p && p.ip;
     const v = e.ip.v6 ? 'IPv6' : 'IP';
-    html += sec(`ネットワーク層(L3): ${v}`, [
+    html += sec(`${out}ネットワーク層(L3): ${v}`, [
       [`送信元 ${v}`, e.ip.src, pi ? pi.src : undefined],
       [`宛先 ${v}`, e.ip.dst, pi ? pi.dst : undefined],
       [e.ip.v6 ? 'Hop Limit(TTL にあたる)' : 'TTL', e.ip.ttl, pi ? pi.ttl : undefined],
@@ -228,7 +234,7 @@ function simRenderDetail() {
     ]);
   }
   if (f) {
-    html += sec(`データリンク層(L2): ${f.medium}`, [
+    html += sec(`${out}データリンク層(L2): ${f.medium}`, [
       ['送信元 MAC', mac(f.src, f.srcName), pf ? mac(pf.src, pf.srcName) : undefined],
       ['宛先 MAC', mac(f.dst, f.dstName), pf ? mac(pf.dst, pf.dstName) : undefined],
       ['VLAN タグ', tag(f), pf ? tag(pf) : undefined],
@@ -264,6 +270,7 @@ function simRenderPackets(animate) {
     el.className = `sim-pkt${e.drop ? ' drop' : ''}${e.discard ? ' discard' : ''}`;
     el.style.setProperty('--c', SIM_COLORS[e.type]);
     el.innerHTML = `${uiIcon('envelope', 16)}<span>${e.type}</span>`;
+    if (e.inner) el.classList.add('tunnel');
     el.title = e.info;
     const a = centerOf(from);
     const z = centerOf(to);

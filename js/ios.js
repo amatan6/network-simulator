@@ -1327,8 +1327,8 @@ async function showCdpNeighbors(c) {
     'Device ID        Local Intrfce     Holdtme    Capability  Platform  Port ID',
   ];
   list.forEach((n) => {
-    const cap = { router: 'R', l3switch: 'R S I' }[n.type] || 'S I';
-    const plat = { router: 'ISR4331', l3switch: 'WS-C3560' }[n.type] || 'WS-C2960';
+    const cap = { router: 'R', l3switch: 'R S I', ap: 'T', wlc: 'H' }[n.type] || 'S I';
+    const plat = { router: 'ISR4331', l3switch: 'WS-C3560', ap: 'AIR-AP', wlc: 'AIR-CT' }[n.type] || 'WS-C2960';
     lines.push(`${padEndW(n.name, 17)}${padEndW(cdpIfName(n.localPort), 18)}${padEndW('150', 11)}${cap.padStart(10)}   ${padEndW(plat, 10)}${cdpIfName(n.peerPort)}`);
   });
   lines.push('', `Total cdp entries displayed : ${list.length}`);
@@ -3399,6 +3399,34 @@ async function dhcpLease(c) {
   return null;
 }
 
+// option 43: Lightweight AP に WLC の IP を教える。hex は f1(種類)+ 04(長さ)+ IP の16進
+async function dhcpOption(c) {
+  const N = window.NetLogic;
+  const [code, kind, ...rest] = c.rest;
+  if (!code || !kind || !rest.length) return iosOut(c.device, '% Incomplete command.  (例: option 43 ip 192.168.10.5 / option 43 hex f104.c0a8.0a05)');
+  if (code !== '43') return iosOut(c.device, '% このシミュレーターで使えるのは option 43(WLC の IP を AP に教える)だけです');
+  let ip = '';
+  if (/^ip$/i.test(kind)) {
+    if (!N.isValidIp(rest[0])) return iosBad(c, 2);
+    [ip] = rest;
+  } else if (/^h(ex?)?$/i.test(kind)) {
+    const m = rest.join('').replace(/[.:]/g, '').toLowerCase().match(/^f104([0-9a-f]{8})$/);
+    if (!m) return iosOut(c.device, '% option 43 の hex は、f104 のあとに WLC の IP を16進で続けます(192.168.10.5 → f104.c0a8.0a05)');
+    ip = N.intToIp(parseInt(m[1], 16));
+  } else return iosBad(c, 1);
+  const pool = iosCurPool(c);
+  pool.option43 = ip;
+  pool.option43Hex = !/^ip$/i.test(kind);
+  iosApplied();
+  return null;
+}
+
+function dhcpOption43Text(pool) {
+  if (!pool.option43Hex) return `ip ${pool.option43}`;
+  const h = pool.option43.split('.').map((x) => Number(x).toString(16).padStart(2, '0')).join('');
+  return `hex f104.${h.slice(0, 4)}.${h.slice(4)}`;
+}
+
 function dhcpNoField(field, empty) {
   return async (c) => {
     iosCurPool(c)[field] = empty;
@@ -3415,9 +3443,11 @@ function iosDhcpPoolTree() {
       'dns-server': { h: 'PC に教える DNS サーバー', arg: '<IPアドレス> [IPアドレス...]', run: dhcpDnsServer },
       'domain-name': { h: 'PC に教えるドメイン名', arg: '<名前>', run: dhcpDomainName },
       lease: { h: '貸す期間(この画面では期限切れなし)', arg: '<日 [時間 [分]] | infinite>', run: dhcpLease },
+      option: { h: 'DHCP オプション(43 = AP に WLC の IP を教える)', arg: '43 <ip <WLCのIP> | hex f104...>', run: dhcpOption },
       no: {
         h: '設定を取り消す',
         k: {
+          option: { h: 'オプションを消す', arg: '43', run: dhcpNoField('option43', '') },
           network: { h: 'ネットワークを消す', arg: '[ネットワーク マスク]', run: async (c) => { const p = iosCurPool(c); p.network = ''; p.mask = ''; iosApplied(); return null; } },
           'default-router': { h: 'ゲートウェイを消す', arg: '[IPアドレス]', run: dhcpNoField('defaultRouter', '') },
           'dns-server': { h: 'DNS サーバーを消す', arg: '[IPアドレス]', run: dhcpNoField('dns', []) },
@@ -3554,6 +3584,7 @@ function iosDhcpConfigLines(device) {
     if (p.defaultRouter) L.push(` default-router ${p.defaultRouter}`);
     if (p.dns && p.dns.length) L.push(` dns-server ${p.dns.join(' ')}`);
     if (p.domain) L.push(` domain-name ${p.domain}`);
+    if (p.option43) L.push(` option 43 ${dhcpOption43Text(p)}`);
     if (p.lease) L.push(` lease ${p.lease}`);
   });
   if (d.pools.length) L.push('!');

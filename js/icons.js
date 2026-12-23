@@ -10,6 +10,8 @@ const DEVICE_COLORS = {
   switch: '#059669',
   l3switch: '#0f766e',
   router: '#ea580c',
+  ap: '#0369a1',
+  wlc: '#7e22ce',
   ws3: '#0891b2',
   satellite: '#4f46e5',
   internet: '#0284c7',
@@ -66,6 +68,29 @@ const DEVICE_ICON_BODY = {
       <path d="M24 25 V21.8 M22 23.6 L24 25.4 L26 23.6"/>
     </g>
     <path d="M5 30 A19 7.5 0 0 0 43 30" fill="none" stroke="#fff" stroke-width="1" opacity=".35"/>`,
+  // AP: 天井に付ける丸い箱と電波
+  ap: (c) => `
+    <rect x="7" y="26" width="34" height="14" rx="7" fill="${c}"/>
+    <circle cx="24" cy="33" r="3" fill="#bae6fd"/>
+    <path d="M13 33 h4 M31 33 h4" stroke="#bae6fd" stroke-width="1.6" stroke-linecap="round"/>
+    <g fill="none" stroke="${c}" stroke-width="2.4" stroke-linecap="round">
+      <path d="M18.5 21 A8 8 0 0 1 29.5 21"/>
+      <path d="M14 16 A14 14 0 0 1 34 16" opacity=".75"/>
+      <path d="M9.5 11 A20.5 20.5 0 0 1 38.5 11" opacity=".5"/>
+    </g>`,
+  // WLC: ラックに入る箱。電波の印と、AP を束ねる線
+  wlc: (c) => `
+    <rect x="4" y="22" width="40" height="19" rx="3" fill="${c}"/>
+    <rect x="8" y="32" width="5" height="5" rx="1" fill="#f3e8ff"/>
+    <rect x="15" y="32" width="5" height="5" rx="1" fill="#f3e8ff"/>
+    <circle cx="38" cy="27" r="1.7" fill="#4ade80"/>
+    <circle cx="38" cy="34" r="1.7" fill="#f3e8ff"/>
+    <g fill="none" stroke="#fff" stroke-width="1.6" stroke-linecap="round">
+      <path d="M24.5 31 A7 7 0 0 1 33.5 31 M26.8 33.8 A3.6 3.6 0 0 1 31.2 33.8"/>
+    </g>
+    <circle cx="29" cy="36.6" r="1.1" fill="#fff"/>
+    <path d="M24 22 V15 M24 15 L11 9 M24 15 V7 M24 15 L37 9" stroke="${c}" stroke-width="2" stroke-linecap="round"/>
+    <circle cx="11" cy="8.5" r="3" fill="${c}"/><circle cx="24" cy="6" r="3" fill="${c}"/><circle cx="37" cy="8.5" r="3" fill="${c}"/>`,
   // WS3(衛星端末): 箱とアンテナ、電波
   ws3: (c) => `
     <rect x="8" y="22" width="32" height="20" rx="3" fill="${c}"/>

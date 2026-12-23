@@ -717,6 +717,15 @@ body[data-mode="delete"] .port-dot:hover {
 
 .danger-btn:hover { background: #fee2e2; }
 
+/* ---- AP・WLC(無線LAN) ---- */
+.device-ap { border-color: #0369a1; }
+.device-wlc { border-color: #7e22ce; }
+.wlan-card { border-left-color: #7e22ce; }
+.wlan-card.off { border-left-color: #9ca3af; }
+.wlan-state { flex: 1; color: #15803d; font-weight: 600; }
+.wlan-card.off .wlan-state { color: #6b7280; }
+.sim-pkt.tunnel { border-style: double; border-width: 4px; }
+
 /* ---- WS3(衛星端末)・衛星・インターネット ---- */
 .device-ws3 { border-color: #0891b2; }
 .device-satellite { border-color: #4f46e5; background: #eef2ff; }
@@ -1078,6 +1087,8 @@ body[data-mode="delete"] .port-dot:hover {
 
 .vlan-badge { display: inline-flex; align-items: center; gap: 2px; }
 .vlan-badge .ui-svg { stroke-width: 2.6; }
+/* AP は上の真ん中にポートがあるので、札は右の外側に出す */
+.device-ap .vlan-badge { right: auto; left: calc(50% + 12px); }
 
 /* ケーブルの両端のポート名・トランクの印 */
 #cable-layer text { pointer-events: none; user-select: none; }

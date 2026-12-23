@@ -176,6 +176,7 @@ function normalizeDevice(device) {
     if (typeof device.openPorts !== 'string') device.openPorts = device.type === 'server' ? '80,443' : '';
     device.dhcpReleased = Boolean(device.dhcpReleased);
   }
+  normalizeAir(device); // js/wlan.js(AP・WLC)
   normalizeV6(device); // js/ipv6.js
   if (device.type === 'ws3') {
     const d = defaultWs3();
@@ -254,14 +255,15 @@ function findDevice(devices, deviceId) {
   return devices.find((d) => d.id === deviceId) || null;
 }
 
+// 自分の IP を1つ持ち、ほかの機器あての通信を中継しない機器。AP・WLC の管理用 IP も同じ扱い
 function isHost(device) {
-  return device.type === 'pc' || device.type === 'server';
+  return device.type === 'pc' || device.type === 'server' || isAirDevice(device);
 }
 
 // ポートキーの配列を、連続重複を除いたデバイスID配列に変換(アニメーション用)
 function pathToDeviceIds(pathKeys) {
   const ids = [];
-  (pathKeys || []).forEach((k) => {
+  (expandTunnelPath(pathKeys) || []).forEach((k) => {
     const did = deviceIdFromPortKey(k);
     if (ids[ids.length - 1] !== did) ids.push(did);
   });
@@ -281,16 +283,21 @@ function reversePath(path) {
 // ---- Wi-Fi ----
 
 /**
- * PC/サーバーがWi-Fi(WS3)に接続できるか
- * @returns null(有線) / { ok, ws3, message }
+ * PC/サーバーがWi-Fiに接続できるか
+ * @returns null(有線) / { ok, ws3, message }(WS3) / { ok, ap, wlc, wlan, vlan, flex, message }(WLC の AP)
  */
-function wifiAssociate(devices, host) {
+function wifiAssociate(devices, connections, host) {
+  return makeNet(devices, connections).assoc.get(host.id) || null;
+}
+
+// WS3 の Wi-Fi につながるか。unknown: その SSID の WS3 が無い
+function ws3Associate(devices, host) {
   if (!isHost(host) || host.conn !== 'wifi') return null;
   const ssid = (host.wifi.ssid || '').trim();
   if (!ssid) return { ok: false, message: `${host.name} のWi-Fi接続先(SSID)が設定されていません` };
 
   const aps = devices.filter((d) => d.type === 'ws3' && d.ws3.wifi.ssid === ssid);
-  if (aps.length === 0) return { ok: false, message: `SSID「${ssid}」のWi-Fi(WS3)が見つかりません。SSIDのつづりを確認してください` };
+  if (aps.length === 0) return { ok: false, unknown: true, message: `SSID「${ssid}」のWi-Fi(WS3・AP)が見つかりません。SSIDのつづりを確認してください` };
   const on = aps.filter((d) => d.ws3.wifi.enabled);
   if (on.length === 0) return { ok: false, message: `${aps[0].name} のWi-FiがOFFになっています` };
 
@@ -320,7 +327,7 @@ function makeNet(devices, connections) {
   const deviceMap = new Map(devices.map((d) => [d.id, d]));
   const assoc = new Map();
   devices.forEach((d) => {
-    const a = wifiAssociate(devices, d);
+    const a = ws3Associate(devices, d);
     if (a) assoc.set(d.id, a);
   });
 
@@ -362,14 +369,26 @@ function makeNet(devices, connections) {
     addLink(portKey(host.id, host.ports[0].id), portKey(a.ws3.id, 'wlan'));
   });
 
-  return { devices, connections, cables, links, deviceMap, assoc };
+  const net = { devices, connections, cables, links, deviceMap, assoc };
+  // WLC の AP につながる端末(js/wlan.js)。同じ SSID の WS3 につながったものは、そのまま
+  if (!airBusy && devices.some((d) => d.type === 'wlc')) {
+    [...assoc].filter(([, a]) => !a.ok).forEach(([hostId]) => {
+      const host = deviceMap.get(hostId);
+      const a = airAssociate(net, host);
+      if (!a) return;
+      assoc.set(hostId, a);
+      if (a.ok) addLink(portKey(host.id, host.ports[0].id), portKey(a.ap.id, 'wlan'));
+    });
+  }
+  return net;
 }
 
 function getPort(net, key) {
   const dev = net.deviceMap.get(deviceIdFromPortKey(key));
   if (!dev) return { dev: null, port: null };
   const portId = portIdFromPortKey(key);
-  if (dev.type === 'ws3' && portId === 'wlan') return { dev, port: { id: 'wlan', name: 'Wi-Fi' } };
+  if ((dev.type === 'ws3' || dev.type === 'ap') && portId === 'wlan') return { dev, port: { id: 'wlan', name: 'Wi-Fi' } };
+  if (isAirDevice(dev) && portId === 'capwap') return { dev, port: { id: 'capwap', name: 'CAPWAP' } };
   return { dev, port: dev.ports.find((p) => p.id === portId) || null };
 }
 
@@ -442,12 +461,33 @@ function l2Search(net, startKey, startTag, isTarget) {
     visited.add(v);
     queue.push({ key: first, tag: startTag, path: [startKey, first] });
   });
+  // AP・WLC の中とトンネルを通って、次に着く所
+  const passAir = (key, tag, path, fromId) => {
+    for (const x of airForward(net, key, tag, fromId)) {
+      const p = [...path, ...x.mid, x.to];
+      if (x.self) {
+        if (reached(x.to, x.tag, p)) return p;
+        continue;
+      }
+      const v = `${x.to}|${x.tag}`;
+      if (visited.has(v)) continue;
+      visited.add(v);
+      queue.push({ key: x.to, tag: x.tag, path: p });
+    }
+    return null;
+  };
+  if (isAirDevice(net.deviceMap.get(deviceIdFromPortKey(startKey)))) passAir(startKey, startTag, [startKey], null);
 
   while (queue.length > 0) {
     const { key, tag, path } = queue.shift();
     if (reached(key, tag, path)) return path;
 
     const { dev, port } = getPort(net, key);
+    if (isAirDevice(dev)) {
+      const p = passAir(key, tag, path, deviceIdFromPortKey(path[path.length - 2]));
+      if (p) return p;
+      continue;
+    }
     if (!dev || !port || dev.type !== 'switch' || port.routed) continue; // スイッチ以外(と routed port)はフレームを中継しない
 
     const vlan = switchIngress(dev, port, tag);
@@ -617,7 +657,7 @@ function countPsecTraffic(devices, jobs) {
   const macs = new Set();
   jobs.forEach((j) => devices.filter(isHost).forEach((d) => {
     if (d.id === j.srcId || d.id === j.dstId || (j.dstIp && d.ports[0].ip === j.dstIp)) macs.add(d.mac);
-    else if (j.type === 'icmp6' && has6(v6HostInfo(...j.net, d.id).iface, parse6(j.dstIp))) macs.add(d.mac);
+    else if (d.v6 && j.type === 'icmp6' && has6(v6HostInfo(...j.net, d.id).iface, parse6(j.dstIp))) macs.add(d.mac);
   }));
   devices.filter((d) => d.type === 'switch').forEach((sw) => sw.ports.forEach((p) => {
     if (!p.psec || !p.psec.enabled || p.psec.violation !== 'restrict') return;
@@ -646,6 +686,7 @@ function physicallyConnected(net, startKey, targetKey) {
       if (isSviKey(net, targetKey) && deviceIdFromPortKey(targetKey) === dev.id) return true;
       dev.ports.filter((p) => !p.routed).forEach((p) => next.push(portKey(dev.id, p.id)));
     }
+    if (isAirDevice(dev)) ['wlan', 'capwap', dev.ports[0].id].forEach((p) => next.push(portKey(dev.id, p)));
     for (const n of next) {
       if (n === targetKey) return true;
       if (!visited.has(n)) {
@@ -662,6 +703,7 @@ function describeAttachment(net, deviceId, portId) {
   const dev0 = net.deviceMap.get(deviceId);
   if (dev0 && isHost(dev0) && dev0.conn === 'wifi') {
     const a = net.assoc.get(deviceId);
+    if (a && a.ok && a.ap) return `Wi-Fi(SSID「${dev0.wifi.ssid}」)→${a.ap.name}${a.flex ? '' : `→${a.wlc.name}`} [${wlanVlanText(a.vlan)}]`;
     return a && a.ok ? `Wi-Fi(SSID「${dev0.wifi.ssid}」)→${a.ws3.name}` : `Wi-Fi未接続(${a ? a.message : ''})`;
   }
   if (portId === 'wlan') return 'Wi-Fi';
@@ -730,7 +772,7 @@ function linkIssues(net) {
       }
     });
   });
-  return issues;
+  return issues.concat(airIssues(net));
 }
 
 // from / to のフレームを止めているポートセキュリティ(shutdown 以外は、ポートは up のまま)
@@ -1602,7 +1644,7 @@ function dhcpFindRouter(net, startKey) {
  * 割り当てられないときは Windows と同じく 169.254.x.x(自動構成アドレス)にする
  */
 function applyDhcp(devices, connections) {
-  const net = makeNet(devices, connections);
+  let net = makeNet(devices, connections);
   const used = new Map(); // "ws3id|lan" -> 次に払い出すオフセット
   const leased = new Map(); // "ルーターid|プール名" -> 払い出したIPの Set
   // 固定で使われているアドレス(DHCP サーバーは配る前に ping で確かめるので、使用中のものは配らない)
@@ -1616,7 +1658,7 @@ function applyDhcp(devices, connections) {
   });
   hsrpVips(net).forEach((v) => inUse.add(v.ip));
 
-  devices.filter((d) => isHost(d) && d.ipMode === 'dhcp').forEach((host) => {
+  const assign = (host) => {
     const port = host.ports[0];
     let server = null;
 
@@ -1629,10 +1671,11 @@ function applyDhcp(devices, connections) {
       return;
     }
 
-    if (host.conn === 'wifi') {
-      const a = net.assoc.get(host.id);
-      if (a && a.ok) server = { ws3: a.ws3, scope: 'wlan', label: `${a.ws3.name} Wi-Fi` };
-      else host.dhcpInfo = { ok: false, message: a ? a.message : 'Wi-Fiに接続されていません' };
+    const a = host.conn === 'wifi' ? net.assoc.get(host.id) : null;
+    if (host.conn === 'wifi' && !(a && a.ok)) {
+      host.dhcpInfo = { ok: false, message: a ? a.message : 'Wi-Fiに接続されていません' };
+    } else if (a && a.ws3) {
+      server = { ws3: a.ws3, scope: 'wlan', label: `${a.ws3.name} Wi-Fi` };
     } else {
       const startKey = portKey(host.id, port.id);
       for (const ws3 of devices.filter((d) => d.type === 'ws3')) {
@@ -1672,12 +1715,15 @@ function applyDhcp(devices, connections) {
               domain: pool.domain || '',
               relay: rr.relay ? `${rr.relay.router.name} ${rr.relay.ifName}(giaddr ${rr.relay.giaddr})` : '',
               noGateway: !isValidIp(pool.defaultRouter),
+              option43: pool.option43 || '',
             };
             return;
           }
           host.dhcpInfo = { ok: false, message: `${rr.server.name} のプール ${pool.name}(${pool.network}/${maskLength(pool.mask)})に配れるアドレスが残っていません(excluded-address と使用中のアドレスを除く)` };
         } else {
-          host.dhcpInfo = { ok: false, message: psecDiagnosis(net, [{ deviceId: host.id, portId: port.id, label: host.name }]) || rr.message || 'DHCP サーバー(WS3 の LAN か、DHCP プールを設定したルーター)にケーブルでつながっていません' };
+          host.dhcpInfo = { ok: false, message: psecDiagnosis(net, [{ deviceId: host.id, portId: port.id, label: host.name }]) || rr.message || (a
+            ? `Wi-Fi は ${a.ap.name} につながりましたが、${wlanVlanText(a.vlan)} に DHCP サーバーが見つかりません${airIssues(net).map((x) => `。${x}`).join('')}`
+            : 'DHCP サーバー(WS3 の LAN か、DHCP プールを設定したルーター)にケーブルでつながっていません') };
         }
       }
     }
@@ -1707,7 +1753,14 @@ function applyDhcp(devices, connections) {
     port.ip = `169.254.${(h >>> 8) || 1}.${(h & 255) || 1}`;
     port.mask = '255.255.0.0';
     host.gateway = '';
-  });
+  };
+
+  // AP の IP が決まらないと Wi-Fi の端末がつながらないので、AP から先に配る
+  const list = devices.filter((d) => isHost(d) && d.ipMode === 'dhcp');
+  const aps = list.filter(isAirDevice);
+  aps.forEach(assign);
+  if (aps.length) net = makeNet(devices, connections);
+  list.filter((d) => !isAirDevice(d)).forEach(assign);
 }
 
 // ルーターが配っているアドレス(show ip dhcp binding 用)
@@ -2758,6 +2811,7 @@ function nslookup(devices, connections, srcDeviceId, name, serverIp) {
  */
 function findMirrorCaptures(devices, connections, portPath) {
   if (!portPath || portPath.length < 2) return [];
+  portPath = expandTunnelPath(portPath);
   const captures = [];
   // L3 スイッチの中の「SVI → SVI」は飛ばして、入ったポートと出たポートだけ見る
   const own = (k) => deviceIdFromPortKey(portPath[k] || '');
@@ -2807,7 +2861,7 @@ function ws3Status(devices, connections, ws3) {
   const up = ws3Uplink(net, ws3);
   const clients = [];
   net.assoc.forEach((a, hostId) => {
-    if (a.ok && a.ws3.id === ws3.id) clients.push(net.deviceMap.get(hostId).name);
+    if (a.ok && a.ws3 && a.ws3.id === ws3.id) clients.push(net.deviceMap.get(hostId).name);
   });
   return { uplink: up, wifiClients: clients };
 }
@@ -3424,7 +3478,7 @@ function cdpNeighbors(devices, connections, deviceId) {
       if (a !== deviceId) return;
       const me = findDevice(devices, a);
       const peer = findDevice(devices, b);
-      if (!me || !peer || (peer.type !== 'router' && peer.type !== 'switch')) return;
+      if (!me || !peer || !(peer.type === 'router' || peer.type === 'switch' || isAirDevice(peer))) return;
       const myPort = me.ports.find((p) => p.id === ap);
       const peerPort = peer.ports.find((p) => p.id === bp);
       if (!myPort || !peerPort || myPort.shutdown || peerPort.shutdown) return;
