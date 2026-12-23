@@ -46,6 +46,10 @@ function simStartTtl(dev) {
   return isHost(dev) ? 128 : 255;
 }
 
+function simPsecWhy(port) {
+  return `送信元の MAC がポートセキュリティで許可していないアドレス(${port.name}: 最大 ${port.psec.max} 個、違反時 ${port.psec.violation})`;
+}
+
 /**
  * ブロードキャストが届く範囲。スイッチは受け取ったポート以外の、同じ VLAN のポート全部に流す
  * @returns [[{ from, to, tag, state, vlan }]] 段ごと。state: relay(スイッチが受けて流す) / end(端末・ルーター) / drop
@@ -53,6 +57,7 @@ function simStartTtl(dev) {
 function simFlood(net, startKey, startTag) {
   const layers = [];
   const visited = new Set();
+  const srcMac = keyMac(net, startKey);
   const isBundled = (devId, portId) => {
     const f = etherChannels(net).flagOf.get(`${devId}|${portId}`);
     return f && f.flag === 'P' ? f.group : null;
@@ -108,8 +113,13 @@ function simFlood(net, startKey, startTag) {
         cur.push({ ...tx, state: 'drop', vlan, why });
         return;
       }
-      cur.push({ ...tx, state: 'relay', vlan });
-      next.push(...fanOut(dev, vlan, port.id));
+      if (srcMac && psecBlocked(dev, port, srcMac)) {
+        cur.push({ ...tx, state: 'drop', vlan, why: simPsecWhy(port) });
+        return;
+      }
+      const relay = { ...tx, state: 'relay', vlan };
+      cur.push(relay);
+      next.push(...fanOut(dev, vlan, port.id).map((x) => ({ ...x, prev: relay })));
     });
     if (cur.length) layers.push(cur);
     layer = next;
@@ -194,12 +204,24 @@ function simBuilder(net, opts) {
     const l4 = [['種類', 'ARP Request(1)'], ['送信元', `${outIf.realIp || outIf.ip} / ${srcMac}`], ['探しているIP', nh], ['宛先MAC', '00:00:00:00:00:00(まだ分からない)']];
     const targetKey = seg ? seg[seg.length - 1].to : null;
     const targetDevId = targetKey ? deviceIdFromPortKey(targetKey) : null;
+    let lost = null; // 本人には届いたのに、返事が途中のポートセキュリティで捨てられるとき
     simFlood(net, startKey, outIf.tag == null ? null : outIf.tag).forEach((layer) => {
       nextStep();
       layer.forEach((tx) => {
         const to = simDev(net, tx.to);
         let note;
-        const hit = to.id === targetDevId && tx.to === targetKey;
+        const owner = !seg && tx.state === 'end' && simIfaces(to).find((i) => i.ip === nh && portKey(to.id, i.portId) === tx.to);
+        if (owner) {
+          const chain = [];
+          for (let t = tx; t; t = t.prev) chain.push(t);
+          const mac = simMac(to, owner.portId);
+          const at = chain.findIndex((t) => {
+            const f = getPort(net, t.from);
+            return f.dev.type === 'switch' && f.port && psecBlocked(f.dev, f.port, mac);
+          });
+          if (at >= 0) lost = { mac, chain: chain.slice(0, at + 1) };
+        }
+        const hit = (to.id === targetDevId && tx.to === targetKey) || Boolean(owner && lost);
         if (tx.state === 'drop') note = `捨てる: ${tx.why}`;
         else if (hit) note = `「${nh} は自分」。${outIf.realIp || outIf.ip} の MAC も覚えて、返事をする`;
         else if (tx.state === 'relay') note = `宛先が全員(ブロードキャスト)なので、VLAN ${tx.vlan} のほかのポート全部に流す`;
@@ -212,6 +234,18 @@ function simBuilder(net, opts) {
         });
       });
     });
+    if (lost) {
+      lost.chain.forEach((tx, i, all) => {
+        nextStep();
+        const last = i === all.length - 1;
+        add({
+          fromKey: tx.to, toKey: tx.from, type: 'ARP', flow: `arpr-${dev.id}-${nh}`, info: `${nh} は ${lost.mac}`,
+          note: last ? `捨てる: ${simPsecWhy(getPort(net, tx.from).port)}` : `MAC アドレステーブルを見て ${simPortName(net, all[i + 1].to)} だけに出す`,
+          frame: mkFrame(lost.mac, srcMac, tx.tag, tx.to), ip: null, discard: last,
+          l4: [['種類', 'ARP Reply(2)'], ['送信元', `${nh} / ${lost.mac}`], ['宛先', `${outIf.realIp || outIf.ip} / ${srcMac}`]],
+        });
+      });
+    }
     if (!seg) return false;
     // 返事はユニキャスト(来た道を戻る)
     const back = seg.slice().reverse();

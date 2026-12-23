@@ -133,6 +133,7 @@ function normalizeDevice(device) {
       if (typeof p.allowedVlans !== 'string') p.allowedVlans = 'all';
       if (!Number.isInteger(p.nativeVlan)) p.nativeVlan = 1;
     });
+    device.ports.forEach((p) => { if (p.psec) p.psec = psecOf(p); });
     if (!device.mirror) device.mirror = { destinationPort: null, sourcePorts: [] };
     // STP(PVST+): mode = pvst | rapid-pvst、priorities = { VLAN: 値 }、disabled = STP を止めた VLAN
     device.stp = Object.assign({ mode: 'pvst', priorities: {}, disabled: [] }, device.stp);
@@ -379,6 +380,10 @@ function isSviKey(net, key) {
 function l2Search(net, startKey, startTag, isTarget) {
   const queue = [];
   const visited = new Set();
+  // ポートセキュリティ用の送信元 MAC(スイッチのポートを起点に調べるとき(MAC テーブル作り)は null)
+  const srcMac = keyMac(net, startKey);
+  // 宛先の MAC が途中のスイッチで止められるなら、ARP の返事が届かないので通信できない
+  const reached = (key, tag, path) => isTarget(key, tag, path) && !(srcMac && psecBlockOnPath(net, path, keyMac(net, key)));
   if (isSviKey(net, startKey)) {
     // SVI から送る: そのVLANを送出できるポートから出す
     const sw = net.deviceMap.get(deviceIdFromPortKey(startKey));
@@ -405,7 +410,7 @@ function l2Search(net, startKey, startTag, isTarget) {
 
   while (queue.length > 0) {
     const { key, tag, path } = queue.shift();
-    if (isTarget(key, tag)) return path;
+    if (reached(key, tag, path)) return path;
 
     const { dev, port } = getPort(net, key);
     if (!dev || !port || dev.type !== 'switch') continue; // スイッチ以外はフレームを中継しない
@@ -414,10 +419,12 @@ function l2Search(net, startKey, startTag, isTarget) {
     if (vlan === undefined) continue;
     // STP でブロック中・EtherChannel で suspended のポート、ストーム中の VLAN では止まる
     if (l2PortBlocked(net, dev, port.id, vlan)) continue;
+    // ポートセキュリティで許可していない送信元 MAC は、入口で捨てる
+    if (srcMac && psecBlocked(dev, port, srcMac)) continue;
 
     // このスイッチ自身の SVI 宛て
     const sviKey = portKey(dev.id, `vlan${vlan}`);
-    if (sviKey !== startKey && isTarget(sviKey, null)) return [...path, sviKey];
+    if (sviKey !== startKey && reached(sviKey, null, [...path, sviKey])) return [...path, sviKey];
 
     for (const outPort of dev.ports) {
       if (outPort.id === port.id) continue;
@@ -434,6 +441,161 @@ function l2Search(net, startKey, startTag, isTarget) {
     }
   }
   return null;
+}
+
+// ---- ポートセキュリティ ----
+// port.psec = { enabled, max, violation: shutdown|restrict|protect, sticky, macs: [{ mac, vlan, type: static|sticky|dynamic }],
+//               count(違反の数), last: { mac, vlan }(最後に見た送信元), blocked: [今止めている MAC] }
+
+function newPsec() {
+  return { enabled: false, max: 1, violation: 'shutdown', sticky: false, macs: [], count: 0, last: null, blocked: [] };
+}
+
+function psecOf(port) {
+  return Object.assign(newPsec(), port.psec);
+}
+
+// ポートキーの持ち主が送信元に使う MAC(スイッチの物理ポートは中継するだけなので null)
+function keyMac(net, key) {
+  const dev = net.deviceMap.get(deviceIdFromPortKey(key));
+  if (!dev || (dev.type === 'switch' && !isSviKey(net, key))) return null;
+  return isHost(dev) ? dev.mac : ifaceMac(dev.id, portIdFromPortKey(key));
+}
+
+// 同じスイッチの別のセキュアポートに登録済みの MAC か
+function psecElsewhere(sw, port, mac) {
+  return sw.ports.find((p) => p !== port && p.psec && p.psec.enabled && p.accessVlan === port.accessVlan && p.psec.macs.some((m) => m.mac === mac)) || null;
+}
+
+// その MAC のフレームを、このポートの入口で捨てるか
+function psecBlocked(sw, port, mac) {
+  const s = port.psec;
+  if (!s || !s.enabled || s.macs.some((m) => m.mac === mac)) return false;
+  return s.macs.length >= s.max || Boolean(psecElsewhere(sw, port, mac));
+}
+
+// path(送り側 → mac の持ち主)を逆向きに来る mac のフレームを、止めるスイッチのポート
+function psecBlockOnPath(net, path, mac) {
+  if (!mac) return null;
+  for (let i = path.length - 2; i >= 0; i--) {
+    if (deviceIdFromPortKey(path[i]) === deviceIdFromPortKey(path[i + 1])) continue;
+    const { dev, port } = getPort(net, path[i]);
+    if (dev && port && dev.type === 'switch' && (port.errdis || psecBlocked(dev, port, mac))) return { dev, port };
+  }
+  return null;
+}
+
+// スイッチのポートの先にいて、フレームを送ってくる機器の MAC
+function macsBehind(net, sw, port) {
+  const key = portKey(sw.id, port.id);
+  if (!net.cables.get(key)) return [];
+  const rows = [];
+  const vlans = port.mode === 'trunk' ? sw.vlans.map((v) => v.id).filter((v) => trunkAllows(port, v)) : [port.accessVlan];
+  vlans.forEach((vlan) => {
+    if (!switchHasVlan(sw, vlan)) return;
+    const tag = switchEgress(port, vlan);
+    if (tag === undefined || l2PortBlocked(net, sw, port.id, vlan)) return;
+    l2Search(net, key, tag, (k, t, path) => {
+      const { dev, port: p } = getPort(net, k);
+      if (!dev || dev.id === sw.id) return false;
+      let macs = [];
+      if (isSviKey(net, k)) macs = l3Interfaces(dev).some((i) => i.portId === portIdFromPortKey(k)) ? [keyMac(net, k)] : [];
+      else if (p && dev.type !== 'switch') macs = endpointMacs(dev, p.id, t);
+      macs.forEach((mac) => rows.push({ vlan, mac, dev, path }));
+      return false;
+    });
+  });
+  return rows;
+}
+
+function psecClearDynamic(port) {
+  port.psec.macs = port.psec.macs.filter((m) => m.type !== 'dynamic');
+  port.psec.blocked = [];
+}
+
+/**
+ * ポートセキュリティの学習と違反の判定。つながっている機器はもうフレームを送ったものとして扱う
+ * @returns [{ device, port, reason: 'psecure-violation', action, mac, from }] 新しく見つかった違反
+ */
+function updatePortSecurity(devices, connections) {
+  const found = [];
+  const secure = devices.filter((d) => d.type === 'switch')
+    .flatMap((sw) => sw.ports.filter((p) => p.psec && p.psec.enabled).map((port) => ({ sw, port })));
+  if (!secure.length) return found;
+  for (let pass = 0; pass < 10; pass++) {
+    const net = makeNet(devices, connections);
+    const seen = [];
+    let tripped = false;
+    secure.forEach(({ sw, port }) => {
+      // リンクが落ちると、動的に覚えたアドレスは消える
+      if (portStatus(devices, connections, sw.id, port.id) !== 'up') {
+        psecClearDynamic(port);
+        return;
+      }
+      const macs = new Set();
+      macsBehind(net, sw, port).forEach((r) => {
+        if (macs.has(r.mac)) return;
+        macs.add(r.mac);
+        seen.push({ sw, port, ...r });
+      });
+    });
+    // フレームは機器に近いスイッチから順に通る
+    seen.sort((a, b) => a.path.length - b.path.length);
+    const blocked = new Map();
+    seen.forEach(({ sw, port, mac, vlan, dev, path }) => {
+      if (port.errdis || psecBlockOnPath(net, path.slice(1), mac)) return;
+      const s = port.psec;
+      if (s.macs.some((m) => m.mac === mac)) {
+        if (!s.last) s.last = { mac, vlan };
+        return;
+      }
+      if (!psecBlocked(sw, port, mac)) {
+        s.macs.push({ mac, vlan, type: s.sticky ? 'sticky' : 'dynamic' });
+        s.last = { mac, vlan };
+        return;
+      }
+      const isNew = !s.blocked.includes(mac);
+      if (isNew) {
+        const other = psecElsewhere(sw, port, mac);
+        found.push({ device: sw, port, reason: 'psecure-violation', action: s.violation, mac, from: dev.name, elsewhere: other ? other.name : '' });
+        s.last = { mac, vlan };
+        if (s.violation !== 'protect') s.count += 1;
+      }
+      if (s.violation === 'shutdown') {
+        port.errdis = 'psecure-violation';
+        psecClearDynamic(port);
+        tripped = true;
+      } else {
+        if (!blocked.has(port)) blocked.set(port, []);
+        blocked.get(port).push(mac);
+      }
+    });
+    secure.forEach(({ port }) => { port.psec.blocked = blocked.get(port) || []; });
+    if (!tripped) break;
+  }
+  return found;
+}
+
+/** restrict のポートで、止めている機器が通信しようとした分を違反の数に足す。@returns 足したか */
+function countPsecTraffic(devices, jobs) {
+  let hit = false;
+  const macs = new Set();
+  jobs.forEach((j) => devices.filter(isHost).forEach((d) => {
+    if (d.id === j.srcId || d.id === j.dstId || (j.dstIp && d.ports[0].ip === j.dstIp)) macs.add(d.mac);
+  }));
+  devices.filter((d) => d.type === 'switch').forEach((sw) => sw.ports.forEach((p) => {
+    if (!p.psec || !p.psec.enabled || p.psec.violation !== 'restrict') return;
+    p.psec.blocked.filter((m) => macs.has(m)).forEach((mac) => {
+      p.psec.count += 1;
+      p.psec.last = { mac, vlan: p.accessVlan };
+      hit = true;
+    });
+  }));
+  return hit;
+}
+
+function errdisLabel(reason) {
+  return { bpduguard: 'BPDU ガード', 'psecure-violation': 'ポートセキュリティ違反' }[reason] || reason;
 }
 
 // VLANを無視して、ケーブル(と無線)とスイッチだけで物理的につながっているか
@@ -532,6 +694,21 @@ function linkIssues(net) {
   return issues;
 }
 
+// from / to のフレームを止めているポートセキュリティ(shutdown 以外は、ポートは up のまま)
+function psecDiagnosis(net, ends) {
+  for (const e of ends) {
+    const mac = keyMac(net, portKey(e.deviceId, e.portId));
+    for (const sw of net.devices.filter((d) => d.type === 'switch')) {
+      const port = sw.ports.find((p) => p.psec && p.psec.enabled && p.psec.blocked.includes(mac));
+      if (port) {
+        return `${e.label} のフレームを ${sw.name} ${port.name} のポートセキュリティが捨てています`
+          + `(${e.label} の MAC ${mac} は許可していないアドレス。最大 ${port.psec.max} 個、違反時 ${port.psec.violation})`;
+      }
+    }
+  }
+  return '';
+}
+
 function diagnoseL2(net, from, to) {
   const fromKey = portKey(from.deviceId, from.portId);
   const toKey = portKey(to.deviceId, to.portId);
@@ -546,11 +723,13 @@ function diagnoseL2(net, from, to) {
   if (!physicallyConnected(net, fromKey, toKey)) {
     const errs = [];
     net.devices.forEach((d) => d.ports.forEach((p) => {
-      if (p.errdis) errs.push(`${d.name} ${p.name}(${p.errdis === 'bpduguard' ? 'BPDU ガード' : p.errdis})`);
+      if (p.errdis) errs.push(`${d.name} ${p.name}(${errdisLabel(p.errdis)})`);
     }));
     return `${from.label} から ${to.label} まで物理的な経路(ケーブル/Wi-Fi)がありません`
       + (errs.length ? `。err-disabled で止まっているポート: ${errs.join(', ')}` : '');
   }
+  const guard = psecDiagnosis(net, [from, to]);
+  if (guard) return guard;
   const issues = linkIssues(net);
   return `物理的にはつながっていますが、L2(VLAN・STP・EtherChannel)の設定により通信できません`
     + ` (${from.label}: ${describeAttachment(net, from.deviceId, from.portId)}`
@@ -969,9 +1148,10 @@ function updateErrDisable(devices, connections) {
       if (!port || !pp || port.errdis || port.shutdown || pp.shutdown || pp.errdis) return;
       if (!(port.stp && port.stp.bpduguard)) return;
       port.errdis = 'bpduguard';
-      tripped.push({ device: me, port });
+      tripped.push({ device: me, port, reason: 'bpduguard', action: 'shutdown' });
     });
   });
+  tripped.push(...updatePortSecurity(devices, connections));
   return tripped;
 }
 
@@ -1278,7 +1458,7 @@ function applyDhcp(devices, connections) {
           }
           host.dhcpInfo = { ok: false, message: `${rr.server.name} のプール ${pool.name}(${pool.network}/${maskLength(pool.mask)})に配れるアドレスが残っていません(excluded-address と使用中のアドレスを除く)` };
         } else {
-          host.dhcpInfo = { ok: false, message: rr.message || 'DHCP サーバー(WS3 の LAN か、DHCP プールを設定したルーター)にケーブルでつながっていません' };
+          host.dhcpInfo = { ok: false, message: psecDiagnosis(net, [{ deviceId: host.id, portId: port.id, label: host.name }]) || rr.message || 'DHCP サーバー(WS3 の LAN か、DHCP プールを設定したルーター)にケーブルでつながっていません' };
         }
       }
     }
@@ -2955,27 +3135,14 @@ function macTable(devices, connections, switchId) {
   const rows = [];
   const seen = new Set();
   sw.ports.forEach((port) => {
-    const key = portKey(sw.id, port.id);
-    if (!net.cables.get(key)) return;
-    const vlans = port.mode === 'trunk' ? sw.vlans.map((v) => v.id).filter((v) => trunkAllows(port, v)) : [port.accessVlan];
     const f = etherChannels(net).flagOf.get(`${sw.id}|${port.id}`);
     const portName = f && f.flag === 'P' ? `Po${f.group}` : port.name;
-    vlans.forEach((vlan) => {
-      if (!switchHasVlan(sw, vlan)) return;
-      const tag = switchEgress(port, vlan);
-      if (tag === undefined) return;
-      if (l2PortBlocked(net, sw, port.id, vlan)) return;
-      l2Search(net, key, tag, (k, t) => {
-        const { dev, port: p } = getPort(net, k);
-        if (!dev || !p || dev.type === 'switch') return false;
-        endpointMacs(dev, p.id, t).forEach((mac) => {
-          const id = `${vlan}|${mac}`;
-          if (seen.has(id)) return;
-          seen.add(id);
-          rows.push({ vlan, mac, portName, deviceName: dev.name });
-        });
-        return false;
-      });
+    const secure = Boolean(port.psec && port.psec.enabled);
+    macsBehind(net, sw, port).forEach(({ vlan, mac, dev, path }) => {
+      const id = `${vlan}|${mac}`;
+      if (seen.has(id) || psecBlockOnPath(net, path, mac)) return;
+      seen.add(id);
+      rows.push({ vlan, mac, portName, deviceName: dev.name, secure });
     });
   });
   return rows.sort((a, b) => a.vlan - b.vlan || a.mac.localeCompare(b.mac));
@@ -3049,6 +3216,10 @@ window.NetLogic = {
   switchPortViews,
   stpSummary,
   updateErrDisable,
+  newPsec,
+  psecElsewhere,
+  countPsecTraffic,
+  errdisLabel,
   newPortChannel,
   ecModesOk,
   stpDefaultCost,

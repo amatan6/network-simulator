@@ -530,17 +530,42 @@ function render() {
 }
 
 // DHCPの機器にWS3からアドレスを割り当て直す(構成が変わるたびに呼ぶ)
-function refreshDhcp() {
-  window.NetLogic.applyDhcp(state.devices, state.connections);
-  // BPDU ガードで止まったポート(err-disabled)を知らせる
-  window.NetLogic.updateErrDisable(state.devices, state.connections).forEach(({ device, port }) => {
-    const full = port.name.replace(/^Fa/, 'FastEthernet').replace(/^Gi/, 'GigabitEthernet');
-    getConsole(device).lines.push(
-      `%SPANTREE-2-BLOCK_BPDUGUARD: Received BPDU on port ${full} with BPDU Guard enabled. Disabling port.`,
-      `%PM-4-ERR_DISABLE: bpduguard error detected on ${port.name}, putting ${port.name} in err-disable state`,
-    );
-    log(`⛔ ${device.name} ${port.name}: BPDU ガードが有効なポートにスイッチがつながったため err-disabled になりました(直すには原因を取り除いて shutdown → no shutdown)`);
+// err-disabled・ポートセキュリティ違反のときに IOS が出すメッセージ
+function errDisableLines({ port, reason, action, mac }) {
+  const full = fullIfName(port.name);
+  const down = `%PM-4-ERR_DISABLE: ${reason} error detected on ${port.name}, putting ${port.name} in err-disable state`;
+  if (reason === 'bpduguard') return [`%SPANTREE-2-BLOCK_BPDUGUARD: Received BPDU on port ${full} with BPDU Guard enabled. Disabling port.`, down];
+  if (action === 'protect') return [];
+  const viol = `%PORT_SECURITY-2-PSECURE_VIOLATION: Security violation occurred, caused by MAC address ${ciscoMac(mac)} on port ${full}.`;
+  return action === 'shutdown' ? [down, viol] : [viol];
+}
+
+function errDisableLog({ device, port, reason, action, mac, from, elsewhere }) {
+  const head = `⛔ ${device.name} ${port.name}: `;
+  if (reason === 'bpduguard') {
+    log(`${head}BPDU ガードが有効なポートにスイッチがつながったため err-disabled になりました(直すには原因を取り除いて shutdown → no shutdown)`);
+    return;
+  }
+  const who = `${from}(${ciscoMac(mac)})は${elsewhere ? ` ${elsewhere} に登録済みの MAC な` : '許可していない MAC な'}ので、ポートセキュリティ違反。`;
+  const what = {
+    shutdown: 'ポートを止めました(err-disabled。直すには原因を取り除いて shutdown → no shutdown)',
+    restrict: 'この機器のフレームだけ捨てます(restrict: ログと違反の数が残る)',
+    protect: 'この機器のフレームだけ捨てます(protect: 実機ではログも違反の数も残らない)',
+  }[action];
+  log(head + who + what);
+}
+
+function notifyErrDisable(list) {
+  list.forEach((t) => {
+    getConsole(t.device).lines.push(...errDisableLines(t));
+    errDisableLog(t);
   });
+}
+
+function refreshDhcp() {
+  // 止まったポート(BPDU ガード・ポートセキュリティ)を先に決めてから、DHCP でアドレスを配る
+  notifyErrDisable(window.NetLogic.updateErrDisable(state.devices, state.connections));
+  window.NetLogic.applyDhcp(state.devices, state.connections);
 }
 
 // 機器アイコンの下に出す1行
@@ -634,10 +659,15 @@ function renderDevices() {
         if (subs.length > 0) vlanInfo = ` [サブIF: ${subs.map((s) => `.${window.NetLogic.subifNum(s)} ${s.ip || ''}`).join(', ')}]`;
       }
       if (isHostDevice(device) && device.conn === 'wifi') dot.classList.add('wifi-off');
-      const linkText = port.shutdown ? '(shutdown)' : link === 'err' ? '(err-disabled)' : !connected ? '(未接続)' : link === 'up' ? '(リンク up)' : '(リンク down)';
+      const linkText = port.shutdown ? '(shutdown)' : link === 'err' ? `(err-disabled: ${window.NetLogic.errdisLabel(port.errdis)})` : !connected ? '(未接続)' : link === 'up' ? '(リンク up)' : '(リンク down)';
       let extra = '';
       if (sv && sv.ec) extra += ` [Port-channel${sv.group}: ${{ P: '束ねている', I: '束ねられていない', s: 'suspended', D: 'down' }[sv.ec]}]`;
       if (sv && sv.blk.length && link === 'up') extra += ` [STP: VLAN ${sv.blk.join(',')} でブロック中]`;
+      if (port.psec && port.psec.enabled) {
+        dot.classList.add('psec');
+        if (port.psec.blocked.length) dot.classList.add('psec-viol');
+        extra += ` [ポートセキュリティ: MAC ${port.psec.macs.length}/${port.psec.max}、違反時 ${port.psec.violation}${port.psec.blocked.length ? '、違反中' : ''}]`;
+      }
       dot.title = `${port.name}${port.ip ? ` : ${port.ip}` : ''}${vlanInfo} ${linkText}${extra}`;
       dot.addEventListener('click', (e) => {
         e.stopPropagation();
@@ -820,7 +850,7 @@ function setPortLabels(on) {
 // ポートの状態ランプ(緑 = リンク up / 赤 = down・shutdown / 灰 = 未接続)
 function portStateIcon(device, port) {
   if (port.shutdown) return '<span class="lamp down" title="shutdown 中"></span>';
-  if (port.errdis) return '<span class="lamp down" title="err-disabled(BPDU ガード)"></span>';
+  if (port.errdis) return `<span class="lamp down" title="err-disabled(${window.NetLogic.errdisLabel(port.errdis)})"></span>`;
   if (!isPortConnected(device.id, port.id)) return '<span class="lamp off" title="未接続"></span>';
   return window.NetLogic.portStatus(state.devices, state.connections, device.id, port.id) === 'up'
     ? '<span class="lamp up" title="リンク up"></span>'
@@ -897,6 +927,7 @@ function renderConfigPanel() {
     ensureMirror(device);
     html += renderVlanDatabase(device);
     html += renderSwitchports(device);
+    html += renderPortSecurity(device);
     html += renderSvis(device);
     html += renderStpSummary(device);
 
@@ -1383,6 +1414,105 @@ function bindSviEvents(device) {
 
 // OSPF の状態(設定は CLI で行う)
 // STP と EtherChannel の状態(見るだけ。設定は CLI で)
+// MAC の持ち主の名前(構成の中にいなければ空)
+function macOwnerName(mac) {
+  const N = window.NetLogic;
+  const d = state.devices.find((x) => x.mac === mac
+    || N.l3Interfaces(x).some((i) => !isHostDevice(x) && N.ifaceMac(x.id, i.portId) === mac));
+  return d ? d.name : '';
+}
+
+function renderPortSecurity(device) {
+  let html = '<h4>ポートセキュリティ</h4>';
+  html += '<p class="cfg-note">つないでよい機器を MAC アドレスで決める機能。チェックを入れたポートで有効になります。</p>';
+  html += '<div class="psec-list">';
+  device.ports.forEach((p) => {
+    const s = Object.assign(window.NetLogic.newPsec(), p.psec);
+    html += `<div class="psec-row${s.enabled ? ' on' : ''}" data-port="${p.id}">
+      <label class="psec-name"><input type="checkbox" class="psec-on"${s.enabled ? ' checked' : ''}> ${p.name}</label>`;
+    if (s.enabled) {
+      html += `<div class="psec-body">
+        <label>最大 <input type="number" class="psec-max" min="1" max="132" value="${s.max}"> 個</label>
+        <label>違反時 <select class="psec-viol-mode">${['shutdown', 'restrict', 'protect'].map((v) => `<option${v === s.violation ? ' selected' : ''}>${v}</option>`).join('')}</select></label>
+        <label><input type="checkbox" class="psec-sticky"${s.sticky ? ' checked' : ''}> 覚えた MAC を設定に残す(sticky)</label>`;
+      html += '<ul>';
+      s.macs.forEach((m) => {
+        html += `<li>${ciscoMac(m.mac)}(${escapeHtml(macOwnerName(m.mac) || '構成の中にいない機器')} / ${{ static: '手動', sticky: 'sticky', dynamic: '自動' }[m.type]})
+          <button class="psec-del" data-mac="${m.mac}" title="この MAC を消す">×</button></li>`;
+      });
+      if (!s.macs.length) html += '<li class="muted">まだ MAC を覚えていません</li>';
+      s.blocked.forEach((m) => { html += `<li class="warn">⛔ ${ciscoMac(m)}(${escapeHtml(macOwnerName(m) || '不明')})を止めています</li>`; });
+      html += `</ul><p class="cfg-note">違反 ${s.count} 回</p>`;
+      if (p.errdis) html += '<button class="psec-recover">err-disabled から戻す(shutdown → no shutdown)</button>';
+      html += '</div>';
+    }
+    html += '</div>';
+  });
+  html += '</div>';
+  return html;
+}
+
+function bindPortSecurity(device, refresh) {
+  configContentEl.querySelectorAll('.psec-row').forEach((row) => {
+    const port = device.ports.find((p) => p.id === row.dataset.port);
+    const ifCmd = `interface ${port.name}`;
+    const on = (cls, ev, fn) => row.querySelectorAll(cls).forEach((el) => el.addEventListener(ev, () => fn(el)));
+    on('.psec-on', 'change', (el) => {
+      if (el.checked && port.channel) {
+        log('⚠ EtherChannel に入れたポートでは、ポートセキュリティは使えません');
+        el.checked = false;
+        return;
+      }
+      const s = psecObj(port);
+      s.enabled = el.checked;
+      if (el.checked) {
+        const cmds = port.mode === 'access' ? ['switchport mode access'] : [];
+        port.modeSet = true;
+        iosLog(device, ifCmd, ...cmds, 'switchport port-security');
+      } else {
+        psecTurnOff(port);
+        iosLog(device, ifCmd, 'no switchport port-security');
+      }
+      refresh();
+    });
+    on('.psec-max', 'change', (el) => {
+      const v = Number(el.value);
+      const s = psecObj(port);
+      if (!Number.isInteger(v) || v < 1 || v > 132 || v < s.macs.length) {
+        log(v < s.macs.length ? `⚠ もう ${s.macs.length} 個の MAC を覚えているので、それより少なくできません` : '⚠ 最大数は 1〜132 で入力してください');
+        el.value = s.max;
+        return;
+      }
+      s.max = v;
+      iosLog(device, ifCmd, `switchport port-security maximum ${v}`);
+      refresh();
+    });
+    on('.psec-viol-mode', 'change', (el) => {
+      psecObj(port).violation = el.value;
+      iosLog(device, ifCmd, `switchport port-security violation ${el.value}`);
+      refresh();
+    });
+    on('.psec-sticky', 'change', (el) => {
+      psecSetSticky(port, el.checked);
+      iosLog(device, ifCmd, `${el.checked ? '' : 'no '}switchport port-security mac-address sticky`);
+      refresh();
+    });
+    on('.psec-del', 'click', (el) => {
+      const s = psecObj(port);
+      const m = s.macs.find((e) => e.mac === el.dataset.mac);
+      s.macs = s.macs.filter((e) => e !== m);
+      if (m && m.type !== 'dynamic') iosLog(device, ifCmd, `no switchport port-security mac-address ${m.type === 'sticky' ? 'sticky ' : ''}${ciscoMac(m.mac)}`);
+      refresh();
+    });
+    on('.psec-recover', 'click', () => {
+      delete port.errdis;
+      port.psec.count = 0;
+      iosLog(device, ifCmd, 'shutdown', 'no shutdown');
+      refresh();
+    });
+  });
+}
+
 function renderStpSummary(device) {
   const N = window.NetLogic;
   const { stp, ec } = N.stpSummary(state.devices, state.connections, device.id);
@@ -1520,6 +1650,14 @@ function validateIpField(inputEl) {
 }
 
 function bindVlanEvents(device) {
+  // 先に renderDevices で学習・違反の判定をしてから、パネルに出す
+  bindPortSecurity(device, () => {
+    renderDevices();
+    renderCables();
+    renderConfigPanel();
+    autoSave();
+  });
+
   const refresh = () => {
     renderConfigPanel();
     renderDevices();
@@ -1576,6 +1714,7 @@ function bindVlanEvents(device) {
 
     tr.querySelector('.sp-mode').addEventListener('change', (e) => {
       port.mode = e.target.value;
+      port.modeSet = true;
       iosLog(device, ifCmd, `switchport mode ${port.mode}`);
       refresh();
     });

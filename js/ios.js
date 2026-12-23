@@ -224,11 +224,19 @@ function iosShowTree(device, priv) {
   if (sw) {
     k.interfaces.k = {
       trunk: { h: 'トランクポートの一覧', run: showIfTrunk },
-      status: { h: 'ポートの接続状態とVLAN', run: showIfStatus },
+      status: { h: 'ポートの接続状態とVLAN', run: showIfStatus, k: { 'err-disabled': { h: '自動で止まったポートと理由', run: showErrDisabled } } },
     };
     k.vlan = { h: 'VLANの一覧', run: showVlanBrief, k: { brief: { h: 'VLANと所属ポートの一覧', run: showVlanBrief } } };
     k.mac = { h: 'MACアドレス', k: { 'address-table': { h: 'MACアドレステーブル', run: showMacTable } } };
     k['mac-address-table'] = { h: 'MACアドレステーブル(旧書式)', run: showMacTable };
+    k['port-security'] = {
+      h: 'ポートセキュリティの状態',
+      run: showPortSecurity,
+      k: {
+        interface: { h: 'ポートごとの詳しい状態', arg: '<インターフェース名>', run: showPortSecurityIf },
+        address: { h: '登録した MAC の一覧', run: showPortSecurityAddress },
+      },
+    };
     k.monitor = { h: 'SPAN(ポートミラーリング)', run: showMonitor, k: { session: { h: 'セッション番号', arg: '<1-66>', run: showMonitor } } };
     k['spanning-tree'] = {
       h: 'STP(スパニングツリー)の状態',
@@ -296,6 +304,18 @@ function iosExecTree(device, priv) {
       write: { h: '設定を保存する (write memory)', run: iosWrite, k: { memory: { h: 'startup-config に保存する', run: iosWrite } } },
       copy: { h: '設定をコピーする', k: { 'running-config': { h: '今動いている設定', k: { 'startup-config': { h: '保存先(起動時の設定)', run: iosCopyRunStart } } } } },
     });
+    if (device.type === 'switch') {
+      const clr = (type, h) => ({ h, run: (c) => clearPortSecurity(c, type), arg: '[interface <名前>]' });
+      k.clear = {
+        h: '表やカウンターを消す',
+        k: {
+          'port-security': {
+            h: '登録した MAC を消す',
+            k: { all: clr('all', '全部'), configured: clr('static', '手で登録した分'), dynamic: clr('dynamic', '自動で覚えた分'), sticky: clr('sticky', 'sticky の分') },
+          },
+        },
+      };
+    }
     if (device.type === 'router') {
       k.clear = {
         h: '表やカウンターを消す',
@@ -467,6 +487,23 @@ function iosInterfaceTree(device, mode) {
           },
         },
         nonegotiate: { h: 'DTPを送らない', run: ifNoop },
+        'port-security': {
+          h: 'ポートセキュリティ(つなげる MAC を決める)',
+          run: (c) => psecEnable(c, true),
+          k: {
+            maximum: { h: '許可する MAC の数', arg: '<1-132>', run: (c) => psecMaximum(c, false) },
+            'mac-address': { h: '許可する MAC', arg: '<H.H.H>', run: (c) => psecMac(c, 'static'), k: { sticky: { h: '覚えた MAC を設定に残す', arg: '[H.H.H]', run: (c) => psecMac(c, 'sticky') } } },
+            violation: {
+              h: '違反したときの動き',
+              k: {
+                protect: { h: '違反のフレームだけ捨てる(記録なし)', run: (c) => psecViolation(c, 'protect') },
+                restrict: { h: '違反のフレームだけ捨てる(ログと数を残す)', run: (c) => psecViolation(c, 'restrict') },
+                shutdown: { h: 'ポートを止める(err-disabled。既定)', run: (c) => psecViolation(c, 'shutdown') },
+              },
+            },
+            aging: { h: '時間切れで消す設定(この画面は未対応)', arg: '<time 分>', run: psecAging },
+          },
+        },
       },
     };
     k['spanning-tree'] = {
@@ -493,6 +530,15 @@ function iosInterfaceTree(device, mode) {
     k.no.k.switchport = {
       h: 'スイッチポートの設定を戻す',
       k: {
+        'port-security': {
+          h: 'ポートセキュリティをやめる',
+          run: (c) => psecEnable(c, false),
+          k: {
+            maximum: { h: '1 に戻す', arg: '[数]', run: (c) => psecMaximum(c, true) },
+            'mac-address': { h: '登録した MAC を消す', arg: '<H.H.H>', run: (c) => psecNoMac(c, 'static'), k: { sticky: { h: 'sticky をやめる / sticky の MAC を消す', arg: '[H.H.H]', run: (c) => psecNoMac(c, 'sticky') } } },
+            violation: { h: 'shutdown に戻す', arg: '[モード]', run: (c) => psecViolation(c, 'shutdown') },
+          },
+        },
         mode: { h: 'access に戻す', arg: '<access|trunk>', run: (c) => spMode(c, 'access') },
         access: { h: 'アクセスVLAN', k: { vlan: { h: 'VLAN 1 に戻す', arg: '<VLAN番号>', run: spNoAccessVlan } } },
         trunk: {
@@ -1290,7 +1336,7 @@ async function showMacTable(c) {
     'Vlan    Mac Address       Type        Ports',
     '----    -----------       --------    -----',
   ];
-  rows.forEach((r) => lines.push(`${String(r.vlan).padStart(4)}    ${ciscoMac(r.mac).padEnd(18)}${'DYNAMIC'.padEnd(12)}${r.portName}`));
+  rows.forEach((r) => lines.push(`${String(r.vlan).padStart(4)}    ${ciscoMac(r.mac).padEnd(18)}${(r.secure ? 'STATIC' : 'DYNAMIC').padEnd(12)}${r.portName}`));
   lines.push(`Total Mac Addresses for this criterion: ${rows.length}`);
   if (rows.length) lines.push('', '※ シミュレーションのため、L2でつながっている機器はすべて学習済みとして表示しています');
   await iosOut(device, ...lines);
@@ -1369,7 +1415,7 @@ function iosRunningConfig(device) {
     device.ports.forEach((p) => {
       L.push(`interface ${fullIfName(p.name)}`);
       if (p.description) L.push(` description ${p.description}`);
-      L.push(...iosSwitchportLines(p), ...iosStpPortLines(p));
+      L.push(...iosSwitchportLines(p), ...iosPsecLines(p), ...iosStpPortLines(p));
       if (p.shutdown) L.push(' shutdown');
       L.push('!');
     });
@@ -1745,14 +1791,22 @@ async function ifShutdown(c, down) {
     const before = iosStatus(device, p);
     p.shutdown = down;
     // err-disabled は shutdown → no shutdown で戻す(原因が残っていれば、またすぐ止まる)
-    if (down) delete p.errdis;
+    if (down) {
+      delete p.errdis;
+      if (p.psec) p.psec.count = 0;
+    }
     const full = fullIfName(p.name);
-    if (!down && before === 'admin' && N.updateErrDisable(state.devices, state.connections).some((t) => t.port === p)) {
-      msgs.push(`%LINK-5-CHANGED: Interface ${full}, changed state to up`,
-        `%SPANTREE-2-BLOCK_BPDUGUARD: Received BPDU on port ${full} with BPDU Guard enabled. Disabling port.`,
-        `%PM-4-ERR_DISABLE: bpduguard error detected on ${p.name}, putting ${p.name} in err-disable state`,
-        `%LINK-3-UPDOWN: Interface ${full}, changed state to down`);
-      return;
+    let viol = [];
+    if (!down && before === 'admin') {
+      const trips = N.updateErrDisable(state.devices, state.connections);
+      notifyErrDisable(trips.filter((t) => t.port !== p));
+      const mine = trips.filter((t) => t.port === p);
+      mine.forEach(errDisableLog);
+      if (p.errdis) {
+        msgs.push(`%LINK-5-CHANGED: Interface ${full}, changed state to up`, ...mine.flatMap(errDisableLines), `%LINK-3-UPDOWN: Interface ${full}, changed state to down`);
+        return;
+      }
+      viol = mine.flatMap(errDisableLines);
     }
     const after = iosStatus(device, p);
     if (down && before !== 'admin') {
@@ -1766,6 +1820,7 @@ async function ifShutdown(c, down) {
         msgs.push(`%LINK-3-UPDOWN: Interface ${full}, changed state to down`);
       }
     }
+    msgs.push(...viol);
   });
   iosApplied();
   if (msgs.length) await iosOut(device, '', ...msgs);
@@ -1881,8 +1936,10 @@ async function spUnsupported(c) {
 }
 
 async function spMode(c, mode) {
+  const reset = c.line.trim().toLowerCase().startsWith('no');
   iosCurPorts(c).forEach((p) => {
     p.mode = mode;
+    p.modeSet = !reset;
   });
   iosApplied();
 }
@@ -2747,6 +2804,11 @@ async function ifChannelGroup(c) {
   const mode = modes[0];
   const ports = iosCurPorts(c);
   const N = window.NetLogic;
+  const secured = ports.find((p) => p.psec && p.psec.enabled);
+  if (secured) {
+    await iosOut(device, `% ${fullIfName(secured.name)} はポートセキュリティが有効なので、EtherChannel に入れられません(先に no switchport port-security)`);
+    return;
+  }
   // 同じグループの中で LACP と PAgP は混ぜられない
   const others = device.ports.filter((p) => p.channel && p.channel.group === group && !ports.includes(p));
   const proto = (m) => ({ active: 'lacp', passive: 'lacp', desirable: 'pagp', auto: 'pagp', on: 'on' }[m]);
@@ -3002,8 +3064,9 @@ function iosSwitchportLines(p) {
     if (p.nativeVlan !== 1) L.push(` switchport trunk native vlan ${p.nativeVlan}`);
     if (p.allowedVlans !== 'all') L.push(` switchport trunk allowed vlan ${p.allowedVlans}`);
     L.push(' switchport mode trunk');
-  } else if (p.accessVlan !== 1) {
-    L.push(` switchport access vlan ${p.accessVlan}`, ' switchport mode access');
+  } else if (p.accessVlan !== 1 || p.modeSet) {
+    if (p.accessVlan !== 1) L.push(` switchport access vlan ${p.accessVlan}`);
+    L.push(' switchport mode access');
   }
   return L;
 }
@@ -3320,4 +3383,253 @@ function iosDhcpConfigLines(device) {
   });
   if (d.pools.length) L.push('!');
   return L;
+}
+
+// ---- ポートセキュリティ ----
+
+function psecObj(p) {
+  p.psec = Object.assign(window.NetLogic.newPsec(), p.psec);
+  return p.psec;
+}
+
+// 止めると、自動で覚えた分と違反の数は消える(手で登録した分と sticky は設定に残る)
+function psecTurnOff(p) {
+  const s = psecObj(p);
+  Object.assign(s, { enabled: false, macs: s.macs.filter((m) => m.type !== 'dynamic'), count: 0, last: null, blocked: [] });
+}
+
+// sticky を有効にすると、もう自動で覚えた MAC も sticky に変わる(やめると逆)
+function psecSetSticky(p, on) {
+  const s = psecObj(p);
+  s.sticky = on;
+  s.macs.forEach((m) => {
+    if (m.type === (on ? 'dynamic' : 'sticky')) m.type = on ? 'sticky' : 'dynamic';
+  });
+}
+
+function parseCiscoMac(text) {
+  const m = String(text || '').toLowerCase().match(/^([0-9a-f]{4})\.([0-9a-f]{4})\.([0-9a-f]{4})$/);
+  return m ? m.slice(1).join('').match(/../g).join(':') : null;
+}
+
+// Port-channel では使えないので、物理ポートだけ返す
+async function psecPorts(c) {
+  const ports = iosCurPorts(c);
+  if (c.st.po == null && !ports.some((p) => p.channel)) return ports;
+  await iosOut(c.device, '% EtherChannel(Port-channel とメンバーのポート)では、ポートセキュリティは使えません');
+  return null;
+}
+
+async function psecEnable(c, on) {
+  if (c.rest.length) return iosBad(c, 0);
+  const ports = await psecPorts(c);
+  if (!ports) return undefined;
+  const lines = [];
+  ports.forEach((p) => {
+    if (!on) {
+      psecTurnOff(p);
+      return;
+    }
+    // 実機の初期値は DTP(dynamic auto)なので、先に mode access / trunk を決めておく必要がある
+    if (p.mode === 'access' && !p.modeSet && p.accessVlan === 1) {
+      lines.push(`Command rejected: ${fullIfName(p.name)} is a dynamic port.`);
+      return;
+    }
+    psecObj(p).enabled = true;
+  });
+  if (lines.length) {
+    await iosOut(c.device, ...lines);
+    log('💡 ポートセキュリティは、先に switchport mode access でアクセスポートに決めてから有効にします');
+  }
+  iosApplied();
+  return undefined;
+}
+
+async function psecMaximum(c, reset) {
+  const n = reset ? 1 : Number(c.rest[0]);
+  if (!reset && !c.rest.length) return iosOut(c.device, '% Incomplete command.');
+  if (!Number.isInteger(n) || n < 1 || n > 132) return iosBad(c, 0);
+  if (c.rest.length > 1) return iosBad(c, 1);
+  const ports = await psecPorts(c);
+  if (!ports) return undefined;
+  const lines = [];
+  ports.forEach((p) => {
+    const s = psecObj(p);
+    if (n < s.macs.length) {
+      lines.push(`Maximum is less than number of currently secured mac-addresses. (${p.name}: ${s.macs.length})`);
+      return;
+    }
+    s.max = n;
+  });
+  if (lines.length) await iosOut(c.device, ...lines);
+  iosApplied();
+  return undefined;
+}
+
+async function psecViolation(c, mode) {
+  const ports = await psecPorts(c);
+  if (!ports) return;
+  ports.forEach((p) => { psecObj(p).violation = mode; });
+  iosApplied();
+}
+
+async function psecMac(c, type) {
+  if (type === 'static' && !c.rest.length) return iosOut(c.device, '% Incomplete command.');
+  const mac = c.rest.length ? parseCiscoMac(c.rest[0]) : null;
+  if (c.rest.length && (!mac || c.rest.length > 1)) return iosBad(c, mac ? 1 : 0);
+  const ports = await psecPorts(c);
+  if (!ports) return undefined;
+  const lines = [];
+  ports.forEach((p) => {
+    const s = psecObj(p);
+    if (type === 'sticky' && !mac) {
+      psecSetSticky(p, true);
+      return;
+    }
+    if (type === 'sticky' && !s.sticky) {
+      lines.push(`% ${p.name}: 先に switchport port-security mac-address sticky で sticky を有効にします`);
+      return;
+    }
+    const cur = s.macs.find((m) => m.mac === mac);
+    const other = window.NetLogic.psecElsewhere(c.device, p, mac);
+    if (cur) cur.type = type;
+    else if (other) lines.push(`Found duplicate mac-address ${ciscoMac(mac)}. (${other.name} に登録済み)`);
+    else if (s.macs.length >= s.max) lines.push(`Total secure mac-addresses on interface ${fullIfName(p.name)} has reached maximum limit.`);
+    else s.macs.push({ mac, vlan: p.mode === 'trunk' ? p.nativeVlan : p.accessVlan, type });
+  });
+  if (lines.length) await iosOut(c.device, ...lines);
+  iosApplied();
+  return undefined;
+}
+
+async function psecNoMac(c, type) {
+  if (type === 'static' && !c.rest.length) return iosOut(c.device, '% Incomplete command.');
+  const mac = c.rest.length ? parseCiscoMac(c.rest[0]) : null;
+  if (c.rest.length && (!mac || c.rest.length > 1)) return iosBad(c, mac ? 1 : 0);
+  const ports = await psecPorts(c);
+  if (!ports) return undefined;
+  const lines = [];
+  ports.forEach((p) => {
+    const s = psecObj(p);
+    if (!mac) {
+      psecSetSticky(p, false);
+      return;
+    }
+    const n = s.macs.length;
+    s.macs = s.macs.filter((m) => !(m.mac === mac && m.type === type));
+    if (s.macs.length === n) lines.push(`% ${p.name} に ${type === 'sticky' ? 'sticky の ' : '手で登録した '}${ciscoMac(mac)} はありません`);
+  });
+  if (lines.length) await iosOut(c.device, ...lines);
+  iosApplied();
+  return undefined;
+}
+
+async function psecAging(c) {
+  await iosOut(c.device, '※ aging(時間切れ)はこのシミュレーターでは未対応です。覚えた MAC は、リンクが落ちるか clear port-security まで残ります');
+}
+
+async function clearPortSecurity(c, type) {
+  let ports = c.device.ports;
+  if (c.rest.length) {
+    if (!'interface'.startsWith(c.rest[0].toLowerCase())) return iosBad(c, 0);
+    const r = parseIfToken(c.device, c.rest.slice(1).join(''));
+    if (!r) return iosBad(c, 1);
+    ports = [r.port];
+  }
+  ports.filter((p) => p.psec).forEach((p) => {
+    p.psec.macs = p.psec.macs.filter((m) => type !== 'all' && m.type !== type);
+  });
+  iosApplied();
+  return undefined;
+}
+
+function iosPsecLines(p) {
+  const s = p.psec;
+  if (!s) return [];
+  const L = [];
+  const pre = ' switchport port-security';
+  if (s.max !== 1) L.push(`${pre} maximum ${s.max}`);
+  if (s.violation !== 'shutdown') L.push(`${pre} violation ${s.violation}`);
+  if (s.sticky) L.push(`${pre} mac-address sticky`);
+  s.macs.filter((m) => m.type !== 'dynamic').forEach((m) => L.push(`${pre} mac-address ${m.type === 'sticky' ? 'sticky ' : ''}${ciscoMac(m.mac)}`));
+  if (s.enabled) L.push(pre);
+  return L;
+}
+
+const PSEC_MODES = { shutdown: 'Shutdown', restrict: 'Restrict', protect: 'Protect' };
+
+async function showPortSecurity(c) {
+  if (c.rest.length) return iosBad(c, 0);
+  const ports = c.device.ports.filter((p) => p.psec && p.psec.enabled);
+  const bar = '-'.repeat(75);
+  // 「1ポート1個」を除いた数
+  const extra = ports.reduce((n, p) => n + Math.max(0, p.psec.macs.length - 1), 0);
+  await iosOut(
+    c.device,
+    'Secure Port  MaxSecureAddr  CurrentAddr  SecurityViolation  Security Action',
+    '                (Count)       (Count)          (Count)',
+    bar,
+    ...ports.map((p) => `${p.name.padStart(11)}${String(p.psec.max).padStart(15)}${String(p.psec.macs.length).padStart(13)}${String(p.psec.count).padStart(19)}${PSEC_MODES[p.psec.violation].padStart(17)}`),
+    bar,
+    `Total Addresses in System (excluding one mac per port)     : ${extra}`,
+    'Max Addresses limit in System (excluding one mac per port) : 8192',
+  );
+  return undefined;
+}
+
+async function showPortSecurityIf(c) {
+  if (!c.rest.length) return iosOut(c.device, '% Incomplete command.');
+  const r = parseIfToken(c.device, c.rest.join(''));
+  if (!r) return iosBad(c, 0);
+  const p = r.port;
+  const s = Object.assign(window.NetLogic.newPsec(), p.psec);
+  const st = p.errdis === 'psecure-violation' ? 'Secure-shutdown' : s.enabled && iosStatus(c.device, p) === 'up' ? 'Secure-up' : 'Secure-down';
+  const row = (k, v) => `${k.padEnd(27)}: ${v}`;
+  const n = (t) => s.macs.filter((m) => m.type === t).length;
+  await iosOut(
+    c.device,
+    row('Port Security', s.enabled ? 'Enabled' : 'Disabled'),
+    row('Port Status', st),
+    row('Violation Mode', PSEC_MODES[s.violation]),
+    row('Aging Time', '0 mins'),
+    row('Aging Type', 'Absolute'),
+    row('SecureStatic Address Aging', 'Disabled'),
+    row('Maximum MAC Addresses', s.max),
+    row('Total MAC Addresses', s.macs.length),
+    row('Configured MAC Addresses', n('static')),
+    row('Sticky MAC Addresses', n('sticky')),
+    row('Last Source Address:Vlan', s.last ? `${ciscoMac(s.last.mac)}:${s.last.vlan}` : '0000.0000.0000:0'),
+    row('Security Violation Count', s.count),
+  );
+  return undefined;
+}
+
+async function showPortSecurityAddress(c) {
+  const lines = [
+    '               Secure Mac Address Table',
+    '-'.repeat(77),
+    'Vlan    Mac Address       Type                          Ports   Remaining Age',
+    '                                                                   (mins)',
+    '----    -----------       ----                          -----   -------------',
+  ];
+  const types = { static: 'SecureConfigured', sticky: 'SecureSticky', dynamic: 'SecureDynamic' };
+  const ports = c.device.ports.filter((p) => p.psec && p.psec.enabled);
+  ports.forEach((p) => p.psec.macs.forEach((m) => {
+    const vlan = p.mode === 'trunk' ? m.vlan : p.accessVlan;
+    lines.push(`${String(vlan).padStart(4)}    ${ciscoMac(m.mac).padEnd(18)}${types[m.type].padEnd(30)}${p.name.padEnd(8)}     -`);
+  }));
+  lines.push('-'.repeat(77));
+  lines.push(`Total Addresses in System (excluding one mac per port)     : ${ports.reduce((n, p) => n + Math.max(0, p.psec.macs.length - 1), 0)}`);
+  lines.push('Max Addresses limit in System (excluding one mac per port) : 8192');
+  await iosOut(c.device, ...lines);
+}
+
+async function showErrDisabled(c) {
+  const rows = c.device.ports.filter((p) => p.errdis && !p.shutdown);
+  await iosOut(
+    c.device,
+    '',
+    `${'Port'.padEnd(10)}${'Name'.padEnd(19)}${'Status'.padEnd(13)}Reason`,
+    ...rows.map((p) => `${p.name.padEnd(10)}${padEndW((p.description || '').slice(0, 18), 19)}${'err-disabled'.padEnd(13)}${p.errdis}`),
+  );
 }

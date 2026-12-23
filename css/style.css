@@ -1195,3 +1195,19 @@ body[data-mode="delete"] .port-dot:hover {
   .sim-body { flex-direction: column; }
   .sim-list { border-right: 0; border-bottom: 1px solid var(--border); }
 }
+
+/* ポートセキュリティ */
+.port-dot.psec { box-shadow: 0 0 0 2px #fff, 0 0 0 4px #1d4ed8; }
+.port-dot.psec-viol { background: #ef4444; border-color: #991b1b; }
+.psec-list { display: flex; flex-wrap: wrap; gap: 4px; }
+.psec-row { border: 1px solid #e5e7eb; border-radius: 6px; padding: 3px 7px; }
+.psec-row.on { flex: 1 0 100%; border-color: #1d4ed8; background: #eff6ff; }
+#config-content .psec-row label { display: flex; align-items: center; gap: 5px; margin: 0; }
+#config-content .psec-row input, #config-content .psec-row select { width: auto; margin: 0; }
+#config-content .psec-row .psec-max { width: 58px; }
+#config-content .psec-name { font-weight: 600; }
+.psec-body { display: grid; gap: 5px; padding: 5px 0 3px; font-size: 12px; }
+.psec-body ul { margin: 0; padding-left: 16px; }
+.psec-body li.warn { color: #b91c1c; }
+.psec-body li.muted { color: #6b7280; }
+.psec-body .cfg-note { margin: 0; }

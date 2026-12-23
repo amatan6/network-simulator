@@ -61,6 +61,11 @@ function simJobTitle(job) {
  * @returns 読み込んだら true(モードが OFF・流れが無いときは false)
  */
 function simStart(jobs, onDone) {
+  // ping などの通信のたびに呼ばれるので、restrict のポートの違反の数もここで増やす
+  if (window.NetLogic.countPsecTraffic(state.devices, jobs)) {
+    const d = getDevice(selectedDeviceId);
+    if (d && d.type === 'switch' && !document.getElementById('config-content').contains(document.activeElement)) renderConfigPanel();
+  }
   if (!sim.on) return false;
   simStop();
   const r = simulatePackets(state.devices, state.connections, jobs, { arp: sim.arp });

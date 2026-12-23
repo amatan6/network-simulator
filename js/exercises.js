@@ -6,6 +6,9 @@
 
 const EXERCISE_STORE = 'netsim-exercise-v1';
 
+// 交換前の PC の MAC(例として使ってよい範囲 00-00-5E-00-53-xx)
+const EX_OLD_MAC = '00:00:5e:00:53:01';
+
 const EXERCISES = [
   {
     id: 'ip-basic',
@@ -830,6 +833,86 @@ const EXERCISES = [
     ],
   },
   {
+    id: 'port-security',
+    kind: '設定',
+    level: 2,
+    title: 'ポートセキュリティ(つなげる機器を決める)',
+    goal: [
+      'SW1 の Fa0/1: PC1 だけがつなげるようにする。MAC は1つまで、覚えた MAC は設定に残す(sticky)。違反したらポートを止める(既定の shutdown)',
+      'SW1 の Fa0/2: 先にいる PC2・PC3 の2台まで許可する。違反した機器のフレームだけ捨てて、記録を残す(restrict)',
+      '使っていない Fa0/3 は <code>shutdown</code> しておく',
+      '設定したら <code>show port-security</code> で確認。PC1 → SV に ping すると、つながったままなのが分かる',
+    ],
+    build(b) {
+      const sw1 = b.sw('SW1', 800, 150);
+      const sw2 = b.sw('SW2', 860, 320);
+      b.link(b.pc('PC1', 560, 330, '192.168.1.11', '255.255.255.0'), 'NIC', sw1, 'Fa0/1');
+      b.link(sw1, 'Fa0/2', sw2, 'Fa0/8');
+      b.link(b.pc('PC2', 760, 480, '192.168.1.12', '255.255.255.0'), 'NIC', sw2, 'Fa0/1');
+      b.link(b.pc('PC3', 960, 480, '192.168.1.13', '255.255.255.0'), 'NIC', sw2, 'Fa0/2');
+      b.link(b.server('SV', 1080, 170, '192.168.1.100', '255.255.255.0', '', '80'), 'NIC', sw1, 'Fa0/8');
+    },
+    checks: [
+      { label: 'Fa0/1 でポートセキュリティが有効(最大1、違反時 shutdown)', test: (x) => x.psec('SW1', 'Fa0/1', 1, 'shutdown') },
+      { label: 'Fa0/1 が sticky で PC1 の MAC を覚えている', test: (x) => x.secureMac('SW1', 'Fa0/1', x.dev('PC1').mac, 'sticky') },
+      { label: 'Fa0/2 でポートセキュリティが有効(最大2、違反時 restrict)', test: (x) => x.psec('SW1', 'Fa0/2', 2, 'restrict') },
+      { label: 'Fa0/3 が shutdown', test: (x) => Boolean(x.port('SW1', 'Fa0/3').shutdown) },
+      { label: 'PC1・PC2・PC3 → SV に ping が通る', test: (x) => ['PC1', 'PC2', 'PC3'].every((n) => x.ping(n, 'SV')) },
+    ],
+    hints: [
+      '先に <code>switchport mode access</code>。これが無いと <code>Command rejected: ... is a dynamic port.</code> と断られます(実機の初期値は DTP の dynamic auto)',
+      '最大数・違反時の動き・sticky を先に決めて、最後に <code>switchport port-security</code> で有効にします。逆の順だと、Fa0/2 は有効にした瞬間に2台目が違反になって止まります',
+      '止まってしまったら <code>shutdown</code> → <code>no shutdown</code> で戻します',
+    ],
+    answer: [
+      { dev: 'SW1', cli: [
+        'enable', 'configure terminal',
+        'interface f0/1', 'switchport mode access', 'switchport port-security mac-address sticky', 'switchport port-security',
+        'interface f0/2', 'switchport mode access', 'switchport port-security maximum 2', 'switchport port-security violation restrict', 'switchport port-security',
+        'interface f0/3', 'shutdown',
+        'end', 'show port-security',
+      ] },
+    ],
+  },
+  {
+    id: 'trouble-port-security',
+    kind: '故障',
+    level: 2,
+    title: '故障した PC を交換したら、つながらない',
+    goal: [
+      'PC1 が故障したので、同じ IP アドレスを付けた新しい PC1 に交換した。でも SV と通信できない',
+      'SW1 の Fa0/1 はポートセキュリティを使っている。<b>ポートセキュリティは有効なまま</b>、新しい PC1 を使えるようにする',
+      'ヒントになるコマンド: <code>show interfaces status</code>、<code>show port-security interface f0/1</code>、<code>show running-config</code>',
+    ],
+    build(b) {
+      const sw1 = b.sw('SW1', 800, 180);
+      Object.assign(b.port(sw1, 'Fa0/1'), {
+        modeSet: true,
+        psec: Object.assign(window.NetLogic.newPsec(), { enabled: true, sticky: true, macs: [{ mac: EX_OLD_MAC, vlan: 1, type: 'sticky' }] }),
+      });
+      b.link(b.pc('PC1', 620, 400, '192.168.1.11', '255.255.255.0'), 'NIC', sw1, 'Fa0/1');
+      b.link(b.pc('PC2', 800, 400, '192.168.1.12', '255.255.255.0'), 'NIC', sw1, 'Fa0/2');
+      b.link(b.server('SV', 980, 400, '192.168.1.100', '255.255.255.0', '', '80'), 'NIC', sw1, 'Fa0/8');
+    },
+    checks: [
+      { label: 'PC1 → SV に ping が通る', test: (x) => x.ping('PC1', 'SV') },
+      { label: 'Fa0/1 のポートセキュリティは有効なまま(最大1、違反時 shutdown)', test: (x) => x.psec('SW1', 'Fa0/1', 1, 'shutdown') },
+      { fault: true, label: 'Fa0/1 に前の PC の MAC(sticky)が残っていた', test: (x) => !(x.port('SW1', 'Fa0/1').psec || { macs: [] }).macs.some((m) => m.mac === EX_OLD_MAC) },
+      { fault: true, label: 'err-disabled から戻していなかった(shutdown → no shutdown)', test: (x) => !x.port('SW1', 'Fa0/1').errdis && !x.port('SW1', 'Fa0/1').shutdown },
+    ],
+    hints: [
+      'SW1 で <code>show interfaces status</code>。Fa0/1 が err-disabled になっています。<code>show port-security interface f0/1</code> の Port Status も Secure-shutdown のはず',
+      '<code>show running-config</code> の Fa0/1 に <code>mac-address sticky 0000.5e00.5301</code>。これは前の PC の MAC で、PC1 の今の MAC(設定パネルに出ている)と違います',
+      '<code>interface f0/1</code> → <code>no switchport port-security mac-address sticky 0000.5e00.5301</code> で古い MAC を消してから、<code>shutdown</code> → <code>no shutdown</code>。先に戻しても、古い MAC が残っているとまた止まります',
+    ],
+    answer: [
+      { dev: 'SW1', cli: [
+        'enable', 'configure terminal', 'interface f0/1', 'no switchport port-security mac-address sticky 0000.5e00.5301',
+        'shutdown', 'no shutdown', 'end', 'show port-security interface f0/1',
+      ] },
+    ],
+  },
+  {
     id: 'ws3-firewall',
     kind: '業務',
     level: 2,
@@ -1071,6 +1154,11 @@ function exContext(ids) {
     vlanName: (sw, id) => ((dev(sw).vlans.find((v) => v.id === id) || {}).name || ''),
     access: (sw, pname, vlan) => port(sw, pname).mode === 'access' && port(sw, pname).accessVlan === vlan,
     trunk: (sw, pname) => port(sw, pname).mode === 'trunk',
+    psec(sw, pname, max, violation) {
+      const s = port(sw, pname).psec;
+      return Boolean(s && s.enabled && s.max === max && s.violation === violation);
+    },
+    secureMac: (sw, pname, mac, type) => ((port(sw, pname).psec || {}).macs || []).some((m) => m.mac === mac && m.type === type),
     allowed(sw, pname) {
       const s = N.parseVlanList(port(sw, pname).allowedVlans);
       return s === 'all' || !s ? String(s) : [...s].sort((p, q) => p - q).join(',');
