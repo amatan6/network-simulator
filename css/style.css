@@ -1311,3 +1311,8 @@ body[data-mode="delete"] .port-dot:hover {
 .file-card summary { display: flex; align-items: center; gap: 6px; padding: 6px 8px; cursor: pointer; }
 .file-card summary span { flex: 1; color: #6b7280; }
 .file-card pre { max-height: 260px; margin: 0; padding: 8px; overflow: auto; border-top: 1px solid #d1d5db; background: #111827; color: #e5e7eb; font-size: 11px; line-height: 1.5; }
+
+/* CDP / LLDP */
+.disc-table { width: 100%; font-size: 12px; }
+.disc-table td span { color: #6b7280; font-size: 11px; }
+.disc-table .disc-none { color: #b91c1c; cursor: help; }

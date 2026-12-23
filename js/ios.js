@@ -249,7 +249,6 @@ function iosShowTree(device, priv) {
   const k = {
     ip: { h: 'IPの情報', k: { interface: { h: 'インターフェースのIP', k: { brief: { h: 'IPと状態の一覧', run: showIpIntBrief } } } } },
     interfaces: { h: 'インターフェースの詳しい状態', arg: '<インターフェース名>', run: showInterfaces },
-    cdp: { h: 'CDP(隣のCisco機器)の情報', k: { neighbors: { h: '直接つながっているCisco機器', run: showCdpNeighbors } } },
     version: { h: '機種とソフトウェアのバージョン', run: showVersion },
     history: { h: '入力したコマンドの履歴', run: showHistory },
   };
@@ -334,6 +333,7 @@ function iosShowTree(device, priv) {
   iosLoginShowKeys(k, device, priv); // js/login-ui.js
   iosSnmpShowKeys(k); // js/snmp-ui.js
   iosQosShowKeys(k, device); // js/qos-ui.js
+  iosDiscShowKeys(k); // js/lldp-ui.js
   if (priv) {
     k['running-config'] = { h: '今動いている設定', run: showRunningConfig };
     k['startup-config'] = { h: '保存済みの設定(起動時に読み込む)', run: showStartupConfig };
@@ -544,6 +544,7 @@ function iosConfigTree(device) {
   iosSnmpConfigKeys(k); // js/snmp-ui.js
   iosQosConfigKeys(k, device); // js/qos-ui.js
   iosBackupConfigKeys(k); // js/backup-ui.js
+  iosDiscConfigKeys(k); // js/lldp-ui.js
   return { k };
 }
 
@@ -807,6 +808,7 @@ function iosInterfaceTree(device, mode) {
     iosIpsgIfKeys(k, l3 ? (n) => iosPortKindGuard(n, false) : null); // js/ipsg-ui.js
   }
   iosQosIfKeys(k, device, mode); // js/qos-ui.js
+  iosDiscIfKeys(k); // js/lldp-ui.js
   return { k };
 }
 
@@ -1443,24 +1445,6 @@ async function showArp(c) {
   await iosOut(device, ...lines);
 }
 
-async function showCdpNeighbors(c) {
-  const { device } = c;
-  const list = window.NetLogic.cdpNeighbors(state.devices, state.connections, device.id);
-  const lines = [
-    'Capability Codes: R - Router, T - Trans Bridge, B - Source Route Bridge',
-    '                  S - Switch, H - Host, I - IGMP, r - Repeater, P - Phone',
-    '',
-    'Device ID        Local Intrfce     Holdtme    Capability  Platform  Port ID',
-  ];
-  list.forEach((n) => {
-    const cap = { router: 'R', l3switch: 'R S I', ap: 'T', wlc: 'H' }[n.type] || 'S I';
-    const plat = { router: 'ISR4331', l3switch: 'WS-C3560', ap: 'AIR-AP', wlc: 'AIR-CT' }[n.type] || 'WS-C2960';
-    lines.push(`${padEndW(n.name, 17)}${padEndW(cdpIfName(n.localPort), 18)}${padEndW('150', 11)}${cap.padStart(10)}   ${padEndW(plat, 10)}${cdpIfName(n.peerPort)}`);
-  });
-  lines.push('', `Total cdp entries displayed : ${list.length}`);
-  await iosOut(device, ...lines);
-}
-
 async function showVersion(c) {
   const { device } = c;
   const router = device.type === 'router';
@@ -1706,6 +1690,7 @@ function iosRunningConfig(device) {
   if (device.type === 'switch') L.push(...iosDot1xGlobalLines(device), ...iosSnoopGlobalLines(device), ...iosIpsgGlobalLines(device), ...iosDaiGlobalLines(device));
   if (l3 && device.ipRouting) L.push('ip routing', '!');
   L.push(...iosBackupLines(device)); // js/backup-ui.js
+  L.push(...iosDiscGlobalLines(device)); // js/lldp-ui.js
   L.push(...iosQosGlobalLines(device)); // js/qos-ui.js
   if (device.type === 'router' || l3) L.push(...iosDhcpConfigLines(device));
   if (device.type === 'router' && device.v6.routing) L.push('ipv6 unicast-routing', '!');
@@ -1716,7 +1701,7 @@ function iosRunningConfig(device) {
       L.push(N.isValidIp(p.ip) && N.isValidIp(p.mask) ? ` ip address ${p.ip} ${p.mask}` : ' no ip address');
       L.push(...iosIfAclNatLines(p));
       if (p.shutdown) L.push(' shutdown');
-      L.push(' duplex auto', ` speed ${p.speed || 'auto'}`, ...iosV6IfLines(p), ...iosQosPortLines(p), '!');
+      L.push(' duplex auto', ` speed ${p.speed || 'auto'}`, ...iosV6IfLines(p), ...iosQosPortLines(p), ...iosDiscPortLines(p), '!');
       device.subinterfaces.filter((s) => s.parentPort === p.id)
         .sort((a, b) => N.subifNum(a) - N.subifNum(b))
         .forEach((s) => {
@@ -1750,7 +1735,7 @@ function iosRunningConfig(device) {
       else if (p.routed) L.push(' no switchport', N.isValidIp(p.ip) && N.isValidIp(p.mask) ? ` ip address ${p.ip} ${p.mask}` : ' no ip address', ...iosIfAclNatLines(p));
       else L.push(...iosSwitchportLines(p), ...iosPsecLines(p), ...iosDot1xPortLines(p), ...iosStpPortLines(p), ...iosSnoopPortLines(p), ...iosIpsgPortLines(p), ...iosDaiPortLines(p));
       if (p.speed) L.push(` speed ${p.speed}`);
-      L.push(...iosQosPortLines(p));
+      L.push(...iosQosPortLines(p), ...iosDiscPortLines(p));
       if (p.shutdown) L.push(' shutdown');
       L.push('!');
     });

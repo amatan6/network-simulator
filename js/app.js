@@ -1146,6 +1146,7 @@ function renderConfigPanel() {
     html += renderTimelog(device); // js/timelog-ui.js
     html += renderSnmp(device); // js/snmp-ui.js
     html += renderQos(device); // js/qos-ui.js
+    html += renderDisc(device); // js/lldp-ui.js
     html += renderBackup(device); // js/backup-ui.js
     html += renderLogin(device); // js/login-ui.js
     html += renderConsole(device);
@@ -1173,6 +1174,7 @@ function renderConfigPanel() {
     html += renderTimelog(device); // js/timelog-ui.js
     html += renderSnmp(device); // js/snmp-ui.js
     html += renderQos(device); // js/qos-ui.js
+    html += renderDisc(device); // js/lldp-ui.js
     html += renderBackup(device); // js/backup-ui.js
     html += renderLogin(device); // js/login-ui.js
     html += renderStpSummary(device);
@@ -1341,6 +1343,7 @@ function renderHostConfig(device) {
   html += renderSnmpServer(device); // js/snmp-ui.js
   html += renderFileServer(device); // js/backup-ui.js
   html += renderTraffic(device); // js/qos-ui.js
+  html += renderHostDisc(device); // js/lldp-ui.js
   html += renderArpSpoof(device); // js/arp-ui.js
   html += renderConsole(device);
   return html;
@@ -1983,6 +1986,7 @@ function bindVlanEvents(device) {
   bindSnmp(device, redraw); // js/snmp-ui.js
   bindQos(device, () => { redraw(); renderCables(); }); // js/qos-ui.js
   bindBackup(device, redraw); // js/backup-ui.js
+  bindDisc(device, redraw); // js/lldp-ui.js
   bindLogin(device, redraw); // js/login-ui.js
 
   const refresh = () => {
@@ -2185,6 +2189,7 @@ function bindConfigEvents(device) {
     bindSnmpServer(device); // js/snmp-ui.js
     bindTraffic(device); // js/qos-ui.js
     bindFileServer(device); // js/backup-ui.js
+    bindDiscSend(device); // js/lldp-ui.js
     bindConsole(device);
   } else if (window.NetLogic.isAirDevice(device)) {
     bindAirEvents(device);
@@ -2198,6 +2203,7 @@ function bindConfigEvents(device) {
     bindSnmp(device, () => afterConfigChange(true)); // js/snmp-ui.js
     bindQos(device, () => afterConfigChange(true)); // js/qos-ui.js
     bindBackup(device, () => afterConfigChange(true)); // js/backup-ui.js
+    bindDisc(device, () => afterConfigChange(true)); // js/lldp-ui.js
     bindLogin(device, () => afterConfigChange(true)); // js/login-ui.js
     configContentEl.querySelectorAll('.cfg-port-shut').forEach((cb) => {
       cb.addEventListener('change', () => {

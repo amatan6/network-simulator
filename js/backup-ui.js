@@ -68,7 +68,7 @@ async function mergeConfig(device, lines, from) {
 
 function factoryReset(device) {
   const keep = {
-    id: device.id, type: device.type, ...(device.layer3 ? { layer3: true } : {}), name: device.type === 'router' ? 'Router' : 'Switch', x: device.x, y: device.y,
+    id: device.id, type: device.type, ...(device.layer3 ? { layer3: true } : {}), ...(device.maker ? { maker: device.maker } : {}), name: device.type === 'router' ? 'Router' : 'Switch', x: device.x, y: device.y,
     ports: device.ports.map(({ id, name }) => ({ id, name, ip: '', mask: '' })), gateway: '',
     ios: { startup: device.ios.startup },
     ...(device.type === 'switch' && !device.ios.vlanDatGone ? { vlans: device.vlans } : {}), // VLAN は vlan.dat にあるので、erase しても残る

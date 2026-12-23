@@ -4,7 +4,7 @@
  * app.js / console.js / ios.js からは simStart(jobs) を呼ぶ(モードが OFF なら何もしない)
  */
 
-const SIM_COLORS = { ARP: '#0891b2', ICMP: '#7c3aed', TCP: '#2563eb', DNS: '#be185d', DHCP: '#15803d', NDP: '#0891b2', ICMPv6: '#7c3aed', EAPOL: '#b45309', RADIUS: '#9333ea', NTP: '#0f766e', SYSLOG: '#a16207', SNMP: '#4d7c0f', RTP: '#c026d3', TFTP: '#0369a1', FTP: '#c2410c', SSH: '#15803d', TELNET: '#b91c1c' };
+const SIM_COLORS = { ARP: '#0891b2', ICMP: '#7c3aed', TCP: '#2563eb', DNS: '#be185d', DHCP: '#15803d', NDP: '#0891b2', ICMPv6: '#7c3aed', EAPOL: '#b45309', RADIUS: '#9333ea', NTP: '#0f766e', SYSLOG: '#a16207', SNMP: '#4d7c0f', RTP: '#c026d3', TFTP: '#0369a1', CDP: '#0f766e', LLDP: '#7e22ce', FTP: '#c2410c', SSH: '#15803d', TELNET: '#b91c1c' };
 const SIM_SPEEDS = { slow: 1800, normal: 1000, fast: 450 };
 
 const sim = {
@@ -58,6 +58,7 @@ function simJobTitle(job) {
     ntp: () => `${from.name} が ${to} に時刻を聞く(NTP)`,
     syslog: () => `${from.name} が ${to} にログを送る(Syslog)`,
     flow: () => `${from.name} → ${to} の通信(QoS)`,
+    disc: () => `${from.name} が隣の機器に自己紹介する(${job.proto.toUpperCase()})`,
     copy: () => `${from.name} ${job.op === 'put' ? '→' : '←'} ${to} 設定ファイルの${job.op === 'put' ? '保存' : '読み出し'}(${job.proto.toUpperCase()})`,
     snmp: () => (job.op === 'trap' ? `${from.name} が ${to} に知らせる(SNMP トラップ)` : `${from.name} が ${to} の状態を聞く(SNMP)`),
     slaac: () => `${from.name} が IPv6 アドレスを自動設定(SLAAC)`,
@@ -228,7 +229,7 @@ function simRenderDetail() {
     const rows = [['中身', `${n.type}(802.11 フレームのまま包んである)`], ['送信元 MAC', mac(n.frame.src, n.frame.srcName)], ['宛先 MAC', mac(n.frame.dst, n.frame.dstName)]];
     if (n.ip) rows.push(['送信元 IP', n.ip.src], ['宛先 IP', n.ip.dst], ['TTL', n.ip.ttl]);
     html += sec('包まれている端末のパケット', rows) + sec('CAPWAP(AP と WLC の間のトンネル)', e.l4);
-  } else if (e.l4.length) html += sec(e.type === 'ARP' ? 'ARP の中身' : e.type === 'NDP' ? 'NDP(ICMPv6)の中身' : e.type.startsWith('ICMP') ? e.type : 'トランスポート層から上(L4〜L7)', e.l4.map(([k, v]) => [k, v]));
+  } else if (e.l4.length) html += sec(e.type === 'ARP' ? 'ARP の中身' : e.type === 'NDP' ? 'NDP(ICMPv6)の中身' : e.type.startsWith('ICMP') ? e.type : ['CDP', 'LLDP', 'EAPOL'].includes(e.type) ? `${e.type} の中身` : 'トランスポート層から上(L4〜L7)', e.l4.map(([k, v]) => [k, v]));
   if (e.ip) {
     const pi = p && p.ip;
     const v = e.ip.v6 ? 'IPv6' : 'IP';

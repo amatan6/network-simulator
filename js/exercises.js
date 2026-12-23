@@ -1793,6 +1793,77 @@ const EXERCISES = [
     ],
   },
   {
+    id: 'lldp-map',
+    kind: '設定',
+    level: 2,
+    title: 'メーカーの違う隣の機器を見つけて、外には自分を教えない(CDP / LLDP)',
+    goal: [
+      'SW1 には、R1(Cisco)、SW2(<b>他社製</b>)、PC1 がつながっている。R1 の <code>Gi0/1</code> の先は、よその会社(ISP)のルーター',
+      '<b>見つける</b>: 他社製の SW2 は CDP(Cisco 専用)では見えない。SW1 と R1 で LLDP を動かして、SW1 の <code>show lldp neighbors</code> に R1 と SW2 の両方が出るようにする',
+      '<b>書いておく</b>: LLDP で分かった SW2 の管理用の IP を、SW1 の SW2 につながるポートの <code>description</code> に書く(IP だけ)',
+      '<b>外に教えない</b>: 名前・機種・IP は、攻撃のヒントになる。R1 の ISP 側 <code>Gi0/1</code> では、CDP も LLDP の送信・受信も止める',
+      '<b>利用者にも教えない</b>: SW1 の PC1 のポート <code>Fa0/1</code> では、CDP と LLDP の送信を止める',
+    ],
+    build(b) {
+      b.discTopo();
+    },
+    checks: [
+      { label: 'SW1 の show lldp neighbors に、R1 と SW2 が出る', test: (x) => x.seen('SW1', 'lldp', ['R1', 'SW2']) },
+      { label: 'SW1 と R1 は、CDP でもお互いが見える', test: (x) => x.seen('SW1', 'cdp', ['R1']) && x.seen('R1', 'cdp', ['SW1']) },
+      { label: 'SW1 の Fa0/5 の description に、SW2 の管理用の IP(192.168.1.3)が書いてある', test: (x) => (x.port('SW1', 'Fa0/5').description || '').trim() === '192.168.1.3' },
+      { label: 'R1 の Gi0/1 では、CDP も LLDP も送らず、受け取らない(R1 の IP アドレスとポートはそのまま)', test: (x) => { const p = x.port('R1', 'Gi0/1'); return Boolean(p.cdpOff && p.lldpNoTx && p.lldpNoRx) && !p.shutdown && p.ip === '203.0.113.2'; } },
+      { label: 'SW1 の Fa0/1 では、CDP と LLDP を送らない', test: (x) => { const p = x.port('SW1', 'Fa0/1'); return Boolean(p.cdpOff && p.lldpNoTx) && !p.shutdown; } },
+    ],
+    hints: [
+      'まず SW1 で <code>show cdp neighbors</code>。R1 は出ますが、SW2 は出ません。<code>show lldp neighbors</code> は <code>% LLDP is not enabled</code> です',
+      'LLDP は、最初は止まっています。SW1 と R1 の設定モードで <code>lldp run</code>(両方に要ります)',
+      '<code>show lldp neighbors detail</code> の <code>Management Addresses</code> が、相手の管理用の IP。<code>Local Intf</code> が、自分のどのポートの先かです',
+      'ポートごとに止めるには、CDP は <code>no cdp enable</code>、LLDP は <code>no lldp transmit</code>(送らない)と <code>no lldp receive</code>(聞かない)',
+    ],
+    answer: [
+      { dev: 'R1', cli: ['enable', 'show cdp neighbors', 'configure terminal', 'lldp run', 'interface g0/1', 'no cdp enable', 'no lldp transmit', 'no lldp receive', 'end', 'show cdp neighbors', 'show lldp interface g0/1'] },
+      { dev: 'SW1', cli: ['enable', 'show cdp neighbors', 'configure terminal', 'lldp run', 'do show lldp neighbors', 'do show lldp neighbors detail', 'interface f0/5', 'description 192.168.1.3', 'interface f0/1', 'no cdp enable', 'no lldp transmit', 'end', 'show lldp neighbors'] },
+    ],
+  },
+  {
+    id: 'trouble-lldp',
+    kind: '故障',
+    level: 2,
+    title: 'つながっているのに、隣の機器の一覧に出てこない',
+    goal: [
+      '配線図を作るため、SW1 で隣の機器を調べた。ところが <code>show lldp neighbors</code> には<b>1台も出ず</b>、<code>show cdp neighbors</code> にも<b>1台も出ない</b>。PC1 から R1 や SW2 への ping は通る',
+      'SW1 の LLDP に R1 と SW2(他社製)の両方、SW1 の CDP に R1 が出るようにする',
+      '原因は <b>3つ</b>(SW1 に2つ、R1 に1つ)。R1 の ISP 側 <code>Gi0/1</code> は、CDP も LLDP も止めたままにする',
+      'ヒントになるコマンド: <code>show lldp</code>、<code>show lldp interface</code>、<code>show cdp interface</code>、<code>show running-config</code>',
+    ],
+    build(b) {
+      const { sw, r1 } = b.discTopo();
+      sw.disc.lldp = true;
+      b.port(sw, 'Fa0/5').lldpNoRx = true;
+      b.port(sw, 'Fa0/8').cdpOff = true;
+      Object.assign(b.port(sw, 'Fa0/1'), { cdpOff: true, lldpNoTx: true });
+      Object.assign(b.port(r1, 'Gi0/1'), { cdpOff: true, lldpNoTx: true, lldpNoRx: true });
+    },
+    checks: [
+      { label: 'SW1 の show lldp neighbors に、R1 と SW2 が出る', test: (x) => x.seen('SW1', 'lldp', ['R1', 'SW2']) },
+      { label: 'SW1 の show cdp neighbors に、R1 が出る', test: (x) => x.seen('SW1', 'cdp', ['R1']) },
+      { label: 'R1 の Gi0/1 では、CDP も LLDP も止めたまま', test: (x) => { const p = x.port('R1', 'Gi0/1'); return Boolean(p.cdpOff && p.lldpNoTx && p.lldpNoRx); } },
+      { fault: true, label: 'R1 に lldp run が無かった(LLDP は、最初は止まっている)', test: (x) => x.dev('R1').disc.lldp },
+      { fault: true, label: 'SW1 の Fa0/5 に no lldp receive が入っていて、SW2 の話を聞いていなかった', test: (x) => !x.port('SW1', 'Fa0/5').lldpNoRx },
+      { fault: true, label: 'SW1 の Fa0/8 に no cdp enable が入っていて、R1 と CDP で話していなかった', test: (x) => !x.port('SW1', 'Fa0/8').cdpOff },
+    ],
+    hints: [
+      'LLDP は「相手が送る」と「自分が聞く」の両方がそろって、はじめて一覧に出ます。1台ずつ、R1 と SW1 の両方で見ます',
+      'R1 の <code>show lldp</code> は <code>% LLDP is not enabled</code>。では SW2 は? SW2(他社製)は、最初から LLDP を送っています。SW1 の <code>show lldp interface f0/5</code> の <code>Rx</code> は?',
+      'CDP は、<code>show cdp interface</code> に出てこないポートがあれば、そこだけ止まっています(<code>no cdp enable</code>)',
+    ],
+    answer: [
+      { dev: 'SW1', cli: ['enable', 'show lldp neighbors', 'show lldp interface f0/5', 'show cdp interface', 'configure terminal', 'interface f0/5', 'lldp receive', 'interface f0/8', 'cdp enable', 'end'] },
+      { dev: 'R1', cli: ['enable', 'show lldp', 'configure terminal', 'lldp run', 'end'] },
+      { dev: 'SW1', cli: ['show lldp neighbors', 'show cdp neighbors'] },
+    ],
+  },
+  {
     id: 'config-backup',
     kind: '設定',
     level: 2,
@@ -2392,6 +2463,25 @@ function exBuilder(ids) {
       b.link(sv, 'NIC', r1, 'Gi0/1');
       return { sw, r1, sv };
     },
+    // PC1 ─ SW1 ─ R1 ─ ISP(よその会社)、SW1 ─ SW2(他社製)
+    discTopo() {
+      const r1 = b.router('R1', 540, 120);
+      const isp = b.router('ISP', 800, 120);
+      const sw = b.sw('SW1', 540, 280);
+      const sw2 = b.sw('SW2', 800, 330);
+      b.ip(r1, 'Gi0/0', '192.168.1.1', '255.255.255.0');
+      b.ip(r1, 'Gi0/1', '203.0.113.2', '255.255.255.252');
+      b.ip(isp, 'Gi0/1', '203.0.113.1', '255.255.255.252');
+      b.mgmt(sw, '192.168.1.2');
+      b.mgmt(sw2, '192.168.1.3');
+      sw2.maker = 'other';
+      Object.assign(sw2.disc, { cdp: false, lldp: true });
+      b.link(sw, 'Fa0/8', r1, 'Gi0/0');
+      b.link(r1, 'Gi0/1', isp, 'Gi0/1');
+      b.link(b.pc('PC1', 460, 430, '192.168.1.10', '255.255.255.0', '192.168.1.1'), 'NIC', sw, 'Fa0/1');
+      b.link(sw, 'Fa0/5', sw2, 'Fa0/2');
+      return { r1, isp, sw, sw2 };
+    },
     // PC1 ─ SW1 ─ R1 ─ SV(TFTP / FTP)、SW1 ═ SW2 ─ PC2
     backupTopo() {
       const r1 = b.router('R1', 540, 120);
@@ -2696,6 +2786,8 @@ function exContext(ids) {
       const l = dev(name).logging;
       return l.on && l.trap !== null && l.hosts.includes(ip) && N.syslogProbe(...all(), dev(name), ip).ok;
     },
+    // CDP / LLDP: 一覧に、この機器が全部出るか
+    seen: (name, proto, list) => { const s = N.discNeighbors(...all(), dev(name).id, proto).map((n) => n.name); return list.every((n) => s.includes(n)); },
     // 設定のバックアップ: ファイルにこの行が全部あるか / 今つなげるか
     fileHas: (name, file, lines) => { const f = N.fileOf(dev(name), file); return Boolean(f) && lines.every((l) => f.lines.includes(l)); },
     fileAsk: (name, proto, ip) => N.fileAsk(...all(), dev(name), { proto, ip, op: 'put', name: 'x', ...dev(name).ftpc }),

@@ -188,6 +188,7 @@ function normalizeDevice(device) {
   normalizeSnmp(device); // js/snmp.js
   normalizeQos(device); // js/qos.js
   normalizeBackup(device); // js/backup.js
+  normalizeDisc(device); // js/lldp.js
   normalizeV6(device); // js/ipv6.js
   if (device.type === 'ws3') {
     const d = defaultWs3();
@@ -3788,27 +3789,6 @@ function routerArp(devices, connections, routerId) {
   return list;
 }
 
-/**
- * CDPの隣接機器(show cdp neighbors 用): ケーブルで直接つながっているルーター/スイッチ
- * @returns [{ name, type, localPort, peerPort }]
- */
-function cdpNeighbors(devices, connections, deviceId) {
-  const list = [];
-  connections.forEach((c) => {
-    [[c.fromDevice, c.fromPort, c.toDevice, c.toPort], [c.toDevice, c.toPort, c.fromDevice, c.fromPort]].forEach(([a, ap, b, bp]) => {
-      if (a !== deviceId) return;
-      const me = findDevice(devices, a);
-      const peer = findDevice(devices, b);
-      if (!me || !peer || !(peer.type === 'router' || peer.type === 'switch' || isAirDevice(peer))) return;
-      const myPort = me.ports.find((p) => p.id === ap);
-      const peerPort = peer.ports.find((p) => p.id === bp);
-      if (!myPort || !peerPort || myPort.shutdown || peerPort.shutdown) return;
-      list.push({ name: peer.name, type: isL3Switch(peer) ? 'l3switch' : peer.type, localPort: myPort.name, peerPort: peerPort.name });
-    });
-  });
-  return list;
-}
-
 // グローバル公開 (type="module" を使わないため)
 window.NetLogic = {
   aclTypeOfNumber,
@@ -3858,7 +3838,6 @@ window.NetLogic = {
   routerPing,
   macTable,
   routerArp,
-  cdpNeighbors,
   l3Interfaces,
   subifNum,
   maskLength,
