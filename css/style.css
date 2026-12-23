@@ -1211,3 +1211,11 @@ body[data-mode="delete"] .port-dot:hover {
 .psec-body li.warn { color: #b91c1c; }
 .psec-body li.muted { color: #6b7280; }
 .psec-body .cfg-note { margin: 0; }
+
+/* HSRP */
+.hsrp-badge { background: #6b7280; white-space: nowrap; left: 58px; right: auto; }
+.hsrp-badge.active { background: #15803d; }
+.hsrp-badge.standby { background: #b45309; }
+.hsrp-badge.mixed { background: #1d4ed8; }
+.hsrp-active { color: #15803d; }
+.hsrp-standby { color: #b45309; }

@@ -9,7 +9,7 @@
  */
 
 const IOS_QUICK = {
-  router: ['enable', 'configure terminal', 'show ip interface brief', 'show ip route', 'show ip ospf neighbor', 'show access-lists', 'show ip nat translations', 'show ip dhcp binding', 'show running-config', 'end'],
+  router: ['enable', 'configure terminal', 'show ip interface brief', 'show ip route', 'show ip ospf neighbor', 'show access-lists', 'show ip nat translations', 'show ip dhcp binding', 'show standby brief', 'show running-config', 'end'],
   switch: ['enable', 'configure terminal', 'show vlan brief', 'show interfaces trunk', 'show spanning-tree', 'show etherchannel summary', 'show mac address-table', 'show running-config', 'end'],
 };
 
@@ -250,6 +250,7 @@ function iosShowTree(device, priv) {
     };
   } else {
     k.ip.k.route = { h: 'ルーティングテーブル', run: showIpRoute };
+    k.standby = { h: 'HSRP の状態', arg: '[インターフェース名]', run: showStandby, k: { brief: { h: '一覧', run: showStandbyBrief } } };
     k.ip.k.ospf = {
       h: 'OSPFの情報',
       run: showIpOspf,
@@ -568,6 +569,18 @@ function iosInterfaceTree(device, mode) {
         nat: { h: 'NAT の内側/外側をやめる', k: { inside: { h: '内側をやめる', run: (c) => ifNat(c, '') }, outside: { h: '外側をやめる', run: (c) => ifNat(c, '') } } },
         'helper-address': { h: 'DHCP リレーをやめる', arg: '[IPアドレス]', run: ifNoHelper },
       },
+    };
+    k.standby = {
+      h: 'HSRP(ゲートウェイの二重化)',
+      arg: '<グループ番号> ip <仮想IP> | priority <0-255> | preempt | track <IF> [減らす値]',
+      run: (c) => ifStandby(c, false),
+      k: { version: { h: 'HSRP のバージョン', arg: '<1|2>', run: ifStandbyVersion } },
+    };
+    k.no.k.standby = {
+      h: 'HSRP の設定を消す',
+      arg: '<グループ番号> [ip | priority | preempt | track <IF>]',
+      run: (c) => ifStandby(c, true),
+      k: { version: { h: 'バージョン 1 に戻す', run: ifNoStandbyVersion } },
     };
     if (mode === 'subif') {
       k.encapsulation = { h: 'カプセル化', k: { dot1Q: { h: 'IEEE 802.1Q(VLANタグ)', arg: '<VLAN番号>', run: ifEncapsulation } } };
@@ -2711,6 +2724,7 @@ function iosIfAclNatLines(cfg) {
   if (cfg.aclIn) L.push(` ip access-group ${cfg.aclIn} in`);
   if (cfg.aclOut) L.push(` ip access-group ${cfg.aclOut} out`);
   if (cfg.nat) L.push(` ip nat ${cfg.nat}`);
+  L.push(...iosHsrpLines(cfg));
   return L;
 }
 
@@ -3631,5 +3645,192 @@ async function showErrDisabled(c) {
     '',
     `${'Port'.padEnd(10)}${'Name'.padEnd(19)}${'Status'.padEnd(13)}Reason`,
     ...rows.map((p) => `${p.name.padEnd(10)}${padEndW((p.description || '').slice(0, 18), 19)}${'err-disabled'.padEnd(13)}${p.errdis}`),
+  );
+}
+
+// ---- HSRP(standby) ----
+
+function iosHsrpLines(cfg) {
+  const L = [];
+  if (!cfg.hsrp) return L;
+  if (cfg.hsrp.version === 2) L.push(' standby version 2');
+  cfg.hsrp.groups.slice().sort((a, b) => a.group - b.group).forEach((g) => {
+    const pre = ` standby ${g.group}`;
+    if (g.vip) L.push(`${pre} ip ${g.vip}`);
+    if (g.priority !== 100) L.push(`${pre} priority ${g.priority}`);
+    if (g.preempt) L.push(`${pre} preempt`);
+    g.track.forEach((t) => L.push(`${pre} track ${fullIfName(t.ifName)}${t.dec === 10 ? '' : ` ${t.dec}`}`));
+  });
+  return L;
+}
+
+function hsrpDrop(cfg) {
+  if (cfg.hsrp && !cfg.hsrp.groups.length && cfg.hsrp.version !== 2) delete cfg.hsrp;
+}
+
+async function ifStandbyVersion(c) {
+  const v = Number(c.rest[0]);
+  if (!c.rest.length) return iosOut(c.device, '% Incomplete command.');
+  if (v !== 1 && v !== 2) return iosBad(c, 0);
+  const over = iosCurL3(c).find((x) => v === 1 && x.hsrp && x.hsrp.groups.some((g) => g.group > 255));
+  if (over) return iosOut(c.device, '% バージョン 1 で使えるグループ番号は 0〜255 です(256 以上のグループを先に消します)');
+  iosCurL3(c).forEach((x) => {
+    x.hsrp = Object.assign({ groups: [] }, x.hsrp, { version: v });
+    hsrpDrop(x);
+  });
+  iosApplied();
+  return undefined;
+}
+
+function ifNoStandbyVersion(c) {
+  c.rest = ['1'];
+  return ifStandbyVersion(c);
+}
+
+// standby [グループ] ip|priority|preempt|track ...(グループを省くと 0)
+async function ifStandby(c, no) {
+  const N = window.NetLogic;
+  const { device } = c;
+  const w = c.rest;
+  if (!w.length) return iosOut(device, '% Incomplete command.');
+  let at = 0;
+  let group = 0;
+  const cfgs = iosCurL3(c);
+  if (/^\d+$/.test(w[0])) {
+    group = Number(w[0]);
+    const max = cfgs.every((x) => x.hsrp && x.hsrp.version === 2) ? 4095 : 255;
+    if (group > max) {
+      await iosBad(c, 0);
+      if (group <= 4095) log('💡 HSRP のグループ番号は、バージョン 1 では 0〜255。256 以上は先に standby version 2 にします');
+      return undefined;
+    }
+    at = 1;
+  }
+  const word = w[at];
+  if (word == null) {
+    if (!no) return iosOut(device, '% Incomplete command.');
+    cfgs.forEach((x) => {
+      if (!x.hsrp) return;
+      x.hsrp.groups = x.hsrp.groups.filter((g) => g.group !== group);
+      hsrpDrop(x);
+    });
+    iosApplied();
+    return undefined;
+  }
+  const cands = ['ip', 'priority', 'preempt', 'track', 'timers', 'authentication', 'name'].filter((k) => k.startsWith(word.toLowerCase()));
+  if (cands.length > 1) return iosOut(device, `% Ambiguous command:  "${c.line.trim()}"`);
+  if (!cands.length) return iosBad(c, at);
+  const key = cands[0];
+  const arg = w.slice(at + 1);
+  if (key === 'timers' || key === 'authentication' || key === 'name') {
+    return iosOut(device, `※ standby の ${key} はこのシミュレーターでは未対応です(Hello 3 秒・Hold 10 秒、認証なしとして動きます)`);
+  }
+  if (no && !cfgs.some((x) => x.hsrp && x.hsrp.groups.some((g) => g.group === group))) {
+    return iosOut(device, `% グループ ${group} は設定されていません`);
+  }
+
+  let change = null;
+  if (key === 'ip') {
+    if (!no) {
+      if (!arg.length) return iosOut(device, '% Incomplete command.');
+      if (!N.isValidIp(arg[0])) return iosBad(c, at + 1);
+      if (arg.length > 1) return iosBad(c, at + 2);
+      const cfg = cfgs[0];
+      if (!N.isValidIp(cfg.ip) || !N.isValidIp(cfg.mask)) return iosOut(device, '% 先に ip address でインターフェースの IP アドレスを設定します');
+      if (cfg.ip === arg[0]) return iosOut(device, `% Address ${arg[0]} in group ${group} - interface has the same address`, '(仮想 IP は、どのルーターの IP とも違う、空いているアドレスにします)');
+      if (!N.sameSubnet(cfg.ip, cfg.mask, arg[0])) await iosOut(device, '% Warning: address is not within a subnet on this interface');
+    }
+    change = (g) => { g.vip = no ? '' : arg[0]; };
+  } else if (key === 'priority') {
+    const v = Number(arg[0]);
+    if (!no) {
+      if (!arg.length) return iosOut(device, '% Incomplete command.');
+      if (!Number.isInteger(v) || v < 0 || v > 255) return iosBad(c, at + 1);
+      if (arg.length > 1) return iosBad(c, at + 2);
+    }
+    change = (g) => { g.priority = no ? 100 : v; };
+  } else if (key === 'preempt') {
+    if (arg.length) return iosBad(c, at + 1);
+    change = (g) => { g.preempt = !no; };
+  } else {
+    if (!arg.length) return iosOut(device, '% Incomplete command.');
+    if (/^\d+$/.test(arg[0])) return iosOut(device, '※ track オブジェクト(track 1 interface ...)は未対応です。standby 1 track g0/1 20 のように、インターフェースを直接指定します');
+    // 「g0/1 20」「gigabitethernet 0/1 20」「g0/1 decrement 20」のどれでも受ける
+    const rest = arg.slice();
+    let name = rest.shift();
+    if (/^[a-z]+$/i.test(name) && rest.length) name += rest.shift();
+    const r = parseIfToken(device, name);
+    if (!r) return iosBad(c, at + 1);
+    if (rest.length > 1 && 'decrement'.startsWith(rest[0].toLowerCase())) rest.shift();
+    const dec = rest.length ? Number(rest[0]) : 10;
+    if (!no && (!Number.isInteger(dec) || dec < 1 || dec > 255 || rest.length > 1)) return iosBad(c, w.length - 1);
+    const ifName = r.sub != null ? `${r.port.name}.${r.sub}` : r.port.name;
+    change = (g) => {
+      g.track = g.track.filter((t) => t.ifName !== ifName);
+      if (!no) g.track.push({ ifName, dec });
+    };
+  }
+
+  cfgs.forEach((x) => {
+    if (!x.hsrp) x.hsrp = { version: 1, groups: [] };
+    let g = x.hsrp.groups.find((y) => y.group === group);
+    if (!g) {
+      g = N.newHsrpGroup(group);
+      x.hsrp.groups.push(g);
+    }
+    change(g);
+    // 全部既定に戻ったグループは消す
+    if (no && !g.vip && g.priority === 100 && !g.preempt && !g.track.length) x.hsrp.groups = x.hsrp.groups.filter((y) => y !== g);
+    hsrpDrop(x);
+  });
+  iosApplied();
+  return undefined;
+}
+
+async function showStandby(c) {
+  const { device } = c;
+  const N = window.NetLogic;
+  let { list, issues } = N.hsrpInfo(state.devices, state.connections, device.id);
+  if (c.rest.length) {
+    const r = parseIfToken(device, c.rest.join(''));
+    if (!r) return iosBad(c, 0);
+    const name = r.sub != null ? `${r.port.name}.${r.sub}` : r.port.name;
+    list = list.filter((g) => g.ifName === name);
+    issues = [];
+  }
+  const lines = [];
+  list.forEach((g) => {
+    const mac = ciscoMac(g.mac);
+    const who = (p) => (!p ? 'unknown' : p.local ? 'local' : `${p.ip}, priority ${p.prio}`);
+    lines.push(
+      `${fullIfName(g.ifName)} - Group ${g.group}${g.version === 2 ? ' (version 2)' : ''}`,
+      `  State is ${g.state}`,
+      `    ${g.changes} state changes`,
+      `  Virtual IP address is ${g.vip || 'unknown'}`,
+      `  Active virtual MAC address is ${g.active ? mac : 'unknown'}`,
+      `    Local virtual MAC address is ${mac} (v${g.version} default)`,
+      '  Hello time 3 sec, hold time 10 sec',
+      `  Preemption ${g.preempt ? 'enabled' : 'disabled'}`,
+      `  Active router is ${who(g.active)}`,
+      `  Standby router is ${who(g.standby)}`,
+      `  Priority ${g.prio} (${g.configured === 100 ? 'default 100' : `configured ${g.configured}`})`,
+    );
+    g.tracks.forEach((t) => lines.push(`    Track interface ${fullIfName(t.ifName)} state ${t.up ? 'Up' : 'Down'} decrement ${t.dec}`));
+    lines.push(`  Group name is "hsrp-${g.ifName}-${g.group}" (default)`);
+  });
+  issues.forEach((t) => lines.push('', `※ ${t}`));
+  await iosOut(device, ...lines);
+  return undefined;
+}
+
+async function showStandbyBrief(c) {
+  const { list } = window.NetLogic.hsrpInfo(state.devices, state.connections, c.device.id);
+  const who = (p) => (!p ? 'unknown' : p.local ? 'local' : p.ip);
+  await iosOut(
+    c.device,
+    '                     P indicates configured to preempt.',
+    '                     |',
+    'Interface   Grp  Pri P State   Active          Standby         Virtual IP',
+    ...list.map((g) => `${g.ifName.padEnd(12)}${String(g.group).padEnd(5)}${String(g.prio).padEnd(4)}${g.preempt ? 'P' : ' '} ${g.state.padEnd(8)}${who(g.active).padEnd(16)}${who(g.standby).padEnd(16)}${g.vip || 'unknown'}`),
   );
 }

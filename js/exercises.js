@@ -913,6 +913,77 @@ const EXERCISES = [
     ],
   },
   {
+    id: 'hsrp',
+    kind: '設定',
+    level: 3,
+    title: 'HSRP(ゲートウェイの二重化)',
+    goal: [
+      'R1 と R2 で、仮想 IP <code>192.168.1.254</code> を共有する(どちらも Gi0/0、グループ 1)。OSPF は設定済み',
+      'ふだんは R1 が Active: R1 の優先度を <code>110</code>、R2 は既定(100)のまま。どちらにも preempt を付ける',
+      'R1 の上流(Gi0/1)が落ちたら R2 に切り替わるように、R1 で Gi0/1 を監視して、落ちたら優先度を <code>20</code> 下げる',
+      'PC1・PC2 のデフォルトゲートウェイを仮想 IP にする',
+      'できたら R1 の Gi0/1 を <code>shutdown</code> して、R2 が Active になっても PC1 → SV が通るか試す(採点の前に <code>no shutdown</code> で戻す)',
+    ],
+    build(b) {
+      b.hsrpTopo('192.168.1.2');
+    },
+    checks: [
+      { label: 'R1 が Active(グループ 1、仮想 IP 192.168.1.254、優先度 110、preempt)', test: (x) => { const g = x.hsrp('R1', 'Gi0/0', 1); return g.state === 'Active' && g.vip === '192.168.1.254' && g.configured === 110 && g.preempt; } },
+      { label: 'R2 が Standby(優先度は既定の 100、preempt)', test: (x) => { const g = x.hsrp('R2', 'Gi0/0', 1); return g.state === 'Standby' && g.vip === '192.168.1.254' && g.configured === 100 && g.preempt; } },
+      { label: 'R1 が Gi0/1 を監視している(落ちたら 20 下げる)', test: (x) => (x.hsrp('R1', 'Gi0/0', 1).tracks || []).some((t) => t.ifName === 'Gi0/1' && t.dec === 20) },
+      { label: 'PC1・PC2 のデフォルトゲートウェイが仮想 IP', test: (x) => ['PC1', 'PC2'].every((n) => x.dev(n).gateway === '192.168.1.254') },
+      { label: 'PC1 → SV に ping が通る', test: (x) => x.ping('PC1', 'SV') },
+      { label: 'R1 の上流(Gi0/1)が落ちても、PC1 → SV が通る', test: (x) => x.dev('PC1').gateway === '192.168.1.254' && x.pingIf((d) => { d('R1').ports.find((p) => p.name === 'Gi0/1').shutdown = true; }, 'PC1', 'SV') },
+      { label: 'R1 の LAN 側(Gi0/0)が落ちても、PC1 → SV が通る', test: (x) => x.pingIf((d) => { d('R1').ports.find((p) => p.name === 'Gi0/0').shutdown = true; }, 'PC1', 'SV') },
+    ],
+    hints: [
+      'どちらのルーターも <code>interface g0/0</code> で <code>standby 1 ip 192.168.1.254</code>。仮想 IP は、R1(.2)とも R2(.3)とも違うアドレスです',
+      'R1 に <code>standby 1 priority 110</code>、両方に <code>standby 1 preempt</code>。preempt が無いと、優先度が高くなっても Active を奪い返しません',
+      '監視は R1 の <code>standby 1 track g0/1 20</code>。落ちると 110 − 20 = 90 になり、R2(100)が勝ちます。<code>show standby brief</code> で確認',
+    ],
+    answer: [
+      { dev: 'R1', cli: ['enable', 'configure terminal', 'interface g0/0', 'standby 1 ip 192.168.1.254', 'standby 1 priority 110', 'standby 1 preempt', 'standby 1 track g0/1 20', 'end', 'show standby brief'] },
+      { dev: 'R2', cli: ['enable', 'configure terminal', 'interface g0/0', 'standby 1 ip 192.168.1.254', 'standby 1 preempt', 'end', 'show standby brief'] },
+      { dev: 'PC1', gui: '設定パネルでデフォルトゲートウェイを 192.168.1.254', apply: (d) => { d.gateway = '192.168.1.254'; } },
+      { dev: 'PC2', gui: '設定パネルでデフォルトゲートウェイを 192.168.1.254', apply: (d) => { d.gateway = '192.168.1.254'; } },
+    ],
+  },
+  {
+    id: 'trouble-hsrp',
+    kind: '故障',
+    level: 3,
+    title: '上流の回線が切れたのに、R2 に切り替わらない',
+    goal: [
+      'R1・R2 で HSRP を組んである(仮想 IP 192.168.1.254、ふだんは R1 が Active)。R1 と R3 の間の回線が切れたら、PC から SV に通信できなくなった',
+      '<b>回線は工事中なので、つなぎ直さない</b>。R2 に自動で切り替わるように直す',
+      'R1 の優先度(110)と R2 の優先度(100)は変えない',
+      'ヒントになるコマンド: <code>show standby</code>、<code>show standby brief</code>、<code>show ip route</code>',
+    ],
+    build(b) {
+      const t = b.hsrpTopo('192.168.1.254');
+      b.hsrp(t.r1, 'Gi0/0', 1, '192.168.1.254', { priority: 110, preempt: true, state: 'Active' });
+      b.hsrp(t.r2, 'Gi0/0', 1, '192.168.1.254', { state: 'Standby' });
+      const up = b.port(t.r1, 'Gi0/1').id;
+      state.connections = state.connections.filter((c) => !((c.fromDevice === t.r1.id && c.fromPort === up) || (c.toDevice === t.r1.id && c.toPort === up)));
+    },
+    checks: [
+      { label: 'PC1 → SV に ping が通る', test: (x) => x.ping('PC1', 'SV') },
+      { label: 'R2 が Active になっている', test: (x) => x.hsrp('R2', 'Gi0/0', 1).state === 'Active' },
+      { label: '優先度の設定は R1 = 110、R2 = 100 のまま', test: (x) => x.hsrp('R1', 'Gi0/0', 1).configured === 110 && x.hsrp('R2', 'Gi0/0', 1).configured === 100 },
+      { fault: true, label: 'R1 が上流(Gi0/1)を監視していなかった(standby 1 track)', test: (x) => { const g = x.hsrp('R1', 'Gi0/0', 1); return (g.tracks || []).some((t) => t.ifName === 'Gi0/1' && g.configured - t.dec < 100); } },
+      { fault: true, label: 'R2 に preempt が無く、優先度で勝っても交代しなかった', test: (x) => Boolean(x.hsrp('R2', 'Gi0/0', 1).preempt) },
+    ],
+    hints: [
+      'R1 で <code>show standby</code>。LAN 側は生きているので、R1 は Active のままです。でも <code>show ip route</code> を見ると、SV(172.16.0.0/24)へのルートがありません',
+      'HSRP は、そのままだと LAN 側のインターフェースしか見ていません。R1 で <code>standby 1 track g0/1 20</code> とすると、上流が落ちたときに優先度が 110 → 90 に下がります',
+      'それでも R2 が Active にならないときは、R2 の Preemption を見ます。<code>standby 1 preempt</code> が無いと、相手が生きている間は奪いません',
+    ],
+    answer: [
+      { dev: 'R1', cli: ['enable', 'configure terminal', 'interface g0/0', 'standby 1 track g0/1 20', 'end'] },
+      { dev: 'R2', cli: ['enable', 'configure terminal', 'interface g0/0', 'standby 1 preempt', 'end', 'show standby brief'] },
+    ],
+  },
+  {
     id: 'ws3-firewall',
     kind: '業務',
     level: 2,
@@ -1115,6 +1186,37 @@ function exBuilder(ids) {
       b.link(b.pc('PC2', 1080, 420, '192.168.10.12', '255.255.255.0'), 'NIC', sw2, 'Fa0/8');
       return { sw1, sw2 };
     },
+    // PC1・PC2 ─ SW1 ─ R1(.2)・R2(.3)─ R3 ─ SV。OSPF は設定済み(LAN 側は passive)
+    hsrpTopo(gw) {
+      const sw = b.sw('SW1', 780, 420);
+      const r1 = b.router('R1', 640, 260);
+      const r2 = b.router('R2', 940, 260);
+      const r3 = b.router('R3', 790, 90);
+      b.ip(r1, 'Gi0/0', '192.168.1.2', '255.255.255.0');
+      b.ip(r2, 'Gi0/0', '192.168.1.3', '255.255.255.0');
+      b.ip(r1, 'Gi0/1', '10.0.13.1', '255.255.255.252');
+      b.ip(r3, 'Gi0/1', '10.0.13.2', '255.255.255.252');
+      b.ip(r2, 'Gi0/1', '10.0.23.1', '255.255.255.252');
+      b.ip(r3, 'Gi0/2', '10.0.23.2', '255.255.255.252');
+      b.ip(r3, 'Gi0/0', '172.16.0.1', '255.255.255.0');
+      const lan = b.net('192.168.1.0', '0.0.0.255', 0);
+      const core = b.net('10.0.0.0', '0.0.255.255', 0);
+      b.ospf(r1, { routerId: '1.1.1.1', networks: [lan, core], passive: ['Gi0/0'] });
+      b.ospf(r2, { routerId: '2.2.2.2', networks: [lan, core], passive: ['Gi0/0'] });
+      b.ospf(r3, { routerId: '3.3.3.3', networks: [core, b.net('172.16.0.0', '0.0.0.255', 0)], passive: ['Gi0/0'] });
+      b.link(r1, 'Gi0/0', sw, 'Fa0/7');
+      b.link(r2, 'Gi0/0', sw, 'Fa0/8');
+      b.link(r1, 'Gi0/1', r3, 'Gi0/1');
+      b.link(r2, 'Gi0/1', r3, 'Gi0/2');
+      b.link(b.server('SV', 1080, 100, '172.16.0.10', '255.255.255.0', '172.16.0.1', '80'), 'NIC', r3, 'Gi0/0');
+      b.link(b.pc('PC1', 680, 570, '192.168.1.11', '255.255.255.0', gw), 'NIC', sw, 'Fa0/1');
+      b.link(b.pc('PC2', 880, 570, '192.168.1.12', '255.255.255.0', gw), 'NIC', sw, 'Fa0/2');
+      return { sw, r1, r2, r3 };
+    },
+    hsrp(r, pname, group, vip, cfg) {
+      const N = window.NetLogic;
+      port(r, pname).hsrp = { version: 1, groups: [Object.assign(N.newHsrpGroup(group), { vip }, cfg)] };
+    },
     ospf(r, cfg) {
       r.ospf = Object.assign({ pid: 1, routerId: '', networks: [], passive: [], defaultOriginate: false }, cfg);
     },
@@ -1176,6 +1278,14 @@ function exContext(ids) {
       const o = dev(r).ospf;
       const n = o && o.networks.find((k) => N.wildcardMatch(ip, k.network, k.wildcard));
       return n ? String(n.area) : null;
+    },
+    hsrp: (r, ifName, group) => N.hsrpInfo(...all(), dev(r).id).list.find((g) => g.ifName === ifName && g.group === group) || {},
+    // もし fn のように変わったら(ケーブル断など)、a → c に ping が通るか。今の構成は変えない
+    pingIf(fn, a, c) {
+      const s = JSON.parse(JSON.stringify({ devices: state.devices, connections: state.connections }));
+      fn((name) => s.devices.find((d) => d.id === ids[name]));
+      N.updateHsrp(s.devices, s.connections);
+      return N.pingCheck(s.devices, s.connections, dev(a).id, dev(c).id).success;
     },
     svi: (sw, vlan, ip, mask) => dev(sw).svis.some((v) => v.vlan === vlan && v.ip === ip && v.mask === mask && !v.shutdown),
     acl: (r, name) => N.findAcl(dev(r), name),

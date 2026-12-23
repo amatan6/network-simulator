@@ -562,9 +562,22 @@ function notifyErrDisable(list) {
   });
 }
 
+// HSRP の役が変わったとき、IOS と同じメッセージをコンソールに出す
+function notifyHsrp(list) {
+  list.forEach(({ device, ifName, group, vip, from, to }) => {
+    const line = (x, y) => `%HSRP-5-STATECHANGE: ${fullIfName(ifName)} Grp ${group} state ${x} -> ${y}`;
+    const steps = { Active: from === 'Standby' ? [line('Standby', 'Active')] : [line('Speak', 'Standby'), line('Standby', 'Active')], Standby: from === 'Active' ? [line('Active', 'Speak'), line('Speak', 'Standby')] : [line('Speak', 'Standby')] }[to];
+    getConsole(device).lines.push(...(steps || [line(from, to)]));
+    if (to === 'Active') log(`🔁 ${device.name} ${ifName} が HSRP グループ ${group} の Active になりました(仮想 IP ${vip} あての通信を受け持つ)`);
+  });
+}
+
 function refreshDhcp() {
   // 止まったポート(BPDU ガード・ポートセキュリティ)を先に決めてから、DHCP でアドレスを配る
-  notifyErrDisable(window.NetLogic.updateErrDisable(state.devices, state.connections));
+  notifyHsrp(window.NetLogic.updateHsrp(state.devices, state.connections));
+  const tripped = window.NetLogic.updateErrDisable(state.devices, state.connections);
+  notifyErrDisable(tripped);
+  if (tripped.length) notifyHsrp(window.NetLogic.updateHsrp(state.devices, state.connections));
   window.NetLogic.applyDhcp(state.devices, state.connections);
 }
 
@@ -596,6 +609,15 @@ function deviceBadge(device) {
       return att.port.mode === 'trunk'
         ? '<div class="vlan-badge trunk-badge">trunk</div>'
         : `<div class="vlan-badge" style="background:${vlanColor(att.port.accessVlan)}">VLAN ${att.port.accessVlan}</div>`;
+    }
+  }
+  if (device.type === 'router') {
+    const list = window.NetLogic.hsrpInfo(state.devices, state.connections, device.id).list;
+    if (list.length) {
+      const same = list.every((g) => g.state === list[0].state);
+      const text = same ? list[0].state : list.map((g) => `${g.group}:${g.state}`).join(' ');
+      const tip = list.map((g) => `${g.ifName} グループ ${g.group}: ${g.state}(仮想 IP ${g.vip || '未設定'}、優先度 ${g.prio})`).join('\n');
+      return `<div class="vlan-badge hsrp-badge ${same ? list[0].state.toLowerCase() : 'mixed'}" title="${escapeHtml(tip)}">HSRP ${escapeHtml(text)}</div>`;
     }
   }
   if (device.type === 'ws3') {
@@ -921,6 +943,7 @@ function renderConfigPanel() {
     html += '<button id="cfg-add-route">+ ルートを追加</button>';
     html += renderOspfSummary(device);
     html += renderAclNatSummary(device);
+    html += renderHsrpSummary(device);
     html += renderDhcpSummary(device);
     html += renderConsole(device);
   } else if (device.type === 'switch') {
@@ -1596,6 +1619,24 @@ function renderAclNatSummary(device) {
     nat.pools.forEach((pl) => { html += `<li>プール ${escapeHtml(pl.name)}: ${escapeHtml(pl.start)}〜${escapeHtml(pl.end)}</li>`; });
     html += '</ul>';
   }
+  return html;
+}
+
+function renderHsrpSummary(device) {
+  const { list, issues } = window.NetLogic.hsrpInfo(state.devices, state.connections, device.id);
+  let html = '<h4>HSRP(ゲートウェイの二重化)</h4>';
+  if (!list.length) {
+    return `${html}<p class="cfg-note">未設定。PC 側のインターフェースで <code>standby 1 ip 192.168.1.254</code> → <code>standby 1 priority 110</code> → <code>standby 1 preempt</code> のように設定します。PC のデフォルトゲートウェイは、この仮想 IP にします。</p>`;
+  }
+  html += '<ul class="ospf-list">';
+  list.forEach((g) => {
+    html += `<li>${escapeHtml(g.ifName)} グループ ${g.group}: <b class="hsrp-${g.state.toLowerCase()}">${g.state}</b> / 仮想 IP ${escapeHtml(g.vip || '未設定')} / 優先度 ${g.prio}${g.prio !== g.configured ? `(設定は ${g.configured})` : ''}${g.preempt ? ' / preempt' : ''}`;
+    if (g.why) html += `<br><span class="muted">${escapeHtml(g.why)}</span>`;
+    g.tracks.forEach((t) => { html += `<br><span class="muted">${escapeHtml(t.ifName)} を監視: ${t.up ? 'up' : `down なので優先度を ${t.dec} 下げている`}</span>`; });
+    html += '</li>';
+  });
+  html += '</ul>';
+  issues.forEach((t) => { html += `<p class="cfg-note warn">⚠ ${escapeHtml(t)}</p>`; });
   return html;
 }
 

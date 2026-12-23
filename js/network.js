@@ -154,6 +154,9 @@ function normalizeDevice(device) {
     if (!Array.isArray(device.acls)) device.acls = [];
     // NAT: 静的(statics)・プール(pools)・動的のルール(rules)。inside/outside はインターフェースの nat に入る
     device.nat = Object.assign({ statics: [], pools: [], rules: [] }, device.nat);
+    device.ports.concat(device.subinterfaces).forEach((x) => {
+      if (x.hsrp) x.hsrp = { version: x.hsrp.version === 2 ? 2 : 1, groups: (x.hsrp.groups || []).map((g) => Object.assign(newHsrpGroup(g.group), g)) };
+    });
     // DHCP サーバー: pools = [{ name, network, mask, defaultRouter, dns: [], domain, lease }]、excluded = [{ start, end }]
     device.dhcp = Object.assign({ pools: [], excluded: [], disabled: false }, device.dhcp);
   }
@@ -383,7 +386,7 @@ function l2Search(net, startKey, startTag, isTarget) {
   // ポートセキュリティ用の送信元 MAC(スイッチのポートを起点に調べるとき(MAC テーブル作り)は null)
   const srcMac = keyMac(net, startKey);
   // 宛先の MAC が途中のスイッチで止められるなら、ARP の返事が届かないので通信できない
-  const reached = (key, tag, path) => isTarget(key, tag, path) && !(srcMac && psecBlockOnPath(net, path, keyMac(net, key)));
+  const reached = (key, tag, path) => isTarget(key, tag, path) && !(srcMac && psecBlockOnPath(net, path, isTarget.mac || keyMac(net, key)));
   if (isSviKey(net, startKey)) {
     // SVI から送る: そのVLANを送出できるポートから出す
     const sw = net.deviceMap.get(deviceIdFromPortKey(startKey));
@@ -500,7 +503,7 @@ function macsBehind(net, sw, port) {
       if (!dev || dev.id === sw.id) return false;
       let macs = [];
       if (isSviKey(net, k)) macs = l3Interfaces(dev).some((i) => i.portId === portIdFromPortKey(k)) ? [keyMac(net, k)] : [];
-      else if (p && dev.type !== 'switch') macs = endpointMacs(dev, p.id, t);
+      else if (p && dev.type !== 'switch') macs = endpointMacs(net, dev, p.id, t);
       macs.forEach((mac) => rows.push({ vlan, mac, dev, path }));
       return false;
     });
@@ -697,10 +700,11 @@ function linkIssues(net) {
 // from / to のフレームを止めているポートセキュリティ(shutdown 以外は、ポートは up のまま)
 function psecDiagnosis(net, ends) {
   for (const e of ends) {
-    const mac = keyMac(net, portKey(e.deviceId, e.portId));
+    const macs = [e.mac, keyMac(net, portKey(e.deviceId, e.portId))].filter(Boolean);
     for (const sw of net.devices.filter((d) => d.type === 'switch')) {
-      const port = sw.ports.find((p) => p.psec && p.psec.enabled && p.psec.blocked.includes(mac));
+      const port = sw.ports.find((p) => p.psec && p.psec.enabled && p.psec.blocked.some((m) => macs.includes(m)));
       if (port) {
+        const mac = macs.find((m) => port.psec.blocked.includes(m));
         return `${e.label} のフレームを ${sw.name} ${port.name} のポートセキュリティが捨てています`
           + `(${e.label} の MAC ${mac} は許可していないアドレス。最大 ${port.psec.max} 個、違反時 ${port.psec.violation})`;
       }
@@ -1286,12 +1290,187 @@ function findInterfacesByIp(net, ip) {
       if (i.ip === ip) result.push(i);
     });
   });
-  return result;
+  return result.concat(hsrpVips(net).filter((v) => v.ip === ip));
+}
+
+// ---- HSRP ----
+// インターフェースの設定 cfg.hsrp = { version: 1|2, groups: [{ group, vip, priority, preempt, track: [{ ifName, dec }],
+//                                    state(前に決まった役。preempt の判定に使う), changes(役が変わった回数) }] }
+
+function newHsrpGroup(group) {
+  return { group, vip: '', priority: 100, preempt: false, track: [], state: '', changes: 0 };
+}
+
+// グループ番号から決まる仮想 MAC(v1: 0000.0c07.acXX / v2: 0000.0c9f.fXXX)
+function hsrpMac(version, group) {
+  const hex = version === 2 ? `00000c9ff${group.toString(16).padStart(3, '0')}` : `00000c07ac${group.toString(16).padStart(2, '0')}`;
+  return hex.match(/../g).join(':');
+}
+
+function hsrpAclBlock(to, from) {
+  if (!to.cfg.aclIn) return null;
+  const dst = from.version === 2 ? '224.0.0.102' : '224.0.0.2';
+  const v = aclEvaluate(to.r, to.cfg.aclIn, { proto: 'udp', src: from.i.ip, dst, srcPort: 1985, dstPort: 1985 });
+  return v.permit ? null : `${to.r.name} ${to.i.ifName} の ACL ${to.cfg.aclIn}(in)が HSRP の Hello(${from.i.ip} → ${dst} UDP/1985)を拒否しているため、相手が見えていません`;
+}
+
+// 監視しているインターフェースが up か(サブインターフェースは親のポートで見る)
+function hsrpTracks(net, r, g) {
+  return g.track.map((t) => {
+    const p = r.ports.find((x) => x.name === t.ifName.split('.')[0]);
+    return { ...t, up: Boolean(p) && portStatus(net.devices, net.connections, r.id, p.id) === 'up' };
+  });
+}
+
+/**
+ * 今の構成での HSRP の役を決める(設定は書き換えない。前の役は g.state を見る)
+ * @returns { rows: [{ r, i, cfg, g, version, prio, state, active, standby, tracks, up, why }], issues: [{ routers, text }] }
+ */
+function hsrpState(net) {
+  if (net._hsrp) return net._hsrp;
+  const rows = [];
+  const issues = [];
+  net.devices.filter((d) => d.type === 'router').forEach((r) => {
+    const isUp = (portId) => portStatus(net.devices, net.connections, r.id, portId) === 'up';
+    l3Interfaces(r).filter((i) => isValidIp(i.mask)).forEach((i) => {
+      const cfg = ifConfigOf(r, i.portId, i.tag);
+      ((cfg && cfg.hsrp && cfg.hsrp.groups) || []).forEach((g) => {
+        const tracks = hsrpTracks(net, r, g);
+        const prio = Math.max(0, g.priority - tracks.filter((t) => !t.up).reduce((s, t) => s + t.dec, 0));
+        const row = { r, i, cfg, g, version: cfg.hsrp.version === 2 ? 2 : 1, prio, tracks, state: 'Init', active: null, standby: null, why: '' };
+        row.up = isUp(i.portId);
+        if (!row.up) row.why = 'インターフェースが down';
+        else if (!isValidIp(g.vip)) row.why = '仮想 IP(standby ip)が未設定';
+        else if (!sameSubnet(i.ip, i.mask, g.vip)) row.why = `仮想 IP ${g.vip} がこのインターフェースのネットワークの外`;
+        rows.push(row);
+      });
+    });
+  });
+
+  // Hello が届く相手どうしでグループを作る
+  const live = rows.filter((x) => !x.why);
+  const wired = (a, b) => l2Search(net, portKey(a.r.id, a.i.portId), a.i.tag, ifaceTarget(b.i));
+  const done = new Set();
+  live.forEach((first) => {
+    if (done.has(first)) return;
+    const members = [first];
+    done.add(first);
+    live.forEach((x) => {
+      if (done.has(x) || x.r === first.r || x.g.group !== first.g.group || x.version !== first.version) return;
+      if (!sameSubnet(first.i.ip, first.i.mask, x.i.ip) || !wired(first, x)) return;
+      const blk = hsrpAclBlock(first, x) || hsrpAclBlock(x, first);
+      if (blk) {
+        issues.push({ routers: [first.r.id, x.r.id], text: blk });
+        return;
+      }
+      members.push(x);
+      done.add(x);
+    });
+    // 優先度が高い方。同じなら IP アドレスが大きい方
+    const better = (a, b) => b.prio - a.prio || ipToInt(b.i.ip) - ipToInt(a.i.ip);
+    const sorted = members.slice().sort(better);
+    let active = sorted.find((m) => m.g.state === 'Active') || sorted[0];
+    // 今の Active より優先度が高くても、preempt が無ければ交代しない
+    const challenger = sorted.find((m) => m !== active && m.g.preempt && m.prio > active.prio);
+    if (challenger) active = challenger;
+    const standby = sorted.find((m) => m !== active) || null;
+    members.forEach((m) => {
+      m.state = m === active ? 'Active' : m === standby ? 'Standby' : 'Listen';
+      m.active = active;
+      m.standby = standby;
+      if (m.prio > active.prio) issues.push({ routers: [m.r.id], text: `${m.r.name} ${m.i.ifName} グループ ${m.g.group}: 優先度 ${m.prio} は今の Active ${active.r.name}(${active.prio})より高いのに、preempt が無いので交代しません` });
+      if (m.g.vip !== active.g.vip) issues.push({ routers: [m.r.id, active.r.id], text: `グループ ${m.g.group} の仮想 IP が違います(${active.r.name}: ${active.g.vip} / ${m.r.name}: ${m.g.vip})` });
+    });
+  });
+  // 同じ仮想 IP なのに別のグループ・バージョンになっていて、両方 Active
+  const act = live.filter((x) => x.state === 'Active');
+  act.forEach((a, k) => act.slice(k + 1).forEach((b) => {
+    if (a.g.vip !== b.g.vip || a.r === b.r || !wired(a, b)) return;
+    const why = a.g.group !== b.g.group ? `グループ番号が違う(${a.g.group} / ${b.g.group})` : a.version !== b.version ? `バージョンが違う(v${a.version} / v${b.version})` : '';
+    if (why) issues.push({ routers: [a.r.id, b.r.id], text: `${a.r.name} と ${b.r.name} が両方とも仮想 IP ${a.g.vip} の Active になっています。${why}ため、お互いを相手と見ていません` });
+  }));
+  net._hsrp = { rows, issues };
+  return net._hsrp;
+}
+
+// 仮想 IP を、今 Active のルーターのインターフェースとして返す(返事に使う MAC は仮想 MAC)
+function hsrpVips(net) {
+  if (!net.devices.some((d) => d.type === 'router' && (d.ports.some((p) => p.hsrp) || (d.subinterfaces || []).some((s) => s.hsrp)))) return [];
+  return hsrpState(net).rows.filter((x) => x.state === 'Active').map((x) => ({
+    ...x.i,
+    ip: x.g.vip,
+    realIp: x.i.ip,
+    mac: hsrpMac(x.version, x.g.group),
+    hsrp: x.g.group,
+    label: `${x.r.name} ${x.i.ifName}(HSRP の仮想 IP)`,
+  }));
+}
+
+// 仮想 IP として設定されているのに Active がいないときの説明
+function hsrpNoActive(net, ip) {
+  const rows = hsrpState(net).rows.filter((x) => x.g.vip === ip);
+  if (!rows.length) return '';
+  return `${ip} は HSRP の仮想 IP ですが、Active のルーターがいません(${rows.map((x) => `${x.r.name} ${x.i.ifName}: ${x.why}`).join('、')})`;
+}
+
+/**
+ * HSRP の役を決め直して、設定に覚えさせる
+ * @returns [{ device, ifName, group, vip, from, to }] 変わった役
+ */
+function updateHsrp(devices, connections) {
+  const changed = [];
+  const rows = hsrpState(makeNet(devices, connections)).rows;
+  const now = new Map(rows.map((x) => [x.g, x]));
+  devices.filter((d) => d.type === 'router').forEach((device) => {
+    device.ports.concat(device.subinterfaces || []).forEach((cfg) => {
+      ((cfg.hsrp && cfg.hsrp.groups) || []).forEach((g) => {
+        const x = now.get(g);
+        const to = x ? x.state : 'Init';
+        const from = g.state || 'Init';
+        g.state = to;
+        if (from === to) return;
+        g.changes = (g.changes || 0) + 1;
+        const parent = cfg.parentPort ? device.ports.find((p) => p.id === cfg.parentPort) : null;
+        changed.push({ device, ifName: parent ? `${parent.name}.${subifNum(cfg)}` : cfg.name, group: g.group, vip: g.vip, from, to });
+      });
+    });
+  });
+  return changed;
+}
+
+// show standby・設定パネル用。設定した全部のグループを返す(shutdown 中なども Init として出す)
+function hsrpInfo(devices, connections, routerId) {
+  const device = findDevice(devices, routerId);
+  const net = makeNet(devices, connections);
+  const st = hsrpState(net);
+  const list = [];
+  const add = (cfg, ifName) => ((cfg.hsrp && cfg.hsrp.groups) || []).slice().sort((a, b) => a.group - b.group).forEach((g) => {
+    const x = st.rows.find((y) => y.g === g);
+    const version = cfg.hsrp.version === 2 ? 2 : 1;
+    const peer = (m) => (m ? { ip: m.i.ip, prio: m.prio, name: m.r.name, local: m.r === device } : null);
+    list.push({
+      ifName, version, group: g.group, vip: g.vip, configured: g.priority, preempt: g.preempt, changes: g.changes || 0,
+      mac: hsrpMac(version, g.group),
+      prio: x ? x.prio : g.priority,
+      tracks: x ? x.tracks : hsrpTracks(net, device, g),
+      state: x ? x.state : 'Init',
+      why: x ? x.why : 'インターフェースが down か、IP アドレスが未設定',
+      active: x ? peer(x.active) : null,
+      standby: x ? peer(x.standby) : null,
+    });
+  });
+  device.ports.forEach((p) => {
+    add(p, p.name);
+    (device.subinterfaces || []).filter((s) => s.parentPort === p.id).forEach((s) => add(s, `${p.name}.${subifNum(s)}`));
+  });
+  return { list, issues: [...new Set(st.issues.filter((x) => x.routers.includes(routerId)).map((x) => x.text))] };
 }
 
 function ifaceTarget(iface) {
   const key = portKey(iface.deviceId, iface.portId);
-  return (k, tag) => k === key && tag === iface.tag;
+  const hit = (k, tag) => k === key && tag === iface.tag;
+  hit.mac = iface.mac || null; // HSRP の仮想 IP 宛てなら仮想 MAC
+  return hit;
 }
 
 function hostIface(device) {
@@ -1396,6 +1575,7 @@ function applyDhcp(devices, connections) {
     }
     l3Interfaces(d).forEach((i) => inUse.add(i.ip));
   });
+  hsrpVips(net).forEach((v) => inUse.add(v.ip));
 
   devices.filter((d) => isHost(d) && d.ipMode === 'dhcp').forEach((host) => {
     const port = host.ports[0];
@@ -2030,7 +2210,7 @@ function routeFromRouter(net, router, dstIf, visitedRouterIds, depth, inIf) {
     }
     const nextHops = findInterfacesByIp(net, route.nextHop).filter((i) => isGatewayDevice(net.deviceMap.get(i.deviceId)));
     if (nextHops.length === 0) {
-      lastFailure = { success: false, portPath: routerStart, message: `${router.name} のネクストホップ(${route.nextHop})を持つルーターが見つかりません` };
+      lastFailure = { success: false, portPath: routerStart, message: hsrpNoActive(net, route.nextHop) || `${router.name} のネクストホップ(${route.nextHop})を持つルーターが見つかりません` };
       continue;
     }
     for (const nh of nextHops) {
@@ -2057,7 +2237,7 @@ function routeFromRouter(net, router, dstIf, visitedRouterIds, depth, inIf) {
       newVisited.add(nextRouter.id);
       const result = routeFromRouter(net, nextRouter, dstIf, newVisited, depth + 1, nh);
       // 経由したルーター(tracert用)
-      const hops = [{ ip: nh.ip, deviceId: nh.deviceId }, ...(result.hops || [])];
+      const hops = [{ ip: nh.realIp || nh.ip, deviceId: nh.deviceId }, ...(result.hops || [])];
       if (result.success) {
         return { success: true, portPath: joinPaths(pathToNh, result.portPath), hops };
       }
@@ -2098,7 +2278,7 @@ function hostToGateway(net, src) {
   }
   const gwIfs = findInterfacesByIp(net, src.gateway).filter((i) => isGatewayDevice(net.deviceMap.get(i.deviceId)));
   if (gwIfs.length === 0) {
-    return { success: false, portPath: [startKey], message: `デフォルトゲートウェイ(${src.gateway})を持つルーター/WS3が見つかりません` };
+    return { success: false, portPath: [startKey], message: hsrpNoActive(net, src.gateway) || `デフォルトゲートウェイ(${src.gateway})を持つルーター/WS3が見つかりません` };
   }
   for (const g of gwIfs) {
     const p = l2Search(net, startKey, null, ifaceTarget(g));
@@ -2128,7 +2308,7 @@ function oneWay(net, src, dstIf) {
   if (!gw.success) return { success: false, portPath: gw.portPath, message: `${dstIf.ip} は別セグメントです。${gw.message}` };
 
   const result = routeFromRouter(net, gw.gwDevice, dstIf, new Set([gw.gwDevice.id]), 0, gw.gwIf);
-  const hops = [{ ip: gw.gwIf.ip, deviceId: gw.gwDevice.id }, ...(result.hops || [])];
+  const hops = [{ ip: gw.gwIf.realIp || gw.gwIf.ip, deviceId: gw.gwDevice.id }, ...(result.hops || [])];
   if (result.success) {
     return { success: true, portPath: joinPaths(gw.portPath, result.portPath), via: gw.gwDevice.name, hops };
   }
@@ -2747,13 +2927,13 @@ function arpNeighbors(devices, connections, srcDeviceId) {
   const list = [];
   devices.forEach((d) => {
     if (d.id === src.id) return;
-    const ifaces = isHost(d) ? (isValidIp(d.ports[0].ip) ? [hostIface(d)] : []) : l3Interfaces(d);
+    const ifaces = isHost(d) ? (isValidIp(d.ports[0].ip) ? [hostIface(d)] : []) : l3Interfaces(d).concat(hsrpVips(net).filter((v) => v.deviceId === d.id));
     ifaces.forEach((i) => {
       if (!sameSubnet(srcIf.ip, srcIf.mask, i.ip)) return;
       if (!l2Search(net, startKey, null, ifaceTarget(i))) return;
       list.push({
         ip: i.ip,
-        mac: isHost(d) ? d.mac : ifaceMac(d.id, i.portId),
+        mac: isHost(d) ? d.mac : i.mac || ifaceMac(d.id, i.portId),
         deviceId: d.id,
         isGateway: i.ip === src.gateway,
       });
@@ -3021,13 +3201,13 @@ function switchOneWay(net, sw, dstIf) {
   const out = svis.find((i) => sameSubnet(i.ip, i.mask, gwIp));
   if (!out) return { success: false, portPath: start, message: `${sw.name} の ip default-gateway(${gwIp})が管理用IPと別のセグメントです` };
   const gwIfs = findInterfacesByIp(net, gwIp).filter((i) => isGatewayDevice(net.deviceMap.get(i.deviceId)));
-  if (!gwIfs.length) return { success: false, portPath: start, srcIf: out, message: `デフォルトゲートウェイ(${gwIp})を持つルーターが見つかりません` };
+  if (!gwIfs.length) return { success: false, portPath: start, srcIf: out, message: hsrpNoActive(net, gwIp) || `デフォルトゲートウェイ(${gwIp})を持つルーターが見つかりません` };
   for (const g of gwIfs) {
     const p = l2Search(net, portKey(sw.id, out.portId), null, ifaceTarget(g));
     if (!p) continue;
     const gwDev = net.deviceMap.get(g.deviceId);
     const r = routeFromRouter(net, gwDev, dstIf, new Set([gwDev.id]), 0, g);
-    const hops = [{ ip: g.ip, deviceId: gwDev.id }, ...(r.hops || [])];
+    const hops = [{ ip: g.realIp || g.ip, deviceId: gwDev.id }, ...(r.hops || [])];
     return r.success
       ? { success: true, portPath: joinPaths(p, r.portPath), hops, srcIf: out }
       : { ...r, success: false, portPath: joinPaths(p, r.portPath), message: r.message, hops, srcIf: out };
@@ -3059,7 +3239,7 @@ function routerPing(devices, connections, routerId, dstIp) {
   const router = findDevice(devices, routerId);
   const net = makeNet(devices, connections);
   const start = [portKey(router.id, router.ports[0].id)];
-  const own = l3Interfaces(router).find((i) => i.ip === dstIp);
+  const own = l3Interfaces(router).concat(hsrpVips(net).filter((v) => v.deviceId === router.id)).find((i) => i.ip === dstIp);
   if (own) return { success: true, self: true, message: `${router.name} 自身のアドレス(${own.ifName})`, srcIp: dstIp, hops: [], devicePath: [router.id] };
   const target = resolveDestination(net, dstIp);
   const sw = router.type === 'switch';
@@ -3119,9 +3299,12 @@ function switchSrcIf(sw, dstIp) {
 }
 
 // 機器のポートからタグ tag で出てくるフレームの送信元MAC(MACアドレステーブル用)
-function endpointMacs(dev, portId, tag) {
+function endpointMacs(net, dev, portId, tag) {
   if (isHost(dev)) return tag == null && dev.ports[0].id === portId ? [dev.mac] : [];
-  return l3Interfaces(dev).some((i) => i.portId === portId && i.tag === tag) ? [ifaceMac(dev.id, portId)] : [];
+  if (!l3Interfaces(dev).some((i) => i.portId === portId && i.tag === tag)) return [];
+  // HSRP の Active は、自分の MAC のほかに仮想 MAC も使う
+  const virtual = hsrpVips(net).filter((v) => v.deviceId === dev.id && v.portId === portId && v.tag === tag).map((v) => v.mac);
+  return [ifaceMac(dev.id, portId), ...virtual];
 }
 
 /**
@@ -3156,16 +3339,18 @@ function routerArp(devices, connections, routerId) {
   const r = findDevice(devices, routerId);
   const net = makeNet(devices, connections);
   const list = [];
+  const vips = hsrpVips(net);
   l3Interfaces(r).filter((i) => isValidIp(i.mask)).forEach((i) => {
     list.push({ ip: i.ip, mac: ifaceMac(r.id, i.portId), ifName: i.ifName, own: true });
+    vips.filter((v) => v.deviceId === r.id && v.ifName === i.ifName).forEach((v) => list.push({ ip: v.ip, mac: v.mac, ifName: i.ifName, own: true }));
     const startKey = portKey(r.id, i.portId);
     devices.forEach((d) => {
       if (d.id === r.id) return;
-      const ifaces = isHost(d) ? (isValidIp(d.ports[0].ip) ? [hostIface(d)] : []) : l3Interfaces(d);
+      const ifaces = isHost(d) ? (isValidIp(d.ports[0].ip) ? [hostIface(d)] : []) : l3Interfaces(d).concat(vips.filter((v) => v.deviceId === d.id));
       ifaces.forEach((n) => {
         if (!sameSubnet(i.ip, i.mask, n.ip) || n.ip === i.ip) return;
         if (!l2Search(net, startKey, i.tag, ifaceTarget(n))) return;
-        list.push({ ip: n.ip, mac: isHost(d) ? d.mac : ifaceMac(d.id, n.portId), ifName: i.ifName, own: false });
+        list.push({ ip: n.ip, mac: isHost(d) ? d.mac : n.mac || ifaceMac(d.id, n.portId), ifName: i.ifName, own: false });
       });
     });
   });
@@ -3216,6 +3401,10 @@ window.NetLogic = {
   switchPortViews,
   stpSummary,
   updateErrDisable,
+  newHsrpGroup,
+  hsrpMac,
+  updateHsrp,
+  hsrpInfo,
   newPsec,
   psecElsewhere,
   countPsecTraffic,

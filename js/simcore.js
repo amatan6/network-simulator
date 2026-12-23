@@ -40,10 +40,25 @@ function simIfaces(dev) {
   return isHost(dev) ? [hostIface(dev)] : l3Interfaces(dev);
 }
 
+// 仮想 IP(HSRP)も含めた、機器のインターフェース
+function simIfacesV(net, dev) {
+  return simIfaces(dev).concat(hsrpVips(net).filter((v) => v.deviceId === dev.id));
+}
+
 // 初期 TTL: Windows の PC は 128、ルーター・スイッチは 255
 function simStartTtl(dev) {
   if (dev.type === 'internet') return 116; // 途中で減ってから届く分
   return isHost(dev) ? 128 : 255;
+}
+
+// ip が HSRP の仮想 IP なら、そのインターフェース(Active のルーター)
+function simVip(net, ip) {
+  return hsrpVips(net).find((v) => v.ip === ip) || null;
+}
+
+// 仮想 IP のグループに入っているが、今は Active ではないルーターか
+function simHsrpPeer(net, dev, ip) {
+  return Boolean(simVip(net, ip)) && hsrpState(net).rows.some((x) => x.r === dev && x.g.vip === ip && x.state !== 'Active');
 }
 
 function simPsecWhy(port) {
@@ -138,6 +153,7 @@ function simBuilder(net, opts) {
     if (isHost(d)) macOwner.set(d.mac, d.name);
     else simIfaces(d).forEach((i) => macOwner.set(simMac(d, i.portId), `${d.name} ${simPortName(net, portKey(d.id, i.portId))}`));
   });
+  hsrpVips(net).forEach((v) => macOwner.set(v.mac, `${simDev(net, portKey(v.deviceId, v.portId)).name} の仮想 MAC(HSRP グループ ${v.hsrp})`));
   const nameOf = (mac) => (mac === SIM_BCAST ? '全員(ブロードキャスト)' : macOwner.get(mac) || '');
 
   const mkFrame = (src, dst, tag, key) => ({
@@ -210,11 +226,11 @@ function simBuilder(net, opts) {
       layer.forEach((tx) => {
         const to = simDev(net, tx.to);
         let note;
-        const owner = !seg && tx.state === 'end' && simIfaces(to).find((i) => i.ip === nh && portKey(to.id, i.portId) === tx.to);
+        const owner = !seg && tx.state === 'end' && simIfacesV(net, to).find((i) => i.ip === nh && portKey(to.id, i.portId) === tx.to);
         if (owner) {
           const chain = [];
           for (let t = tx; t; t = t.prev) chain.push(t);
-          const mac = simMac(to, owner.portId);
+          const mac = owner.mac || simMac(to, owner.portId);
           const at = chain.findIndex((t) => {
             const f = getPort(net, t.from);
             return f.dev.type === 'switch' && f.port && psecBlocked(f.dev, f.port, mac);
@@ -223,9 +239,9 @@ function simBuilder(net, opts) {
         }
         const hit = (to.id === targetDevId && tx.to === targetKey) || Boolean(owner && lost);
         if (tx.state === 'drop') note = `捨てる: ${tx.why}`;
-        else if (hit) note = `「${nh} は自分」。${outIf.realIp || outIf.ip} の MAC も覚えて、返事をする`;
+        else if (hit) note = `「${nh} は自分${simVip(net, nh) ? '(HSRP の Active)。仮想 MAC で答える' : ''}」。${outIf.realIp || outIf.ip} の MAC も覚えて、返事をする`;
         else if (tx.state === 'relay') note = `宛先が全員(ブロードキャスト)なので、VLAN ${tx.vlan} のほかのポート全部に流す`;
-        else note = `${nh} は自分ではないので捨てる`;
+        else note = simHsrpPeer(net, to, nh) ? `${nh} は HSRP の仮想 IP。自分は Active ではないので答えない` : `${nh} は自分ではないので捨てる`;
         add({
           fromKey: tx.from, toKey: tx.to, type: 'ARP', flow: `arp-${dev.id}-${nh}`,
           info: `${nh} の MAC を教えて(全員へ)`, note,
@@ -363,7 +379,8 @@ function simBuilder(net, opts) {
         const originKey = isSviKey(net, path[0]) && i === 0 ? path[0] : portKey(dev.id, outIf.portId);
         tagSegment(seg, outIf.tag, originKey);
         srcMac = simMac(dev, outIf.portId);
-        dstMac = simMac(endDev, portIdFromPortKey(endKey));
+        const vip = eg && simVip(net, eg.nh);
+        dstMac = vip && vip.deviceId === endDev.id ? vip.mac : simMac(endDev, portIdFromPortKey(endKey));
         if (eg) arp(dev, outIf, eg.nh, seg, dstMac);
       }
 
