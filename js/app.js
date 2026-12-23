@@ -423,19 +423,22 @@ function onDeviceClickForPing(deviceId) {
 
 function runPing(srcId, dstId) {
   refreshDhcp();
-  showPingResult(window.NetLogic.pingCheck(state.devices, state.connections, srcId, dstId));
+  const result = window.NetLogic.pingCheck(state.devices, state.connections, srcId, dstId);
+  // シミュレーションモードでは、最後まで見てから結果をログに出す
+  if (simStart([{ type: 'icmp', srcId, dstId }], () => showPingResult(result))) return;
+  showPingResult(result);
 }
 
 function runPingIp(srcId, ip, count) {
   refreshDhcp();
   const result = window.NetLogic.pingIp(state.devices, state.connections, srcId, ip, count || 4);
   log(`📡 ${getDevice(srcId).name} → ping ${ip}`);
-  showPingResult(result);
+  if (!simStart([{ type: 'icmp', srcId, dstIp: ip }], () => showPingResult(result))) showPingResult(result);
   return result;
 }
 
 function showPingResult(result) {
-  log((result.success ? '✅ ' : '<span class="lamp down"></span>') + result.message);
+  log((result.success ? '✅ ' : '❌ ') + result.message);
 
   const seen = new Set();
   [result.portPath, result.replyPortPath].forEach((path) => {
@@ -450,7 +453,8 @@ function showPingResult(result) {
   animatePing(result.devicePath, result.success);
 }
 
-function animatePing(devicePath, success) {
+function animatePing(devicePath, success, always) {
+  if (sim.on && !always) return; // シミュレーションモードでは、1段ずつの表示にまかせる
   if (!devicePath || devicePath.length === 0) return;
   const points = devicePath.map((id) => centerOf(getDevice(id))).filter(Boolean);
   if (points.length === 0) return;
@@ -773,6 +777,7 @@ function renderCables() {
     line.appendChild(title);
     svgEl.appendChild(line);
   });
+  simSync();
 }
 
 // ケーブルの上に文字を出す(白いふちどり付き)

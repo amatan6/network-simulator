@@ -348,6 +348,7 @@ function resolveTarget(device, target) {
   const r = window.NetLogic.nslookup(state.devices, state.connections, device.id, target);
   if (!r.success) {
     log(`❌ ${device.name}: ${target} の名前解決に失敗 — ${r.message}`);
+    simStart([{ type: 'dns', srcId: device.id, name: target }]);
     animatePing(r.devicePath, false);
     return { ok: false, message: r.message };
   }
@@ -419,6 +420,7 @@ async function cmdIpconfig(device, args) {
     refreshDhcp();
     const info = device.dhcpInfo || {};
     refreshAfterDhcpChange();
+    simStart([{ type: 'dhcp', srcId: device.id }]);
     if (info.ok) {
       log(`${device.name}: ipconfig /renew — ${info.server} から Discover→Offer→Request→Ack で ${device.ports[0].ip} を取得${info.relay ? `(${info.relay} がリレー)` : ""}`);
       await printLines(device, ipconfigLines(device, false).map((text, i) => ({ text, delay: i === 0 ? 1200 : 0 })));
@@ -467,6 +469,7 @@ async function cmdPing(device, args) {
     if (cs.stop) break;
     refreshDhcp();
     const r = window.NetLogic.pingIp(state.devices, state.connections, device.id, t.ip, 1);
+    if (i === 0) simStart([...(t.byName ? [{ type: 'dns', srcId: device.id, name: target }] : []), { type: 'icmp', srcId: device.id, dstIp: t.ip }]);
     if (prevOk !== r.success) showPingResult(r); // 結果が変わったときだけログに出す
     else animatePing(r.devicePath, r.success);
     prevOk = r.success;
@@ -513,7 +516,7 @@ async function cmdTracert(device, args) {
   }
   log(`🧭 ${device.name} → tracert ${t.label}: ${tr.hops.map((h) => `${h.name}(${h.ip})`).join(' → ') || '(1ホップ目から応答なし)'}`);
   if (!tr.success) log(`❌ ${tr.message}`);
-  animatePing(tr.devicePath, tr.success);
+  animatePing(tr.devicePath, tr.success, true);
 
   let n = 0;
   for (const h of tr.hops) {
@@ -543,6 +546,7 @@ async function cmdNslookup(device, args) {
   }
   refreshDhcp();
   const r = window.NetLogic.nslookup(state.devices, state.connections, device.id, name, args[1]);
+  simStart([{ type: 'dns', srcId: device.id, name, server: args[1] }]);
   log(`${r.success ? '✅' : '❌'} nslookup ${name}: ${r.message}`);
   animatePing(r.devicePath, r.success);
   const dns = args[1] || window.NetLogic.hostDnsServer(device);
@@ -715,6 +719,7 @@ async function cmdTestNetConnection(device, args) {
 
   if (!port) {
     const r = window.NetLogic.pingIp(state.devices, state.connections, device.id, t.ip, 1);
+    simStart([{ type: 'icmp', srcId: device.id, dstIp: t.ip }]);
     showPingResult(r);
     const m = r.lines[1].match(/時間 [=<](\d+)ms/);
     const lines = [];
@@ -726,6 +731,7 @@ async function cmdTestNetConnection(device, args) {
   }
 
   const r = window.NetLogic.tcpTest(state.devices, state.connections, device.id, t.ip, port);
+  simStart([{ type: 'tcp', srcId: device.id, dstIp: t.ip, port }]);
   log(`${r.success ? '✅' : '❌'} TCP/${port} 接続確認 ${t.label}: ${r.message}`);
   animatePing(r.devicePath, r.success);
   const lines = [];

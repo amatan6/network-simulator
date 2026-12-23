@@ -1509,6 +1509,12 @@ function aclEvaluate(device, name, pkt) {
 const aclHitCounts = new Map();
 // DHCP リレーの経路確認など、裏で調べるだけのときは true(ACL の当たり数・NAT 表を増やさない)
 let quietProbe = false;
+// シミュレーションモード用の記録。配列を入れておくと、送信元のパケットとルーターの判断(どこから・どこへ・なぜ)を書き足す
+let simTrace = null;
+
+function simNote(entry, net) {
+  if (simTrace) simTrace.push({ ...entry, pkt: net.pkt ? { ...net.pkt } : null });
+}
 
 function aclHitKey(deviceId, name, seq) {
   return `${deviceId}|${name}|${seq}`;
@@ -1757,6 +1763,7 @@ function exchange(net, srcIf, dIf, dDev, kind, forwardFn) {
   net.natNotes = [];
   net.srcIf = srcIf;
   net.pkt = makePkt(kind, srcIf.ip, dIf.ip, false);
+  simNote({ start: 'forward' }, net);
   const forward = forwardFn();
   if (!forward.success) {
     net.pkt = null;
@@ -1766,6 +1773,7 @@ function exchange(net, srcIf, dIf, dDev, kind, forwardFn) {
   net.natReturn = null;
   net.srcIf = null;
   net.pkt = makePkt(kind, dIf.nat ? dIf.nat.local : dIf.ip, back.ip, true);
+  simNote({ start: 'reply', dev: dDev.id }, net);
   const reply = l3Reply(net, dDev, back);
   net.pkt = null;
   return { forward, reply, notes: net.natNotes };
@@ -1810,6 +1818,7 @@ function routeFromRouter(net, router, dstIf, visitedRouterIds, depth, inIf) {
     const startKey = portKey(router.id, connected.portId);
     const gate = egressGate(net, router, inIf, connected);
     if (gate) return gate;
+    simNote({ dev: router.id, outIf: connected, nh: dstIp, how: '直接接続のネットワーク' }, net);
     const path = l2Search(net, startKey, connected.tag, ifaceTarget(dstIf));
     if (path) return arriveAt(net, dstIf, path, visitedRouterIds, depth);
     return {
@@ -1852,6 +1861,12 @@ function routeFromRouter(net, router, dstIf, visitedRouterIds, depth, inIf) {
       const startKey = portKey(router.id, outIf.portId);
       const gate = egressGate(net, router, inIf, outIf);
       if (gate) return gate;
+      simNote({
+        dev: router.id,
+        outIf,
+        nh: route.nextHop,
+        how: `${route.code && route.code.startsWith('O') ? 'OSPF' : maskLength(route.mask) === 0 ? 'デフォルトルート' : '静的ルート'} ${route.network}/${maskLength(route.mask)} → ${route.nextHop}`,
+      }, net);
       const pathToNh = l2Search(net, startKey, outIf.tag, ifaceTarget(nh));
       if (!pathToNh) {
         lastFailure = { success: false, portPath: [startKey], message: `${outIf.label} からネクストホップ(${route.nextHop})へ届きません: ${diagnoseL2(net, outIf, nh)}` };
@@ -2211,6 +2226,12 @@ function pingIp(devices, connections, srcDeviceId, dstIp, count) {
     };
   }
 
+  // 同じネットワークのアドレスなのに持ち主がいない(ゲートウェイには渡さず、ARP で探して見つからない)
+  const me = hostIface(src);
+  if (sameSubnet(me.ip, me.mask, dstIp)) {
+    return timeoutResult(`${dstIp} は ${src.name} と同じネットワークですが、そのアドレスの機器がありません(ARP に返事が来ない)`, startPath);
+  }
+
   // インターネット側の宛先
   const out = hostToInternet(net, src, dstIp, 'ICMP', 0);
   if (!out.success) return timeoutResult(out.message, out.portPath);
@@ -2305,6 +2326,9 @@ function nslookup(devices, connections, srcDeviceId, name, serverIp) {
       lines: [...head, `*** ${serverLabel} が ${name} を見つけられません: Non-existent domain`],
       devicePath,
       portPath: path,
+      replyPortPath: reversePath(path),
+      server,
+      upstream,
     };
   }
   return {
@@ -2314,6 +2338,9 @@ function nslookup(devices, connections, srcDeviceId, name, serverIp) {
     lines: [...head, '権限のない回答:', `名前:    ${rec.name}`, `Address:  ${rec.ip}`],
     devicePath,
     portPath: path,
+    replyPortPath: reversePath(path),
+    server,
+    upstream,
   };
 }
 

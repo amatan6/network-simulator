@@ -932,6 +932,7 @@ async function iosPing(c) {
 
   refreshDhcp();
   const r = window.NetLogic.routerPing(state.devices, state.connections, device.id, t.ip);
+  simStart([{ type: 'icmp', srcId: device.id, dstIp: t.ip }]);
   log(`📡 ${device.name}# ping ${t.ip}`);
   showPingResult(r);
 
@@ -980,7 +981,7 @@ async function iosTraceroute(c) {
   const r = window.NetLogic.routerPing(state.devices, state.connections, device.id, t.ip);
   log(`🧭 ${device.name}# traceroute ${t.ip}: ${r.hops.map((h) => `${h.name}(${h.ip})`).join(' → ') || '(応答なし)'}`);
   if (!r.success) log(`❌ ${r.message}`);
-  animatePing(r.devicePath, r.success);
+  animatePing(r.devicePath, r.success, true);
   const ms = () => `${Math.floor(Math.random() * 3)} msec`;
   let n = 0;
   for (const h of r.hops) {

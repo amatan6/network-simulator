@@ -18,6 +18,10 @@
         <button id="btn-mode-ping" class="mode-btn" data-mode="ping" data-icon="ping" title="送信元と宛先を順にクリックして疎通確認">Ping</button>
         <button id="btn-mode-delete" class="mode-btn danger-mode" data-mode="delete" data-icon="delete" title="機器・ケーブルをクリックして削除">削除</button>
       </div>
+      <div class="tb-group" role="group" aria-label="再生">
+        <span class="tb-group-label">再生</span>
+        <button id="btn-sim" class="toggle-btn" data-icon="steps" aria-pressed="false" title="パケットを1段ずつ動かして、MAC・IP・TTL の変化や機器の判断を見る">シミュレーション</button>
+      </div>
       <div class="tb-group" role="group" aria-label="ファイル">
         <span class="tb-group-label">ファイル</span>
         <button id="btn-save" data-icon="save" title="ブラウザに保存">保存</button>
@@ -92,6 +96,28 @@
     </aside>
   </div>
 
+  <section id="sim-panel" class="sim-panel hidden" aria-label="シミュレーション">
+    <div class="sim-head">
+      <b id="sim-title"></b>
+      <span class="sim-controls">
+        <button id="sim-first" title="1段目の手前に戻る">最初へ</button>
+        <button id="sim-prev">戻る</button>
+        <button id="sim-next" class="primary">次へ</button>
+        <button id="sim-play">自動再生</button>
+        <span id="sim-count" class="sim-count"></span>
+      </span>
+      <span class="sim-opts">
+        <label>速さ <select id="sim-speed"><option value="slow">ゆっくり</option><option value="normal" selected>ふつう</option><option value="fast">速い</option></select></label>
+        <label><input type="checkbox" id="sim-arp" checked> ARP も出す</label>
+      </span>
+      <button id="sim-close" class="sim-close" title="シミュレーションモードを終わる">×</button>
+    </div>
+    <div class="sim-body">
+      <div id="sim-list" class="sim-list"></div>
+      <div id="sim-detail" class="sim-detail"></div>
+    </div>
+  </section>
+
   <section id="console-dock" class="console-dock hidden" aria-label="コマンドプロンプト">
     <div class="dock-resize" title="ドラッグで高さを変える"></div>
     <div class="dock-head">
@@ -114,7 +140,9 @@
 
   <script src="js/icons.js"></script>
   <script src="js/network.js"></script>
+  <script src="js/simcore.js"></script>
   <script src="js/app.js"></script>
+  <script src="js/simulation.js"></script>
   <script src="js/console.js"></script>
   <script src="js/ios.js"></script>
   <script src="js/exercises.js"></script>

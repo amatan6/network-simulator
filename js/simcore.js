@@ -1,0 +1,649 @@
+/*
+ * simcore.js
+ * シミュレーションモードのロジック(DOM は触らない)
+ * network.js の判定結果(ポートの列)と、ルーターの判断の記録(simTrace)から、
+ * 「1区間 = 1イベント」のパケットの流れを組み立てる。
+ *
+ * イベント: {
+ *   step          同じ番号のものは同時に動く(ブロードキャスト)
+ *   from, to      { id, key }。drop(捨てた・止まった)のときは from = to
+ *   type          ARP | ICMP | TCP | DNS | DHCP
+ *   info          一覧に出す短い説明
+ *   note          受け取った機器が何をしたか
+ *   frame         { src, dst, srcName, dstName, tag, medium }。衛星区間などは null
+ *   ip            { src, dst, ttl, proto }
+ *   l4            [[項目, 値], ...]
+ *   flow          同じ流れ(前のイベントと見比べるため)の名前
+ *   drop          止まった理由があるとき true
+ * }
+ */
+
+const SIM_BCAST = 'ff:ff:ff:ff:ff:ff';
+
+function simPortName(net, key) {
+  const { dev, port } = getPort(net, key);
+  if (!dev) return '';
+  if (port) return port.name;
+  const m = portIdFromPortKey(key).match(/^vlan(\d+)$/);
+  return m ? `Vlan${m[1]}` : portIdFromPortKey(key);
+}
+
+function simDev(net, key) {
+  return net.deviceMap.get(deviceIdFromPortKey(key));
+}
+
+function simMac(dev, portId) {
+  return isHost(dev) ? dev.mac : ifaceMac(dev.id, portId);
+}
+
+function simIfaces(dev) {
+  return isHost(dev) ? [hostIface(dev)] : l3Interfaces(dev);
+}
+
+// 初期 TTL: Windows の PC は 128、ルーター・スイッチは 255
+function simStartTtl(dev) {
+  if (dev.type === 'internet') return 116; // 途中で減ってから届く分
+  return isHost(dev) ? 128 : 255;
+}
+
+/**
+ * ブロードキャストが届く範囲。スイッチは受け取ったポート以外の、同じ VLAN のポート全部に流す
+ * @returns [[{ from, to, tag, state, vlan }]] 段ごと。state: relay(スイッチが受けて流す) / end(端末・ルーター) / drop
+ */
+function simFlood(net, startKey, startTag) {
+  const layers = [];
+  const visited = new Set();
+  const isBundled = (devId, portId) => {
+    const f = etherChannels(net).flagOf.get(`${devId}|${portId}`);
+    return f && f.flag === 'P' ? f.group : null;
+  };
+  // スイッチから出す。束ねたポートは1本だけ使い、受け取った束には返さない
+  const fanOut = (sw, vlan, inPortId) => {
+    const out = [];
+    const used = new Set();
+    const inGroup = inPortId ? isBundled(sw.id, inPortId) : null;
+    if (inGroup != null) used.add(inGroup);
+    sw.ports.forEach((p) => {
+      if (p.id === inPortId) return;
+      const outKey = portKey(sw.id, p.id);
+      const peer = net.cables.get(outKey);
+      if (!peer) return;
+      const tag = switchEgress(p, vlan);
+      if (tag === undefined || l2PortBlocked(net, sw, p.id, vlan)) return;
+      const g = isBundled(sw.id, p.id);
+      if (g != null) {
+        if (used.has(g)) return;
+        used.add(g);
+      }
+      out.push({ from: outKey, to: peer, tag });
+    });
+    return out;
+  };
+
+  let layer = isSviKey(net, startKey)
+    ? fanOut(simDev(net, startKey), Number(portIdFromPortKey(startKey).slice(4)), null)
+    : (net.links.get(startKey) || []).map((to) => ({ from: startKey, to, tag: startTag }));
+
+  while (layer.length) {
+    const next = [];
+    const cur = [];
+    layer.forEach((tx) => {
+      const id = `${tx.to}|${tx.tag}`;
+      if (visited.has(id)) return;
+      visited.add(id);
+      const { dev, port } = getPort(net, tx.to);
+      if (!dev || !port) return;
+      if (dev.type !== 'switch') {
+        cur.push({ ...tx, state: 'end' });
+        return;
+      }
+      const vlan = switchIngress(dev, port, tx.tag);
+      if (vlan === undefined) {
+        cur.push({ ...tx, state: 'drop', why: tx.tag != null && port.mode !== 'trunk' ? 'アクセスポートなのにタグ付きで届いた' : 'この VLAN を通さないポート(または VLAN が無い)' });
+        return;
+      }
+      const blk = l2PortBlocked(net, dev, port.id, vlan);
+      if (blk) {
+        const why = { blocked: 'STP でブロック中のポート', suspended: 'EtherChannel の設定違いで止まっているポート', storm: 'ループでストームが起きている' }[blk] || blk;
+        cur.push({ ...tx, state: 'drop', vlan, why });
+        return;
+      }
+      cur.push({ ...tx, state: 'relay', vlan });
+      next.push(...fanOut(dev, vlan, port.id));
+    });
+    if (cur.length) layers.push(cur);
+    layer = next;
+  }
+  return layers;
+}
+
+// 1回分のシミュレーションの組み立て役
+function simBuilder(net, opts) {
+  const events = [];
+  let step = 0;
+  const arpKnown = new Set(); // "機器ID|IP"
+  const label = (dev) => (dev ? dev.name : '?');
+  const macOwner = new Map();
+  net.devices.forEach((d) => {
+    if (isHost(d)) macOwner.set(d.mac, d.name);
+    else simIfaces(d).forEach((i) => macOwner.set(simMac(d, i.portId), `${d.name} ${simPortName(net, portKey(d.id, i.portId))}`));
+  });
+  const nameOf = (mac) => (mac === SIM_BCAST ? '全員(ブロードキャスト)' : macOwner.get(mac) || '');
+
+  const mkFrame = (src, dst, tag, key) => ({
+    src,
+    dst,
+    srcName: nameOf(src),
+    dstName: nameOf(dst),
+    tag: tag == null ? null : tag,
+    medium: portIdFromPortKey(key) === 'wlan' || (isHost(simDev(net, key)) && simDev(net, key).conn === 'wifi') ? 'Wi-Fi' : 'Ethernet',
+  });
+  const add = (e) => events.push({ step, ...e, from: { id: deviceIdFromPortKey(e.fromKey), key: e.fromKey, port: simPortName(net, e.fromKey) }, to: { id: deviceIdFromPortKey(e.toKey), key: e.toKey, port: simPortName(net, e.toKey) } });
+  const nextStep = () => { step += 1; };
+
+  // 経路のうち、機器から機器へ動くところだけ取り出す
+  const txOf = (path) => {
+    const list = [];
+    for (let i = 0; i + 1 < path.length; i++) {
+      if (deviceIdFromPortKey(path[i]) !== deviceIdFromPortKey(path[i + 1])) list.push({ from: path[i], to: path[i + 1] });
+    }
+    return list;
+  };
+
+  // スイッチを通るごとの VLAN とタグを付ける
+  const tagSegment = (seg, startTag, startKey) => {
+    let tag = startTag;
+    if (isSviKey(net, startKey)) {
+      const { port } = getPort(net, seg[0].from);
+      const t = switchEgress(port, Number(portIdFromPortKey(startKey).slice(4)));
+      tag = t === undefined ? null : t;
+    }
+    seg.forEach((tx, i) => {
+      tx.tag = tag == null ? null : tag;
+      const { dev, port } = getPort(net, tx.to);
+      if (dev.type !== 'switch') return;
+      tx.vlan = switchIngress(dev, port, tx.tag);
+      const nx = seg[i + 1];
+      if (!nx) return;
+      const t = switchEgress(getPort(net, nx.from).port, tx.vlan);
+      tag = t === undefined ? null : t;
+      tx.outTag = tag;
+    });
+  };
+
+  const switchNote = (tx, nx, dstMac, learnMac) => {
+    const inName = simPortName(net, tx.to);
+    const outName = simPortName(net, nx.from);
+    const parts = [];
+    if (learnMac) parts.push(`${inName} に ${nameOf(learnMac) || learnMac} がいると覚える(MAC アドレステーブル)`);
+    parts.push(`VLAN ${tx.vlan} の MAC アドレステーブルで宛先 ${nameOf(dstMac) || dstMac} を探し、${outName} だけに出す`);
+    if (tx.tag == null && tx.outTag != null) parts.push(`トランクなので VLAN ${tx.outTag} のタグを付ける`);
+    if (tx.tag != null && tx.outTag == null) parts.push('タグを外す');
+    return parts.join('。');
+  };
+
+  // ---- ARP ----
+
+  /**
+   * ARP で next hop の MAC を調べる。seg があれば返事が来る経路、無ければ誰も答えない
+   */
+  const arp = (dev, outIf, nh, seg, dstMac) => {
+    if (!opts.arp || arpKnown.has(`${dev.id}|${nh}`)) return true;
+    const startKey = portKey(dev.id, outIf.portId);
+    const srcMac = simMac(dev, outIf.portId);
+    const l4 = [['種類', 'ARP Request(1)'], ['送信元', `${outIf.realIp || outIf.ip} / ${srcMac}`], ['探しているIP', nh], ['宛先MAC', '00:00:00:00:00:00(まだ分からない)']];
+    const targetKey = seg ? seg[seg.length - 1].to : null;
+    const targetDevId = targetKey ? deviceIdFromPortKey(targetKey) : null;
+    simFlood(net, startKey, outIf.tag == null ? null : outIf.tag).forEach((layer) => {
+      nextStep();
+      layer.forEach((tx) => {
+        const to = simDev(net, tx.to);
+        let note;
+        const hit = to.id === targetDevId && tx.to === targetKey;
+        if (tx.state === 'drop') note = `捨てる: ${tx.why}`;
+        else if (hit) note = `「${nh} は自分」。${outIf.realIp || outIf.ip} の MAC も覚えて、返事をする`;
+        else if (tx.state === 'relay') note = `宛先が全員(ブロードキャスト)なので、VLAN ${tx.vlan} のほかのポート全部に流す`;
+        else note = `${nh} は自分ではないので捨てる`;
+        add({
+          fromKey: tx.from, toKey: tx.to, type: 'ARP', flow: `arp-${dev.id}-${nh}`,
+          info: `${nh} の MAC を教えて(全員へ)`, note,
+          frame: mkFrame(srcMac, SIM_BCAST, tx.tag, tx.from), ip: null, l4,
+          discard: tx.state === 'drop' || (tx.state === 'end' && !hit),
+        });
+      });
+    });
+    if (!seg) return false;
+    // 返事はユニキャスト(来た道を戻る)
+    const back = seg.slice().reverse();
+    back.forEach((tx, i) => {
+      nextStep();
+      const last = i === back.length - 1;
+      add({
+        fromKey: tx.to, toKey: tx.from, type: 'ARP', flow: `arpr-${dev.id}-${nh}`,
+        info: `${nh} は ${dstMac}`,
+        note: last ? `${nh} = ${dstMac} を ARP テーブルに覚える。これで本来のパケットを送れる` : `MAC アドレステーブルを見て ${simPortName(net, back[i + 1].to)} だけに出す`,
+        frame: mkFrame(dstMac, srcMac, tx.tag, tx.to), ip: null,
+        l4: [['種類', 'ARP Reply(2)'], ['送信元', `${nh} / ${dstMac}`], ['宛先', `${outIf.realIp || outIf.ip} / ${srcMac}`]],
+      });
+    });
+    arpKnown.add(`${dev.id}|${nh}`);
+    if (targetDevId) arpKnown.add(`${targetDevId}|${outIf.realIp || outIf.ip}`);
+    return true;
+  };
+
+  // ---- IP パケットの片道 ----
+
+  // 送信元の機器が使うインターフェースと次の宛先。ルーターは記録(outs)、端末・スイッチは自分の設定から
+  const egressOf = (dev, fromKey, endKey, pkt, outs) => {
+    const o = outs.get(dev.id);
+    if (o) return { outIf: o.outIf, nh: o.nh, how: o.how, pkt: o.pkt };
+    if (isHost(dev) || dev.type === 'switch') {
+      const outIf = isHost(dev) ? hostIface(dev) : switchSrcIf(dev, pkt.dst);
+      if (!outIf) return null;
+      const near = sameSubnet(outIf.ip, outIf.mask, pkt.dst);
+      const gw = isHost(dev) ? dev.gateway : dev.ios && dev.ios.defaultGateway;
+      return { outIf, nh: near ? pkt.dst : gw, how: near ? '同じネットワークなので直接送る' : `別のネットワークなのでデフォルトゲートウェイ ${gw} に渡す` };
+    }
+    // 記録が無い(WS3 から LAN へ戻るときなど): 両端のインターフェースから決める
+    if (!fromKey || !endKey) return null;
+    const mine = simIfaces(dev).filter((i) => i.portId === portIdFromPortKey(fromKey));
+    const peers = simIfaces(simDev(net, endKey)).filter((i) => i.portId === portIdFromPortKey(endKey));
+    for (const a of mine) {
+      const b = peers.find((x) => sameSubnet(a.ip, a.mask, x.ip));
+      if (b) return { outIf: a, nh: b.ip, how: 'つながっているネットワークの宛先' };
+    }
+    return mine.length && peers.length ? { outIf: mine[0], nh: peers[0].ip, how: '' } : null;
+  };
+
+  /**
+   * ph: { path, pkt: { src, dst }, trace: [記録], rewrite: { 機器ID: { src, dst, why } }, type, info, l4(pkt), proto, flow,
+   *       ttl, okNote(最後に受け取った機器の動き), fail(失敗の理由) }
+   */
+  const walk = (ph) => {
+    const outs = new Map();
+    (ph.trace || []).forEach((t) => { if (t.outIf) outs.set(t.dev, t); });
+    const path = ph.path && ph.path.length ? ph.path : [];
+    const list = txOf(path);
+    let pkt = { ...ph.pkt };
+    const firstDev = path.length ? simDev(net, path[0]) : null;
+    let ttl = ph.ttl || (firstDev ? simStartTtl(firstDev) : 128);
+    let hopped = false; // 送信元の機器を出たか
+    let i = 0;
+    let lastKey = path[0];
+
+    // 中継する機器の動き。pre: ルートを探す前(宛先の NAT) / post: 探した後(TTL・送信元の NAT)
+    const passL3 = (dev, eg) => {
+      const pre = [];
+      const post = [];
+      if (hopped && dev.type !== 'satellite') {
+        ttl -= 1;
+        if (dev.type !== 'internet') post.push(`TTL を1減らして ${ttl}`);
+      }
+      const before = { ...pkt };
+      const rw = ph.rewrite && ph.rewrite[dev.id];
+      const after = rw || (eg && eg.pkt);
+      if (after) pkt = { ...pkt, src: after.src, dst: after.dst };
+      const why = (rw && rw.why) || 'NAT';
+      const srcText = before.src !== pkt.src ? `送信元 ${before.src} → ${pkt.src}` : '';
+      const dstText = before.dst !== pkt.dst ? `宛先 ${before.dst} → ${pkt.dst}` : '';
+      if (srcText && dstText) pre.push(`${why}: ${srcText}、${dstText}`);
+      else if (dstText) pre.push(`${why}: ${dstText}`);
+      else if (srcText) post.push(`${why}: ${srcText}`);
+      return { pre, post };
+    };
+
+    while (i < list.length) {
+      const dev = simDev(net, list[i].from);
+      let j = i;
+      while (j < list.length - 1 && simDev(net, list[j].to).type === 'switch') j += 1;
+      const seg = list.slice(i, j + 1).map((x) => ({ ...x }));
+      // 届くのは線のつながったポート。スイッチの管理IP(SVI)宛てのときだけ、中の仮想ポート
+      const lastOfPath = path[path.length - 1];
+      const endKey = j === list.length - 1 && isSviKey(net, lastOfPath) ? lastOfPath : seg[seg.length - 1].to;
+      const endDev = simDev(net, endKey);
+
+      const space = dev.type === 'satellite' || dev.type === 'internet' || endDev.type === 'satellite' || endDev.type === 'internet';
+      const eg = space ? null : egressOf(dev, seg[0].from, endKey, pkt, outs);
+      const { pre, post } = passL3(dev, eg);
+      // 受け取ったルーターの動きを、直前のイベント(ルーターに着いたところ)に書き足す
+      const prev = hopped && events.length ? events[events.length - 1] : null;
+      if (prev && prev.to.id === dev.id) {
+        const parts = dev.type === 'satellite' ? ['電波を中継する(中身は見ない)'] : [];
+        if (eg && eg.how) {
+          if (!prev.sat) parts.push('自分宛ての MAC なので IP を見る');
+          parts.push(...pre, `宛先 ${pkt.dst} → ${eg.how}(${eg.outIf.ifName || simPortName(net, seg[0].from)} から出す)`, ...post);
+          parts.push(prev.sat ? 'イーサネットの MAC アドレスを付ける' : 'MAC アドレスを次の区間用に付け替える');
+        } else {
+          if (dev.type === 'ws3' && space) parts.push('宛先が LAN の外なので、衛星回線へ出す');
+          parts.push(...pre, ...post);
+        }
+        prev.note = parts.join('。');
+      }
+
+      let srcMac = null;
+      let dstMac = null;
+      if (space) {
+        seg.forEach((x) => { x.tag = null; });
+      } else {
+        const outIf = eg ? eg.outIf : { tag: null, portId: portIdFromPortKey(seg[0].from), ip: pkt.src };
+        const originKey = isSviKey(net, path[0]) && i === 0 ? path[0] : portKey(dev.id, outIf.portId);
+        tagSegment(seg, outIf.tag, originKey);
+        srcMac = simMac(dev, outIf.portId);
+        dstMac = simMac(endDev, portIdFromPortKey(endKey));
+        if (eg) arp(dev, outIf, eg.nh, seg, dstMac);
+      }
+
+      seg.forEach((tx, k) => {
+        nextStep();
+        const isLast = i + k === list.length - 1;
+        let note;
+        if (k < seg.length - 1) note = switchNote(tx, seg[k + 1], dstMac, opts.arp ? null : srcMac);
+        else if (isLast && !ph.fail) note = ph.okNote || '';
+        else note = `${label(endDev)} に届いた`;
+        add({
+          fromKey: tx.from, toKey: tx.to, type: ph.type, flow: ph.flow, info: typeof ph.info === 'function' ? ph.info(pkt) : ph.info, note,
+          frame: srcMac ? mkFrame(srcMac, dstMac, tx.tag, tx.from) : null,
+          link: srcMac ? '' : '衛星回線',
+          ip: { src: pkt.src, dst: pkt.dst, ttl, proto: ph.proto },
+          l4: ph.l4 || [],
+          sat: !srcMac,
+        });
+      });
+      hopped = true;
+      lastKey = seg[seg.length - 1].to;
+      i = j + 1;
+    }
+
+    if (!ph.fail) return true;
+
+    // ---- 失敗: 止まった機器で何が起きたか ----
+    const why = ph.fail.replace(/^往路\(Echo Request\)失敗: /, '');
+    const endKey = path.length ? path[path.length - 1] : null;
+    const at = endKey ? simDev(net, endKey) : net.deviceMap.get(ph.atId);
+    if (!at) return false;
+    let gaveArp = false;
+    if (!ph.noArpFail && !['satellite', 'internet'].includes(at.type) && !(hopped && isHost(at))) {
+      const eg = outs.get(at.id) || (isHost(at) || at.type === 'switch' ? egressOf(at, null, null, pkt, outs) : null);
+      const usable = eg && eg.outIf && isValidIp(eg.nh) && sameSubnet(eg.outIf.ip, eg.outIf.mask, eg.nh)
+        && !(isHost(at) && hostSetupProblem(net, at));
+      const prev = hopped && events.length ? events[events.length - 1] : null;
+      if (usable && eg.how && prev && prev.to.id === at.id) {
+        prev.note = `自分宛ての MAC なので IP を見る。宛先 ${pkt.dst} → ${eg.how}(${eg.outIf.ifName || simPortName(net, portKey(at.id, eg.outIf.portId))} から出そうとする)`;
+      }
+      if (usable && opts.arp && !arpKnown.has(`${at.id}|${eg.nh}`)) {
+        arp(at, eg.outIf, eg.nh, null, null);
+        gaveArp = eg.nh;
+      }
+    }
+    nextStep();
+    const k = lastKey && deviceIdFromPortKey(lastKey) === at.id ? lastKey : portKey(at.id, at.ports[0].id);
+    add({
+      fromKey: k, toKey: k, type: ph.type, flow: ph.flow, info: gaveArp ? `ARP の返事が来ない(${gaveArp})` : 'ここで止まった',
+      note: gaveArp ? `${gaveArp} の MAC が分からないので送れない。${why}` : why,
+      frame: null, ip: { src: pkt.src, dst: pkt.dst, ttl, proto: ph.proto }, l4: ph.l4 || [], drop: true,
+    });
+    return false;
+  };
+
+  return { events, add, nextStep, walk, mkFrame, txOf, tagSegment };
+}
+
+// network.js の判定を、記録を取りながら・統計を増やさずに実行する
+function simRun(fn) {
+  const prevQuiet = quietProbe;
+  quietProbe = true;
+  simTrace = [];
+  try {
+    const result = fn();
+    return { result, trace: simTrace };
+  } finally {
+    simTrace = null;
+    quietProbe = prevQuiet;
+  }
+}
+
+function simPhaseTrace(trace, proto, reply) {
+  return trace.filter((t) => t.pkt && t.pkt.proto === proto && Boolean(t.pkt.reply) === reply);
+}
+
+// WS3 から衛星に出るときの NAT(戻りはその逆)
+function simWs3Rewrite(net, path, srcIp, dstIp) {
+  const ws3 = (path || []).map((k) => simDev(net, k)).find((d) => d.type === 'ws3');
+  if (!ws3) return { go: null, back: null, global: srcIp };
+  const global = `${ws3.name} のグローバルIP`;
+  return {
+    global,
+    go: { [ws3.id]: { src: global, dst: dstIp, why: 'NAT' } },
+    back: { [ws3.id]: { src: dstIp, dst: srcIp, why: 'NAT(元に戻す)' } },
+  };
+}
+
+function simOutside(net, path) {
+  return (path || []).some((k) => simDev(net, k).type === 'satellite' || simDev(net, k).type === 'internet');
+}
+
+// ---- 種類ごと ----
+
+function simIcmp(net, b, o) {
+  const src = net.deviceMap.get(o.srcId);
+  const host = isHost(src);
+  const dstIp = o.dstIp || ((simIfaces(net.deviceMap.get(o.dstId) || { type: 'pc', ports: [{}] })[0] || {}).ip);
+  const { result: r, trace } = simRun(() => (host
+    ? (o.dstId ? pingCheck(net.devices, net.connections, o.srcId, o.dstId) : pingIp(net.devices, net.connections, o.srcId, dstIp, 1))
+    : routerPing(net.devices, net.connections, o.srcId, dstIp)));
+  const start = trace.find((t) => t.start === 'forward');
+  const rStart = trace.find((t) => t.start === 'reply');
+  const srcIp = (start && start.pkt.src) || r.srcIp || src.ports[0].ip || '0.0.0.0';
+  if (r.self || (r.success && !r.portPath)) return { success: true, message: r.message };
+  const l4 = (type, code) => [['種類', `${type}(タイプ ${code})`], ['識別子 / 番号', '1 / 1']];
+  const ph = { type: 'ICMP', proto: 'ICMP(1)' };
+  const outside = simOutside(net, r.portPath);
+  const rw = simWs3Rewrite(net, outside ? r.portPath : null, srcIp, dstIp);
+  const arrived = r.success || Boolean(r.replyPortPath);
+  b.walk({
+    ...ph, path: r.portPath || [portKey(src.id, src.ports[0].id)], pkt: { src: srcIp, dst: dstIp }, trace: simPhaseTrace(trace, 'icmp', false), rewrite: rw.go,
+    info: (k) => `Echo Request → ${k.dst}`, l4: l4('Echo Request', 8), flow: 'icmp-go',
+    okNote: '自分宛てなので受け取り、Echo Reply を送り返す', fail: arrived ? '' : r.message,
+  });
+  if (!arrived) return r;
+  const backPkt = rStart ? rStart.pkt : { src: dstIp, dst: rw.global };
+  const inet = outside ? net.devices.find((d) => d.type === 'internet') : null;
+  const ihost = inet && findInternetHost(inet, dstIp);
+  b.walk({
+    ...ph, path: r.replyPortPath, pkt: { src: backPkt.src, dst: backPkt.dst }, trace: simPhaseTrace(trace, 'icmp', true), rewrite: rw.back,
+    ttl: ihost ? (ihost.ttl || 115) + 1 : 0,
+    info: (k) => `Echo Reply → ${k.dst}`, l4: l4('Echo Reply', 0), flow: 'icmp-back',
+    okNote: '返事が届いた。ping 成功', fail: r.success ? '' : r.message,
+  });
+  return r;
+}
+
+function simTcp(net, b, o) {
+  const src = net.deviceMap.get(o.srcId);
+  const { result: r, trace } = simRun(() => tcpTest(net.devices, net.connections, o.srcId, o.dstIp, o.port));
+  const start = trace.find((t) => t.start === 'forward' && t.pkt.proto === 'tcp');
+  const rStart = trace.find((t) => t.start === 'reply' && t.pkt.proto === 'tcp');
+  const srcIp = (start && start.pkt.src) || r.srcIp;
+  const outside = simOutside(net, r.portPath);
+  const rw = simWs3Rewrite(net, outside ? r.portPath : null, srcIp, o.dstIp);
+  const refused = !r.success && Boolean(r.replyPortPath) && /待ち受けていません/.test(r.message);
+  const arrived = Boolean(r.replyPortPath);
+  const l4 = (sp, dp, flags) => [['送信元ポート', sp], ['宛先ポート', dp], ['フラグ', flags]];
+  const base = { type: 'TCP', proto: 'TCP(6)' };
+  const go = { path: r.portPath || [portKey(src.id, src.ports[0].id)], pkt: { src: srcIp, dst: o.dstIp }, trace: simPhaseTrace(trace, 'tcp', false), rewrite: rw.go };
+  b.walk({
+    ...base, ...go, info: (k) => `SYN → ${k.dst}:${o.port}`, l4: l4(49152, o.port, 'SYN'), flow: 'tcp-go',
+    okNote: refused ? `TCP/${o.port} では待ち受けていないので、RST(拒否)を返す` : `TCP/${o.port} で待ち受け中なので、SYN, ACK を返す`,
+    fail: arrived ? '' : r.message,
+  });
+  if (!arrived) return r;
+  const back = rStart ? rStart.pkt : { src: o.dstIp, dst: rw.global };
+  const lost = !r.success && !refused;
+  const ok = b.walk({
+    ...base, path: r.replyPortPath, pkt: { src: back.src, dst: back.dst }, trace: simPhaseTrace(trace, 'tcp', true), rewrite: rw.back,
+    info: refused ? 'RST, ACK(接続を拒否)' : 'SYN, ACK', l4: l4(o.port, 49152, refused ? 'RST, ACK' : 'SYN, ACK'), flow: 'tcp-back',
+    okNote: refused ? '接続を断られた。ここまでは届いているので、経路は正しい' : '相手も準備OK。最後に ACK を返す',
+    fail: lost ? r.message : '',
+  });
+  if (!ok || refused) return r;
+  b.walk({ ...base, ...go, info: (k) => `ACK → ${k.dst}:${o.port}`, l4: l4(49152, o.port, 'ACK'), flow: 'tcp-go', okNote: '3ウェイハンドシェイク完了。ここから通信できる' });
+  return r;
+}
+
+function simDns(net, b, o) {
+  const src = net.deviceMap.get(o.srcId);
+  const { result: r } = simRun(() => nslookup(net.devices, net.connections, o.srcId, o.name, o.server));
+  const server = (o.server || hostDnsServer(src) || '').trim();
+  const srcIp = src.ports[0].ip;
+  const path = r.portPath || [portKey(src.id, src.ports[0].id)];
+  const outside = simOutside(net, path);
+  const rw = simWs3Rewrite(net, outside ? path : null, srcIp, r.upstream || server);
+  const proxied = r.upstream && r.upstream !== r.server;
+  if (proxied) {
+    Object.values(rw.go)[0].why = 'DNS の中継';
+    Object.assign(Object.values(rw.back)[0], { src: server, why: 'DNS の中継' });
+  }
+  const replied = Boolean(r.replyPortPath);
+  b.walk({
+    type: 'DNS', proto: 'UDP(17)', path, pkt: { src: srcIp, dst: server }, rewrite: rw.go,
+    info: `${o.name} の IP は?`, l4: [['送信元ポート', 49153], ['宛先ポート', '53(DNS)'], ['問い合わせ', `${o.name}(A レコード)`]], flow: 'dns-go',
+    okNote: r.ip ? `${o.name} = ${r.ip} を見つけたので返事をする` : `${o.name} は登録が無いので「存在しない」と返事をする`, fail: replied ? '' : r.message,
+    noArpFail: !isValidIp(server),
+  });
+  if (!replied) return r;
+  b.walk({
+    type: 'DNS', proto: 'UDP(17)', path: r.replyPortPath, pkt: { src: r.upstream, dst: rw.global }, rewrite: rw.back,
+    info: r.ip ? `${o.name} = ${r.ip}` : '存在しない名前', l4: [['送信元ポート', '53(DNS)'], ['宛先ポート', 49153], ['答え', r.ip || 'NXDOMAIN(存在しない)']], flow: 'dns-back',
+    okNote: r.ip ? `${o.name} の IP が分かった` : '名前が見つからなかった',
+  });
+  return r;
+}
+
+function simDhcp(net, b, o) {
+  const host = net.deviceMap.get(o.srcId);
+  const info = host.dhcpInfo || {};
+  const startKey = portKey(host.id, host.ports[0].id);
+  const l4 = (msg, client, more) => [['メッセージ', msg], ['ポート', client ? '68 → 67(UDP)' : '67 → 68(UDP)'], ['PC の MAC(chaddr)', host.mac], ...(more || [])];
+
+  // 配る役(WS3 / ルーター)と、PC から見て最初に受け取るインターフェース
+  let recvKey = null;
+  let recvIf = null;
+  let relay = null;
+  if (host.conn === 'wifi') {
+    const a = net.assoc.get(host.id);
+    if (a && a.ok) {
+      recvIf = l3Interfaces(a.ws3).find((i) => i.portId === 'wlan');
+      recvKey = portKey(a.ws3.id, 'wlan');
+    }
+  } else {
+    const ws3 = net.devices.find((d) => d.type === 'ws3' && l2Search(net, startKey, null, (k, t) => k === portKey(d.id, 'p0') && t === null));
+    if (ws3) {
+      recvIf = l3Interfaces(ws3).find((i) => i.portId === 'p0');
+      recvKey = portKey(ws3.id, 'p0');
+    } else {
+      const f = dhcpFindRouter(net, startKey);
+      if (f.ok) {
+        recvIf = f.recvIf;
+        recvKey = portKey(recvIf.deviceId, recvIf.portId);
+        if (f.relay) relay = { router: f.relay.router, server: f.server, serverIp: f.serverIp, giaddr: f.relay.giaddr };
+      }
+    }
+  }
+  const ok = Boolean(info.ok && recvIf);
+  const recvDev = recvIf ? net.deviceMap.get(recvIf.deviceId) : null;
+  const ip = ok ? host.ports[0].ip : '';
+  const downPath = ok ? l2Search(net, startKey, null, ifaceTarget(recvIf)) : null;
+
+  const broadcast = (msg, line, more, hitNote) => {
+    simFlood(net, startKey, null).forEach((layer) => {
+      b.nextStep();
+      layer.forEach((tx) => {
+        const to = simDev(net, tx.to);
+        const hit = ok && tx.to === recvKey && tx.tag === recvIf.tag;
+        let note;
+        if (tx.state === 'drop') note = `捨てる: ${tx.why}`;
+        else if (tx.state === 'relay') note = `ブロードキャストなので、VLAN ${tx.vlan} のほかのポート全部に流す`;
+        else if (hit) note = hitNote;
+        else note = to.type === 'router' ? 'DHCP のプールも ip helper-address も使えないので捨てる(ルーターはブロードキャストを通さない)' : 'DHCP サーバーではないので捨てる';
+        b.add({
+          fromKey: tx.from, toKey: tx.to, type: 'DHCP', flow: `dhcp-${msg}`, info: line, note,
+          frame: b.mkFrame(host.mac, SIM_BCAST, tx.tag, tx.from),
+          ip: { src: '0.0.0.0', dst: '255.255.255.255', ttl: 128, proto: 'UDP(17)' }, l4: l4(msg, true, more),
+          discard: tx.state === 'drop' || (tx.state === 'end' && !hit),
+        });
+      });
+    });
+  };
+  const viaRelay = (msg, line, more, toServer, okNote) => {
+    const [a, dst] = toServer ? [relay.router, relay.serverIp] : [relay.server, relay.giaddr];
+    const { result, trace } = simRun(() => routerPing(net.devices, net.connections, a.id, dst));
+    if (!result.portPath) return;
+    b.walk({
+      type: 'DHCP', proto: 'UDP(17)', path: result.portPath, trace: simPhaseTrace(trace, 'icmp', false).map((t) => ({ ...t, pkt: null })),
+      pkt: { src: toServer ? relay.giaddr : relay.serverIp, dst }, info: line, flow: `dhcp-relay-${msg}`,
+      l4: [['メッセージ', msg], ['ポート', '67 → 67(UDP)'], ['PC の MAC(chaddr)', host.mac], ['giaddr(中継したルーター)', relay.giaddr], ...(more || [])], okNote,
+    });
+  };
+  const down = (msg, line, more, okNote) => {
+    const seg = b.txOf(downPath);
+    b.tagSegment(seg, null, startKey);
+    const srcMac = simMac(recvDev, recvIf.portId);
+    seg.slice().reverse().forEach((tx, i, all) => {
+      b.nextStep();
+      b.add({
+        fromKey: tx.to, toKey: tx.from, type: 'DHCP', flow: `dhcp-${msg}`, info: line,
+        note: i === all.length - 1 ? okNote : `MAC アドレステーブルを見て ${simPortName(net, all[i + 1].to)} だけに出す`,
+        frame: b.mkFrame(srcMac, host.mac, tx.tag, tx.to),
+        ip: { src: recvIf.ip, dst: ip, ttl: 255, proto: 'UDP(17)' }, l4: l4(msg, false, more),
+      });
+    });
+  };
+
+  const linked = (net.links.get(startKey) || []).length > 0;
+  const offer = [['配るアドレス', `${ip} / ${host.ports[0].mask}`], ['ゲートウェイ', host.gateway || 'なし'], ['DNS サーバー', info.dns || 'なし']];
+  if (linked) {
+    broadcast('DHCP Discover', 'DHCP サーバーいますか?(全員へ)', null, relay
+      ? `ip helper-address があるので、${relay.serverIp} 宛てのユニキャストに変えて中継する(giaddr に ${relay.giaddr} を書く)`
+      : `空いているアドレス ${ip} を選んで、Offer を返す`);
+  }
+  if (!ok) {
+    b.nextStep();
+    b.add({
+      fromKey: startKey, toKey: startKey, type: 'DHCP', flow: 'dhcp-fail', info: 'Offer が来ない', drop: true,
+      note: `返事が無いので、自動構成アドレス(169.254.x.x)になる。${info.message || ''}`, frame: null, ip: null, l4: l4('DHCP Discover', true),
+    });
+    return { success: false, message: info.message || 'DHCP でアドレスを取得できませんでした' };
+  }
+  if (relay) {
+    viaRelay('DHCP Discover', `Discover を ${relay.serverIp} へ中継`, null, true, `giaddr ${relay.giaddr} のネットワーク用のプールから ${ip} を選び、Offer を返す`);
+    viaRelay('DHCP Offer', `Offer: ${ip}`, offer, false, 'リレーのルーターが受け取り、PC のいる側へ渡す');
+  }
+  down('DHCP Offer', `Offer: ${ip} はどう?`, offer, 'このアドレスを使うことに決める');
+  broadcast('DHCP Request', `${ip} を使います(全員へ)`, [['ほしいアドレス', ip], ['選んだサーバー', info.serverIp || '']], relay
+    ? `Request も ${relay.serverIp} へ中継する`
+    : `${ip} をこの PC に貸したと記録して、Ack を返す`);
+  if (relay) {
+    viaRelay('DHCP Request', `Request を ${relay.serverIp} へ中継`, [['ほしいアドレス', ip]], true, `${ip} をこの PC に貸したと記録して、Ack を返す(show ip dhcp binding に載る)`);
+    viaRelay('DHCP Ack', `Ack: ${ip}`, offer, false, 'リレーのルーターが受け取り、PC のいる側へ渡す');
+  }
+  down('DHCP Ack', `Ack: ${ip} を貸します`, offer, `IP アドレス ${ip} が決まった(Discover → Offer → Request → Ack)`);
+  return { success: true, message: `${info.server} から ${ip} を取得` };
+}
+
+/**
+ * シミュレーションのイベント列を作る
+ * jobs: [{ type: 'icmp'|'tcp'|'dns'|'dhcp', srcId, dstId?, dstIp?, port?, name?, server? }]
+ * opts: { arp: ARP も出すか }
+ * @returns { events, steps, success, message }
+ */
+function simulatePackets(devices, connections, jobs, opts) {
+  const net = makeNet(devices, connections);
+  const b = simBuilder(net, { arp: true, ...opts });
+  const run = { icmp: simIcmp, tcp: simTcp, dns: simDns, dhcp: simDhcp };
+  let last = { success: false, message: '' };
+  for (const job of jobs) {
+    last = run[job.type](net, b, job);
+    if (!last.success) break;
+  }
+  return { events: b.events, steps: b.events.length ? b.events[b.events.length - 1].step : 0, success: last.success, message: last.message };
+}
