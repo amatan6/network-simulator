@@ -9,7 +9,7 @@
  */
 
 const IOS_QUICK = {
-  router: ['enable', 'configure terminal', 'show ip interface brief', 'show ip route', 'show ip ospf neighbor', 'show access-lists', 'show ip nat translations', 'show running-config', 'end'],
+  router: ['enable', 'configure terminal', 'show ip interface brief', 'show ip route', 'show ip ospf neighbor', 'show access-lists', 'show ip nat translations', 'show ip dhcp binding', 'show running-config', 'end'],
   switch: ['enable', 'configure terminal', 'show vlan brief', 'show interfaces trunk', 'show spanning-tree', 'show etherchannel summary', 'show mac address-table', 'show running-config', 'end'],
 };
 
@@ -25,6 +25,7 @@ const IOS_MODE_SUFFIX = {
   router: '(config-router)#',
   'nacl-std': '(config-std-nacl)#',
   'nacl-ext': '(config-ext-nacl)#',
+  dhcp: '(dhcp-config)#',
 };
 
 const IOS_SUB_MODES = ['if', 'range', 'subif', 'svi', 'vlan', 'router', 'nacl-std', 'nacl-ext'];
@@ -260,6 +261,15 @@ function iosShowTree(device, priv) {
         statistics: { h: 'NAT の設定と統計', run: showNatStatistics },
       },
     };
+    k.ip.k.dhcp = {
+      h: 'DHCP サーバーの情報',
+      k: {
+        binding: { h: '配ったアドレスの一覧', run: showDhcpBinding },
+        pool: { h: 'プールの設定と使用数', arg: '<プール名>', run: showDhcpPool },
+        conflict: { h: '重なっていたアドレス', run: showDhcpConflict },
+        server: { h: 'DHCP の統計', k: { statistics: { h: 'メッセージの数', run: showDhcpStats } } },
+      },
+    };
     k['access-lists'] = { h: 'ACL の一覧と当たった数', arg: '<ACL 番号/名前>', run: showAccessLists };
     k.arp = { h: 'ARPテーブル', run: showArp };
   }
@@ -290,7 +300,13 @@ function iosExecTree(device, priv) {
       k.clear = {
         h: '表やカウンターを消す',
         k: {
-          ip: { h: 'IP', k: { nat: { h: 'NAT', k: { translation: { h: '変換表', k: { '*': { h: '全部消す', run: clearNat } } } } } } },
+          ip: {
+            h: 'IP',
+            k: {
+              nat: { h: 'NAT', k: { translation: { h: '変換表', k: { '*': { h: '全部消す', run: clearNat } } } } },
+              dhcp: { h: 'DHCP', k: { binding: { h: '配ったアドレス', k: { '*': { h: '全部消す(PC は取り直す)', run: clearDhcpBinding } } } } },
+            },
+          },
           'access-list': { h: 'ACL', k: { counters: { h: '当たった数を0にする', arg: '<ACL>', run: clearAclCounters } } },
         },
       };
@@ -374,6 +390,22 @@ function iosConfigTree(device) {
       k: { standard: { h: '標準ACL', arg: '<名前>', run: cfgNoIpAccessList }, extended: { h: '拡張ACL', arg: '<名前>', run: cfgNoIpAccessList } },
     };
     const natSource = (stat, list) => ({ h: 'inside のアドレスを変換', k: { source: { h: '送信元を変換', k: { static: { h: '静的NAT(1対1)', arg: '<内側のIP> <外側のIP>', run: stat }, list: { h: 'ACL に当たるアドレスを変換', arg: '<ACL> interface <IF> overload | pool <名前> [overload]', run: list } } } } });
+    k.ip.k.dhcp = {
+      h: 'DHCP サーバー',
+      k: {
+        pool: { h: 'アドレスを配るプールを作る/設定する', arg: '<プール名>', run: cfgDhcpPool },
+        'excluded-address': { h: '配らないアドレス(ルーターやサーバーの分)', arg: '<開始IP> [終了IP]', run: cfgDhcpExcluded },
+      },
+    };
+    k.no.k.ip.k.dhcp = {
+      h: 'DHCP サーバーの設定を消す',
+      k: {
+        pool: { h: 'プールを消す', arg: '<プール名>', run: cfgNoDhcpPool },
+        'excluded-address': { h: '除外をやめる', arg: '<開始IP> [終了IP]', run: cfgNoDhcpExcluded },
+      },
+    };
+    k.service = { h: 'サービスの設定', k: { dhcp: { h: 'DHCP サーバー/リレーを動かす(既定でON)', run: (c) => cfgServiceDhcp(c, true) } } };
+    k.no.k.service = { h: 'サービスを止める', k: { dhcp: { h: 'DHCP サーバー/リレーを止める', run: (c) => cfgServiceDhcp(c, false) } } };
     k.ip.k.nat = {
       h: 'NAT',
       k: {
@@ -479,6 +511,7 @@ function iosInterfaceTree(device, mode) {
         address: { h: 'IPアドレスを付ける', arg: '<IPアドレス> <サブネットマスク>', run: ifIpAddress },
         'access-group': { h: 'ACL をこのインターフェースに付ける', arg: '<ACL> in|out', run: ifAccessGroup },
         nat: { h: 'NAT の内側/外側', k: { inside: { h: '内側(プライベート側)', run: (c) => ifNat(c, 'inside') }, outside: { h: '外側(インターネット側)', run: (c) => ifNat(c, 'outside') } } },
+        'helper-address': { h: 'DHCP リレー(ブロードキャストをこの DHCP サーバーへ中継)', arg: '<DHCP サーバーのIP>', run: ifHelper },
       },
     };
     k.no.k.ip = {
@@ -487,6 +520,7 @@ function iosInterfaceTree(device, mode) {
         address: { h: 'IPアドレスを消す', arg: '<IPアドレス> <マスク>', run: ifNoIpAddress },
         'access-group': { h: 'ACL を外す', arg: '[ACL] in|out', run: ifNoAccessGroup },
         nat: { h: 'NAT の内側/外側をやめる', k: { inside: { h: '内側をやめる', run: (c) => ifNat(c, '') }, outside: { h: '外側をやめる', run: (c) => ifNat(c, '') } } },
+        'helper-address': { h: 'DHCP リレーをやめる', arg: '[IPアドレス]', run: ifNoHelper },
       },
     };
     if (mode === 'subif') {
@@ -537,6 +571,7 @@ function iosTree(device, mode) {
   if (mode === 'router') return iosRouterTree(device);
   if (mode === 'nacl-std') return iosAclTree('standard');
   if (mode === 'nacl-ext') return iosAclTree('extended');
+  if (mode === 'dhcp') return iosDhcpPoolTree();
   return iosInterfaceTree(device, mode);
 }
 
@@ -1286,6 +1321,7 @@ function iosRunningConfig(device) {
   const L = ['!', 'version 15.2', 'no service timestamps log datetime msec', 'no service timestamps debug datetime msec', 'no service password-encryption', '!', `hostname ${device.name}`, '!'];
   if (device.ios.enableSecret) L.push(`enable secret 5 ${fakeMd5Crypt(device.ios.enableSecret)}`, '!');
   if (!device.ios.domainLookup) L.push('no ip domain-lookup', '!');
+  if (device.type === 'router') L.push(...iosDhcpConfigLines(device));
   if (device.type === 'router') {
     device.ports.forEach((p) => {
       L.push(`interface ${fullIfName(p.name)}`);
@@ -2613,6 +2649,7 @@ async function clearAclCounters(c) {
 // running-config: インターフェースの ACL / NAT の行
 function iosIfAclNatLines(cfg) {
   const L = [];
+  (cfg.helpers || []).forEach((h) => L.push(` ip helper-address ${h}`));
   if (cfg.aclIn) L.push(` ip access-group ${cfg.aclIn} in`);
   if (cfg.aclOut) L.push(` ip access-group ${cfg.aclOut} out`);
   if (cfg.nat) L.push(` ip nat ${cfg.nat}`);
@@ -2987,5 +3024,299 @@ function iosStpGlobalLines(device) {
     .forEach((v) => L.push(`spanning-tree vlan ${v} priority ${device.stp.priorities[v]}`));
   device.stp.disabled.slice().sort((a, b) => a - b).forEach((v) => L.push(`no spanning-tree vlan ${v}`));
   L.push('!');
+  return L;
+}
+
+// ---- DHCP サーバー / リレー ----
+
+function iosDhcp(device) {
+  if (!device.dhcp) device.dhcp = { pools: [], excluded: [], disabled: false };
+  return device.dhcp;
+}
+
+function iosCurPool(c) {
+  return iosDhcp(c.device).pools.find((p) => p.name === c.st.pool) || null;
+}
+
+async function cfgDhcpPool(c) {
+  const name = c.rest[0];
+  if (!name) return iosOut(c.device, '% Incomplete command.');
+  if (c.rest.length > 1) return iosBad(c, 1);
+  const d = iosDhcp(c.device);
+  if (!d.pools.some((p) => p.name === name)) {
+    d.pools.push({ name, network: '', mask: '', defaultRouter: '', dns: [], domain: '', lease: '' });
+    iosApplied();
+  }
+  c.st.mode = 'dhcp';
+  c.st.pool = name;
+  return null;
+}
+
+async function cfgNoDhcpPool(c) {
+  const name = c.rest[0];
+  if (!name) return iosOut(c.device, '% Incomplete command.');
+  const d = iosDhcp(c.device);
+  if (!d.pools.some((p) => p.name === name)) return iosOut(c.device, `%DHCP pool ${name} does not exist.`);
+  d.pools = d.pools.filter((p) => p.name !== name);
+  iosApplied();
+  return null;
+}
+
+function dhcpRangeArgs(c) {
+  const N = window.NetLogic;
+  const [a, b] = c.rest;
+  if (!a) return { err: iosOut(c.device, '% Incomplete command.  (例: ip dhcp excluded-address 192.168.10.1 192.168.10.10)') };
+  if (!N.isValidIp(a)) return { err: iosBad(c, 0) };
+  if (b != null && !N.isValidIp(b)) return { err: iosBad(c, 1) };
+  if (b != null && N.ipToInt(b) < N.ipToInt(a)) return { err: iosOut(c.device, '% Low address is greater than high address') };
+  return { start: a, end: b || a };
+}
+
+async function cfgDhcpExcluded(c) {
+  const r = dhcpRangeArgs(c);
+  if (r.err) return r.err;
+  const d = iosDhcp(c.device);
+  if (!d.excluded.some((e) => e.start === r.start && e.end === r.end)) d.excluded.push({ start: r.start, end: r.end });
+  iosApplied();
+  return null;
+}
+
+async function cfgNoDhcpExcluded(c) {
+  const r = dhcpRangeArgs(c);
+  if (r.err) return r.err;
+  const d = iosDhcp(c.device);
+  d.excluded = d.excluded.filter((e) => !(e.start === r.start && e.end === r.end));
+  iosApplied();
+  return null;
+}
+
+async function cfgServiceDhcp(c, on) {
+  iosDhcp(c.device).disabled = !on;
+  iosApplied();
+  return null;
+}
+
+// network 192.168.10.0 255.255.255.0 / network 192.168.10.0 /24
+async function dhcpNetwork(c) {
+  const N = window.NetLogic;
+  const pool = iosCurPool(c);
+  const [net, m] = c.rest;
+  if (!net || !m) return iosOut(c.device, '% Incomplete command.  (例: network 192.168.10.0 255.255.255.0)');
+  if (!N.isValidIp(net)) return iosBad(c, 0);
+  let mask = m;
+  if (/^\/\d+$/.test(m)) {
+    const len = Number(m.slice(1));
+    if (len < 1 || len > 30) return iosBad(c, 1);
+    mask = N.intToIp(len === 0 ? 0 : (0xffffffff << (32 - len)) >>> 0);
+  }
+  if (!validMask(mask)) return iosBad(c, 1);
+  const base = N.intToIp((N.ipToInt(net) & N.ipToInt(mask)) >>> 0);
+  if (base !== net) return iosOut(c.device, `% ${net} はネットワークアドレスではありません(${base} を指定します)`);
+  const other = iosDhcp(c.device).pools.find((p) => p !== pool && p.network === base && p.mask === mask);
+  if (other) return iosOut(c.device, `% ${base}/${N.maskLength(mask)} は、ほかのプール(${other.name})で使っています`);
+  pool.network = base;
+  pool.mask = mask;
+  iosApplied();
+  return null;
+}
+
+async function dhcpDefaultRouter(c) {
+  const N = window.NetLogic;
+  const pool = iosCurPool(c);
+  if (!c.rest[0]) return iosOut(c.device, '% Incomplete command.');
+  if (!N.isValidIp(c.rest[0])) return iosBad(c, 0);
+  pool.defaultRouter = c.rest[0];
+  iosApplied();
+  if (pool.network && !N.ipInNetwork(c.rest[0], pool.network, pool.mask)) {
+    log(`⚠ default-router ${c.rest[0]} は、プール ${pool.name} のネットワーク(${pool.network})の外です。PC はゲートウェイに届きません`);
+  }
+  return null;
+}
+
+async function dhcpDnsServer(c) {
+  const N = window.NetLogic;
+  const pool = iosCurPool(c);
+  if (!c.rest.length) return iosOut(c.device, '% Incomplete command.');
+  const bad = c.rest.findIndex((x) => !N.isValidIp(x));
+  if (bad >= 0) return iosBad(c, bad);
+  pool.dns = c.rest.slice(0, 8);
+  iosApplied();
+  return null;
+}
+
+async function dhcpDomainName(c) {
+  if (!c.rest[0]) return iosOut(c.device, '% Incomplete command.');
+  iosCurPool(c).domain = c.rest[0];
+  iosApplied();
+  return null;
+}
+
+async function dhcpLease(c) {
+  const v = c.rest.join(' ');
+  if (!v) return iosOut(c.device, '% Incomplete command.');
+  if (!/^(infinite|\d+( \d+){0,2})$/i.test(v)) return iosBad(c, 0);
+  iosCurPool(c).lease = v.toLowerCase();
+  iosApplied();
+  return null;
+}
+
+function dhcpNoField(field, empty) {
+  return async (c) => {
+    iosCurPool(c)[field] = empty;
+    iosApplied();
+    return null;
+  };
+}
+
+function iosDhcpPoolTree() {
+  return {
+    k: {
+      network: { h: '配るネットワーク', arg: '<ネットワーク> <マスク | /長さ>', run: dhcpNetwork },
+      'default-router': { h: 'PC に教えるデフォルトゲートウェイ', arg: '<IPアドレス>', run: dhcpDefaultRouter },
+      'dns-server': { h: 'PC に教える DNS サーバー', arg: '<IPアドレス> [IPアドレス...]', run: dhcpDnsServer },
+      'domain-name': { h: 'PC に教えるドメイン名', arg: '<名前>', run: dhcpDomainName },
+      lease: { h: '貸す期間(この画面では期限切れなし)', arg: '<日 [時間 [分]] | infinite>', run: dhcpLease },
+      no: {
+        h: '設定を取り消す',
+        k: {
+          network: { h: 'ネットワークを消す', arg: '[ネットワーク マスク]', run: async (c) => { const p = iosCurPool(c); p.network = ''; p.mask = ''; iosApplied(); return null; } },
+          'default-router': { h: 'ゲートウェイを消す', arg: '[IPアドレス]', run: dhcpNoField('defaultRouter', '') },
+          'dns-server': { h: 'DNS サーバーを消す', arg: '[IPアドレス]', run: dhcpNoField('dns', []) },
+          'domain-name': { h: 'ドメイン名を消す', arg: '[名前]', run: dhcpNoField('domain', '') },
+          lease: { h: '期間を既定(1日)に戻す', run: dhcpNoField('lease', '') },
+        },
+      },
+      ...iosCommonConfigKeys(),
+    },
+  };
+}
+
+async function ifHelper(c) {
+  const N = window.NetLogic;
+  const ip = c.rest[0];
+  if (!ip) return iosOut(c.device, '% Incomplete command.');
+  if (!N.isValidIp(ip)) return iosBad(c, 0);
+  iosCurL3(c).forEach((x) => {
+    if (!x.helpers) x.helpers = [];
+    if (!x.helpers.includes(ip)) x.helpers.push(ip);
+  });
+  iosApplied();
+  return null;
+}
+
+async function ifNoHelper(c) {
+  const ip = c.rest[0];
+  iosCurL3(c).forEach((x) => {
+    x.helpers = ip ? (x.helpers || []).filter((h) => h !== ip) : [];
+    if (!x.helpers.length) delete x.helpers;
+  });
+  iosApplied();
+  return null;
+}
+
+async function showDhcpBinding(c) {
+  const N = window.NetLogic;
+  refreshDhcp();
+  const list = N.dhcpBindings(state.devices, c.device.id);
+  const lines = [
+    'Bindings from all pools not associated with VRF:',
+    'IP address       Client-ID/              Lease expiration        Type',
+    '                 Hardware address',
+  ];
+  list.forEach((b) => {
+    lines.push(`${b.ip.padEnd(17)}${('01' + ciscoMac(b.mac).replace(/\./g, '')).replace(/(.{4})/g, '$1.').replace(/\.$/, '').padEnd(24)}${'--'.padEnd(24)}Automatic`);
+  });
+  if (list.length) {
+    lines.push('');
+    list.forEach((b) => lines.push(`※ ${b.ip} = ${b.host}${b.relay ? `(${b.relay} からリレー)` : ''}`));
+  }
+  await iosOut(c.device, ...lines);
+}
+
+async function showDhcpPool(c) {
+  const N = window.NetLogic;
+  refreshDhcp();
+  const want = c.rest[0];
+  const d = iosDhcp(c.device);
+  const pools = d.pools.filter((p) => !want || p.name === want);
+  if (want && !pools.length) return iosOut(c.device, `%DHCP pool ${want} does not exist.`);
+  const binds = N.dhcpBindings(state.devices, c.device.id);
+  const lines = [];
+  pools.forEach((p) => {
+    lines.push('', `Pool ${p.name} :`);
+    lines.push(' Utilization mark (high/low)    : 100 / 0');
+    lines.push(' Subnet size (first/next)       : 0 / 0');
+    if (!p.network) {
+      lines.push(' Total addresses                : 0', ' Leased addresses               : 0', ' Pending event                  : none', ' 0 subnet is currently in the pool :');
+      return;
+    }
+    const size = Math.max(0, 2 ** (32 - N.maskLength(p.mask)) - 2);
+    const used = binds.filter((b) => b.pool === p.name).length;
+    const first = N.ipToInt(p.network) + 1;
+    const last = N.ipToInt(p.network) + size;
+    lines.push(` Total addresses                : ${size}`);
+    lines.push(` Leased addresses               : ${used}`);
+    lines.push(' Pending event                  : none');
+    lines.push(' 1 subnet is currently in the pool :');
+    lines.push(' Current index        IP address range                    Leased addresses');
+    const next = binds.filter((b) => b.pool === p.name).reduce((m, b) => Math.max(m, N.ipToInt(b.ip) + 1), first);
+    lines.push(` ${N.intToIp(next).padEnd(21)}${(N.intToIp(first) + '      - ' + N.intToIp(last)).padEnd(36)}${used}`);
+  });
+  if (!pools.length) lines.push('% DHCP プールがありません(ip dhcp pool <名前> で作ります)');
+  await iosOut(c.device, ...lines);
+}
+
+async function showDhcpConflict(c) {
+  await iosOut(c.device, 'IP address        Detection method   Detection time          VRF', '※ このシミュレーターでは、使用中のアドレスは最初から配らないため、重なりは起きません');
+}
+
+async function showDhcpStats(c) {
+  const n = window.NetLogic.dhcpBindings(state.devices, c.device.id).length;
+  await iosOut(c.device,
+    `Memory usage         ${4096 + n * 512}`,
+    `Address pools        ${iosDhcp(c.device).pools.length}`,
+    'Database agents      0',
+    `Automatic bindings   ${n}`,
+    'Manual bindings      0',
+    'Expired bindings     0',
+    'Malformed messages   0',
+    'Secure arp entries   0',
+    '',
+    'Message              Received',
+    `DHCPDISCOVER         ${n}`,
+    `DHCPREQUEST          ${n}`,
+    'DHCPDECLINE          0',
+    'DHCPRELEASE          0',
+    'DHCPINFORM           0',
+    '',
+    'Message              Sent',
+    `DHCPOFFER            ${n}`,
+    `DHCPACK              ${n}`,
+    'DHCPNAK              0');
+}
+
+async function clearDhcpBinding(c) {
+  refreshDhcp();
+  log(`${c.device.name}: clear ip dhcp binding * — 配った記録を消しました。PC は取り直します(このシミュレーターでは同じアドレスになります)`);
+  return null;
+}
+
+// running-config: DHCP サーバー
+function iosDhcpConfigLines(device) {
+  const d = device.dhcp;
+  if (!d) return [];
+  const L = [];
+  if (d.disabled) L.push('no service dhcp', '!');
+  d.excluded.forEach((e) => L.push(`ip dhcp excluded-address ${e.start}${e.end !== e.start ? ` ${e.end}` : ''}`));
+  if (d.excluded.length) L.push('!');
+  d.pools.forEach((p) => {
+    L.push(`ip dhcp pool ${p.name}`);
+    if (p.network) L.push(` network ${p.network} ${p.mask}`);
+    if (p.defaultRouter) L.push(` default-router ${p.defaultRouter}`);
+    if (p.dns && p.dns.length) L.push(` dns-server ${p.dns.join(' ')}`);
+    if (p.domain) L.push(` domain-name ${p.domain}`);
+    if (p.lease) L.push(` lease ${p.lease}`);
+  });
+  if (d.pools.length) L.push('!');
   return L;
 }

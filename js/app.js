@@ -886,6 +886,7 @@ function renderConfigPanel() {
     html += '<button id="cfg-add-route">+ ルートを追加</button>';
     html += renderOspfSummary(device);
     html += renderAclNatSummary(device);
+    html += renderDhcpSummary(device);
     html += renderConsole(device);
   } else if (device.type === 'switch') {
     ensureMirror(device);
@@ -1029,7 +1030,7 @@ function renderHostConfig(device) {
   if (device.ipMode === 'dhcp') {
     const info = device.dhcpInfo || {};
     html += info.ok
-      ? `<p class="port-status"><span class="lamp up"></span>${escapeHtml(info.server)} からDHCPで取得</p>`
+      ? `<p class="port-status"><span class="lamp up"></span>${escapeHtml(info.server)} からDHCPで取得${info.relay ? `(${escapeHtml(info.relay)} がリレー)` : ''}</p>${info.noGateway ? '<p class="port-status warn">⚠ DHCP サーバーがデフォルトゲートウェイを配っていません(プールに default-router が無い)。ほかのネットワークへは行けません</p>' : ''}`
       : `<p class="port-status warn">⚠ DHCPで取得できません: ${escapeHtml(info.message || '')}</p>`;
     html += `<table class="cfg-table kv-table">
       <tr><th>IPアドレス</th><td>${escapeHtml(port.ip)}</td></tr>
@@ -1459,6 +1460,45 @@ function renderAclNatSummary(device) {
     nat.rules.forEach((r) => { html += `<li>ACL ${escapeHtml(r.acl)} → ${r.iface ? escapeHtml(r.iface) : `プール ${escapeHtml(r.pool)}`}${r.overload ? ' overload(PAT)' : ''}</li>`; });
     nat.pools.forEach((pl) => { html += `<li>プール ${escapeHtml(pl.name)}: ${escapeHtml(pl.start)}〜${escapeHtml(pl.end)}</li>`; });
     html += '</ul>';
+  }
+  return html;
+}
+
+function renderDhcpSummary(device) {
+  const N = window.NetLogic;
+  let html = '<h4>DHCP サーバー / リレー</h4>';
+  const d = device.dhcp || { pools: [], excluded: [] };
+  const helpers = [];
+  device.ports.forEach((p) => {
+    if (p.helpers) helpers.push([p.name, p.helpers]);
+    device.subinterfaces.filter((x) => x.parentPort === p.id && x.helpers).forEach((x) => helpers.push([`${p.name}.${N.subifNum(x)}`, x.helpers]));
+  });
+  if (!d.pools.length && !helpers.length) {
+    return `${html}<p class="cfg-note">未設定。CLI で <code>ip dhcp excluded-address 192.168.10.1 192.168.10.10</code> → <code>ip dhcp pool LAN10</code> → <code>network 192.168.10.0 255.255.255.0</code> / <code>default-router 192.168.10.1</code> のように設定します。ほかのルーターの DHCP サーバーを使うときは、PC 側のインターフェースで <code>ip helper-address &lt;サーバーのIP&gt;</code>(リレー)。</p>`;
+  }
+  if (d.disabled) html += '<p class="port-status warn">⚠ no service dhcp で止めています</p>';
+  const binds = N.dhcpBindings(state.devices, device.id);
+  if (d.pools.length) {
+    html += '<ul class="ospf-list">';
+    d.pools.forEach((p) => {
+      const n = binds.filter((b) => b.pool === p.name).length;
+      const parts = [p.network ? `${p.network}/${N.maskLength(p.mask)}` : 'network 未設定'];
+      parts.push(p.defaultRouter ? `GW ${p.defaultRouter}` : 'GW なし');
+      if (p.dns && p.dns.length) parts.push(`DNS ${p.dns.join(', ')}`);
+      html += `<li><b>${escapeHtml(p.name)}</b>: ${escapeHtml(parts.join(' / '))} — ${n}台に配布中</li>`;
+    });
+    if (d.excluded.length) html += `<li class="muted">配らない: ${escapeHtml(d.excluded.map((e) => (e.start === e.end ? e.start : `${e.start}〜${e.end}`)).join(', '))}</li>`;
+    html += '</ul>';
+  }
+  if (helpers.length) {
+    html += '<ul class="ospf-list">';
+    helpers.forEach(([name, hs]) => { html += `<li>${escapeHtml(name)}: リレー先 ${escapeHtml(hs.join(', '))}</li>`; });
+    html += '</ul>';
+  }
+  if (binds.length) {
+    html += '<table class="cfg-table"><thead><tr><th>配ったIP</th><th>機器</th><th>経由</th></tr></thead><tbody>';
+    binds.forEach((b) => { html += `<tr><td>${escapeHtml(b.ip)}</td><td>${escapeHtml(b.host)}</td><td>${escapeHtml(b.relay || '直接')}</td></tr>`; });
+    html += '</tbody></table>';
   }
   return html;
 }

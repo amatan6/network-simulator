@@ -382,6 +382,74 @@ const EXERCISES = [
     ],
   },
   {
+    id: 'dhcp-server',
+    kind: '設定',
+    level: 2,
+    title: 'ルーターを DHCP サーバーにする',
+    goal: [
+      'PC1・PC2 は「自動で取得(DHCP)」になっているが、まだ DHCP サーバーが無い(169.254.x.x になっている)',
+      'R1 に DHCP プール <code>LAN10</code> を作り、<code>192.168.10.0/24</code> を配る。ゲートウェイは <code>192.168.10.1</code>、DNS サーバーは <code>192.168.10.10</code>(Server)',
+      '<code>192.168.10.1</code>〜<code>192.168.10.10</code> はルーターやサーバー用に残しておき、配らない',
+      'PC1 から Server と PC2 に ping が通るようにする',
+    ],
+    build(b) {
+      const r1 = b.router('R1', 800, 120);
+      const sw = b.sw('SW1', 800, 270);
+      b.ip(r1, 'Gi0/0', '192.168.10.1', '255.255.255.0');
+      b.link(r1, 'Gi0/0', sw, 'Fa0/8');
+      b.link(b.dhcpPc('PC1', 620, 430), 'NIC', sw, 'Fa0/1');
+      b.link(b.dhcpPc('PC2', 800, 430), 'NIC', sw, 'Fa0/2');
+      b.link(b.server('Server', 980, 430, '192.168.10.10', '255.255.255.0', '192.168.10.1', '53,80'), 'NIC', sw, 'Fa0/3');
+    },
+    checks: [
+      { label: '192.168.10.1〜192.168.10.10 を配らない(excluded-address)', test: (x) => x.dhcpExcl('R1', '192.168.10.1') && x.dhcpExcl('R1', '192.168.10.10') },
+      { label: 'プールが 192.168.10.0/24、default-router 192.168.10.1、dns-server 192.168.10.10', test: (x) => { const p = x.dhcpPool('R1', '192.168.10.0'); return Boolean(p) && p.mask === '255.255.255.0' && p.defaultRouter === '192.168.10.1' && p.dns[0] === '192.168.10.10'; } },
+      { label: 'PC1・PC2 が DHCP で 192.168.10.11 以降のアドレスをもらう', test: (x) => ['PC1', 'PC2'].every((n) => x.dhcpGot(n, '192.168.10.0', '255.255.255.0', '192.168.10.11')) },
+      { label: 'PC1 にゲートウェイと DNS サーバーが配られている', test: (x) => x.dev('PC1').gateway === '192.168.10.1' && x.dnsOf('PC1') === '192.168.10.10' },
+      { label: 'PC1 → Server、PC1 → PC2 に ping が通る', test: (x) => x.ping('PC1', 'Server') && x.ping('PC1', 'PC2') },
+    ],
+    hints: [
+      '先に配らないアドレスを決めます: <code>ip dhcp excluded-address 192.168.10.1 192.168.10.10</code>',
+      '<code>ip dhcp pool LAN10</code> でプールのモード <code>(dhcp-config)#</code> に入り、<code>network 192.168.10.0 255.255.255.0</code> → <code>default-router 192.168.10.1</code> → <code>dns-server 192.168.10.10</code>',
+      '<code>show ip dhcp binding</code> で配ったアドレスを確認。PC 側は <code>ipconfig /all</code> か <code>ipconfig /renew</code>',
+    ],
+    answer: [
+      { dev: 'R1', cli: ['enable', 'configure terminal', 'ip dhcp excluded-address 192.168.10.1 192.168.10.10', 'ip dhcp pool LAN10', 'network 192.168.10.0 255.255.255.0', 'default-router 192.168.10.1', 'dns-server 192.168.10.10', 'end', 'show ip dhcp binding'] },
+    ],
+  },
+  {
+    id: 'dhcp-relay',
+    kind: '設定',
+    level: 3,
+    title: 'DHCP リレー(ip helper-address)',
+    goal: [
+      'DHCP サーバーは R2 だけに置く方針。R2 の LAN(PC3)にはもう配っている',
+      'R2 に、R1 の LAN 用のプール <code>LAN1</code>(<code>192.168.1.0/24</code>、ゲートウェイ <code>192.168.1.1</code>)を作る。<code>192.168.1.1</code>〜<code>192.168.1.10</code> は配らない',
+      'DHCP の Discover はブロードキャストなので R1 を越えられない。R1 の Gi0/0 で R2(<code>10.0.12.2</code>)へ中継させる',
+      'PC1・PC2 がアドレスをもらい、PC1 から PC3 に ping が通るようにする',
+    ],
+    build(b) {
+      b.relayTopo(true);
+    },
+    checks: [
+      { label: 'R2 にプール 192.168.1.0/24(default-router 192.168.1.1)', test: (x) => { const p = x.dhcpPool('R2', '192.168.1.0'); return Boolean(p) && p.mask === '255.255.255.0' && p.defaultRouter === '192.168.1.1'; } },
+      { label: 'R2 が 192.168.1.1〜192.168.1.10 を配らない', test: (x) => x.dhcpExcl('R2', '192.168.1.1') && x.dhcpExcl('R2', '192.168.1.10') },
+      { label: 'R1 Gi0/0 の ip helper-address が 10.0.12.2', test: (x) => x.helper('R1', 'Gi0/0').includes('10.0.12.2') },
+      { label: 'PC1・PC2 が 192.168.1.11 以降のアドレスをもらう', test: (x) => ['PC1', 'PC2'].every((n) => x.dhcpGot(n, '192.168.1.0', '255.255.255.0', '192.168.1.11')) },
+      { label: 'PC1 → PC3 に ping が通る', test: (x) => x.ping('PC1', 'PC3') },
+    ],
+    hints: [
+      'R2 で <code>ip dhcp excluded-address 192.168.1.1 192.168.1.10</code> → <code>ip dhcp pool LAN1</code> → <code>network 192.168.1.0 255.255.255.0</code> → <code>default-router 192.168.1.1</code>',
+      'R1 で <code>interface g0/0</code> → <code>ip helper-address 10.0.12.2</code>。PC から届いたブロードキャストを、R2 宛てのユニキャストにして送ります',
+      'R2 はリレーしてきたパケットの giaddr(R1 Gi0/0 の 192.168.1.1)を見て、どのプールから配るかを決めます。<code>show ip dhcp binding</code> で確認',
+    ],
+    answer: [
+      { dev: 'R2', cli: ['enable', 'configure terminal', 'ip dhcp excluded-address 192.168.1.1 192.168.1.10', 'ip dhcp pool LAN1', 'network 192.168.1.0 255.255.255.0', 'default-router 192.168.1.1', 'end'] },
+      { dev: 'R1', cli: ['enable', 'configure terminal', 'interface g0/0', 'ip helper-address 10.0.12.2', 'end'] },
+      { dev: 'R2', cli: ['show ip dhcp binding'] },
+    ],
+  },
+  {
     id: 'stp-root',
     kind: '設定',
     level: 3,
@@ -636,6 +704,39 @@ const EXERCISES = [
     ],
   },
   {
+    id: 'trouble-dhcp',
+    kind: '故障',
+    level: 3,
+    title: 'DHCP でアドレスがもらえない',
+    goal: [
+      'R2 が DHCP サーバー、R1 がリレー。PC3(R2 側)はアドレスをもらえるが、PC1・PC2 は 169.254.x.x になってしまう',
+      '原因は <b>3つ</b>。直したあと、PC1 から PC3 に ping が通るようにする',
+      'ヒントになるコマンド: PC で <code>ipconfig /renew</code>、R1・R2 で <code>show running-config</code>、<code>show ip dhcp pool</code>、<code>show ip route</code>',
+    ],
+    build(b) {
+      const { r1, r2 } = b.relayTopo(false);
+      r2.dhcp.excluded.push({ start: '192.168.1.1', end: '192.168.1.10' });
+      b.pool(r2, 'LAN1', '192.168.1.0', '255.255.255.0', '192.168.1.254');
+      b.port(r1, 'Gi0/0').helpers = ['10.0.12.6'];
+    },
+    checks: [
+      { label: 'PC1・PC2 が 192.168.1.0/24 のアドレスをもらう', test: (x) => ['PC1', 'PC2'].every((n) => x.dhcpGot(n, '192.168.1.0', '255.255.255.0')) },
+      { label: 'PC1 → PC3 に ping が通る', test: (x) => x.ping('PC1', 'PC3') },
+      { fault: true, label: 'R1 Gi0/0 の ip helper-address が 10.0.12.6(R2 は 10.0.12.2)だった', test: (x) => x.helper('R1', 'Gi0/0').includes('10.0.12.2') && !x.helper('R1', 'Gi0/0').includes('10.0.12.6') },
+      { fault: true, label: 'R2 に 192.168.1.0/24 へのルートが無く、DHCP の返事が R1 に戻れなかった', test: (x) => x.route('R2', '192.168.1.0', '255.255.255.0', '10.0.12.1') || Boolean(x.dev('R2').ospf) },
+      { fault: true, label: 'プール LAN1 の default-router が 192.168.1.254(R1 は 192.168.1.1)だった', test: (x) => (x.dhcpPool('R2', '192.168.1.0') || {}).defaultRouter === '192.168.1.1' },
+    ],
+    hints: [
+      'PC1 で <code>ipconfig /renew</code>。下のログに、DHCP がどこで止まったかが出ます',
+      'リレーは「R1 → R2」の行きだけでなく、「R2 → giaddr(192.168.1.1)」の帰り道も要ります。R2 で <code>show ip route</code>',
+      'アドレスがもらえても、ほかのネットワークに行けないときは PC で <code>ipconfig /all</code>。デフォルトゲートウェイは R1 のアドレス?',
+    ],
+    answer: [
+      { dev: 'R1', cli: ['enable', 'configure terminal', 'interface g0/0', 'no ip helper-address 10.0.12.6', 'ip helper-address 10.0.12.2', 'end'] },
+      { dev: 'R2', cli: ['enable', 'configure terminal', 'ip route 192.168.1.0 255.255.255.0 10.0.12.1', 'ip dhcp pool LAN1', 'default-router 192.168.1.1', 'end', 'show ip dhcp binding'] },
+    ],
+  },
+  {
     id: 'trouble-stp',
     kind: '故障',
     level: 2,
@@ -848,6 +949,37 @@ function exBuilder(ids) {
     },
     // LAN(192.168.1.0/24)─ R1 ─(203.0.113.0/29)─ ISP ─ 198.51.100.0/24。R1 は ISP へのデフォルトルートあり、ISP は LAN を知らない
     // serverInside: true なら LAN に WEB(192.168.1.100)、外に EXT-PC。false なら LAN に PC1・PC2、外に WEB
+    dhcpPc(name, x, y) {
+      const d = b.add('pc', x, y, name);
+      d.ipMode = 'dhcp';
+      return d;
+    },
+    pool(r, name, network, mask, gw, dns) {
+      r.dhcp.pools.push({ name, network, mask, defaultRouter: gw || '', dns: dns ? [dns] : [], domain: '', lease: '' });
+    },
+    // PC1・PC2(DHCP)─ SW1 ─ R1 ─(10.0.12.0/30)─ R2 ─ SW2 ─ PC3(DHCP)
+    // R2 が DHCP サーバー(LAN2 のプールあり)。R1 → R2 はデフォルトルート
+    relayTopo(r2RouteBack = true) {
+      const r1 = b.router('R1', 620, 130);
+      const r2 = b.router('R2', 980, 130);
+      const sw1 = b.sw('SW1', 620, 280);
+      const sw2 = b.sw('SW2', 980, 280);
+      b.ip(r1, 'Gi0/0', '192.168.1.1', '255.255.255.0');
+      b.ip(r1, 'Gi0/1', '10.0.12.1', '255.255.255.252');
+      b.ip(r2, 'Gi0/1', '10.0.12.2', '255.255.255.252');
+      b.ip(r2, 'Gi0/0', '192.168.2.1', '255.255.255.0');
+      b.link(r1, 'Gi0/1', r2, 'Gi0/1');
+      b.link(sw1, 'Fa0/8', r1, 'Gi0/0');
+      b.link(sw2, 'Fa0/8', r2, 'Gi0/0');
+      r1.staticRoutes.push({ network: '0.0.0.0', mask: '0.0.0.0', nextHop: '10.0.12.2' });
+      if (r2RouteBack) r2.staticRoutes.push({ network: '192.168.1.0', mask: '255.255.255.0', nextHop: '10.0.12.1' });
+      r2.dhcp.excluded.push({ start: '192.168.2.1', end: '192.168.2.10' });
+      b.pool(r2, 'LAN2', '192.168.2.0', '255.255.255.0', '192.168.2.1');
+      b.link(b.dhcpPc('PC1', 520, 430), 'NIC', sw1, 'Fa0/1');
+      b.link(b.dhcpPc('PC2', 720, 430), 'NIC', sw1, 'Fa0/2');
+      b.link(b.dhcpPc('PC3', 980, 430), 'NIC', sw2, 'Fa0/1');
+      return { r1, r2 };
+    },
     natTopo(serverInside) {
       const sw = b.sw('SW1', 540, 280);
       const r1 = b.router('R1', 720, 140);
@@ -972,6 +1104,21 @@ function exContext(ids) {
     ec: (sw, group) => N.etherChannelInfo(...all(), dev(sw).id).find((g) => g.group === group) || { members: [], protocol: '-' },
     bundled: (sw, group, n) => x.ec(sw, group).up === true && x.ec(sw, group).members.filter((m) => m.flag === 'P').length >= n,
     po: (sw, group) => dev(sw).portChannels.find((p) => p.id === group) || {},
+    // DHCP でもらえたか(net を渡すと、そのネットワークのアドレスか・min 以上かも見る)
+    dhcpGot(name, network, mask, min) {
+      const d = dev(name);
+      const ip = d.ports[0].ip;
+      if (!(d.ipMode === 'dhcp' && d.dhcpInfo && d.dhcpInfo.ok)) return false;
+      if (network && !N.ipInNetwork(ip, network, mask)) return false;
+      return !min || N.ipToInt(ip) >= N.ipToInt(min);
+    },
+    dhcpPool: (r, network) => (dev(r).dhcp.pools || []).find((p) => p.network === network) || null,
+    dhcpExcl(r, ip) {
+      const n = N.ipToInt(ip);
+      return dev(r).dhcp.excluded.some((e) => n >= N.ipToInt(e.start) && n <= N.ipToInt(e.end));
+    },
+    helper: (r, pname) => (port(r, pname).helpers || []).slice(),
+    dnsOf: (name) => N.hostDnsServer(dev(name)),
   };
   return x;
 }

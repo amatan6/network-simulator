@@ -373,6 +373,8 @@ function ipconfigLines(device, all) {
     lines.push('   メディアの状態. . . . . . . . . . . .: メディアは接続されていません');
     return lines;
   }
+  const dinfo = device.ipMode === 'dhcp' && device.dhcpInfo && device.dhcpInfo.ok ? device.dhcpInfo : null;
+  lines.push(`   接続固有の DNS サフィックス . . . . .: ${(dinfo && dinfo.domain) || ''}`);
   if (all) {
     lines.push(`   説明. . . . . . . . . . . . . . . . .: ${wifi ? 'Wi-Fi アダプター' : 'イーサネット アダプター'}`);
     lines.push(`   物理アドレス. . . . . . . . . . . . .: ${dashedMac(device.mac).toUpperCase()}`);
@@ -384,7 +386,7 @@ function ipconfigLines(device, all) {
   lines.push(`   デフォルト ゲートウェイ . . . . . . .: ${device.gateway || ''}`);
   if (all) {
     if (device.ipMode === 'dhcp' && device.dhcpInfo && device.dhcpInfo.ok) {
-      lines.push(`   DHCP サーバー . . . . . . . . . . . .: ${device.gateway}`);
+      lines.push(`   DHCP サーバー . . . . . . . . . . . .: ${device.dhcpInfo.serverIp || device.gateway}`);
     }
     lines.push(`   DNS サーバー. . . . . . . . . . . . .: ${window.NetLogic.hostDnsServer(device) || ''}`);
   }
@@ -418,7 +420,7 @@ async function cmdIpconfig(device, args) {
     const info = device.dhcpInfo || {};
     refreshAfterDhcpChange();
     if (info.ok) {
-      log(`${device.name}: ipconfig /renew — ${info.server} から Discover→Offer→Request→Ack で ${device.ports[0].ip} を取得`);
+      log(`${device.name}: ipconfig /renew — ${info.server} から Discover→Offer→Request→Ack で ${device.ports[0].ip} を取得${info.relay ? `(${info.relay} がリレー)` : ""}`);
       await printLines(device, ipconfigLines(device, false).map((text, i) => ({ text, delay: i === 0 ? 1200 : 0 })));
     } else {
       log(`❌ ${device.name}: ipconfig /renew 失敗 — ${info.message || ''}`);

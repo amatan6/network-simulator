@@ -153,6 +153,8 @@ function normalizeDevice(device) {
     if (!Array.isArray(device.acls)) device.acls = [];
     // NAT: 静的(statics)・プール(pools)・動的のルール(rules)。inside/outside はインターフェースの nat に入る
     device.nat = Object.assign({ statics: [], pools: [], rules: [] }, device.nat);
+    // DHCP サーバー: pools = [{ name, network, mask, defaultRouter, dns: [], domain, lease }]、excluded = [{ start, end }]
+    device.dhcp = Object.assign({ pools: [], excluded: [], disabled: false }, device.dhcp);
   }
   if (device.type === 'router' || device.type === 'switch') {
     // IOS CLI の設定(enable secret・ip domain-lookup・保存したstartup-config)
@@ -1121,7 +1123,81 @@ function isGatewayDevice(device) {
   return Boolean(device) && (device.type === 'router' || device.type === 'ws3');
 }
 
-// ---- DHCP (WS3のLAN/Wi-Fiがアドレスを配る) ----
+// ---- DHCP (WS3 の LAN/Wi-Fi、または DHCP プールを設定したルーターがアドレスを配る) ----
+
+// ルーターのプールのうち、ip が入るネットワークのもの
+function dhcpPoolFor(router, ip) {
+  return ((router.dhcp && router.dhcp.pools) || []).find((p) => isValidIp(p.network) && isValidIp(p.mask) && isValidIp(ip) && ipInNetwork(ip, p.network, p.mask)) || null;
+}
+
+function dhcpExcluded(router, ip) {
+  const n = ipToInt(ip);
+  return ((router.dhcp && router.dhcp.excluded) || []).some((e) => n >= ipToInt(e.start) && n <= ipToInt(e.end || e.start));
+}
+
+/**
+ * PC の DHCP Discover(ブロードキャスト)を受け取ったルーターが、どう答えるか
+ * 受けたインターフェースのネットワーク用のプールがあれば自分で配る。無ければ ip helper-address へ中継(リレー)する
+ * リレーは「ルーター → サーバー」と「サーバー → giaddr(PC 側のインターフェースのIP)」の両方の経路が要る
+ */
+function quietRouterPing(net, fromId, ip) {
+  quietProbe = true;
+  try {
+    return routerPing(net.devices, net.connections, fromId, ip);
+  } finally {
+    quietProbe = false;
+  }
+}
+
+function dhcpFindRouter(net, startKey) {
+  const fails = [];
+  for (const r of net.devices.filter((d) => d.type === 'router')) {
+    for (const gi of l3Interfaces(r)) {
+      if (!isValidIp(gi.mask) || !l2Search(net, startKey, null, ifaceTarget(gi))) continue;
+      if (r.dhcp.disabled) {
+        fails.push(`${r.name} は no service dhcp で DHCP(サーバーもリレーも)を止めています`);
+        continue;
+      }
+      const local = dhcpPoolFor(r, gi.ip);
+      if (local) return { ok: true, server: r, pool: local, recvIf: gi, serverIp: gi.ip, relay: null };
+      const cfg = ifConfigOf(r, gi.portId, gi.tag);
+      const helpers = (cfg && cfg.helpers) || [];
+      if (!helpers.length) {
+        fails.push(`${r.name} ${gi.ifName} で受けましたが、${gi.ip} のネットワーク用の DHCP プールも ip helper-address もありません`);
+        continue;
+      }
+      for (const h of helpers) {
+        const owner = findInterfacesByIp(net, h)[0];
+        const sdev = owner && net.deviceMap.get(owner.deviceId);
+        if (!sdev) {
+          fails.push(`${r.name} ${gi.ifName} の ip helper-address ${h} を持つ機器がありません`);
+          continue;
+        }
+        if (sdev.type !== 'router' || !sdev.dhcp.pools.length || sdev.dhcp.disabled) {
+          fails.push(`ip helper-address ${h}(${sdev.name})は DHCP サーバーとして動いていません`);
+          continue;
+        }
+        const go = quietRouterPing(net, r.id, h);
+        if (!go.success) {
+          fails.push(`${r.name} から DHCP サーバー ${h} に中継できません: ${go.message}`);
+          continue;
+        }
+        const pool = dhcpPoolFor(sdev, gi.ip);
+        if (!pool) {
+          fails.push(`DHCP サーバー ${sdev.name} に、giaddr ${gi.ip}(${r.name} ${gi.ifName})のネットワーク用のプールがありません`);
+          continue;
+        }
+        const back = quietRouterPing(net, sdev.id, gi.ip);
+        if (!back.success) {
+          fails.push(`DHCP サーバー ${sdev.name} から返事の宛先 ${gi.ip}(giaddr)に戻れません: ${back.message}`);
+          continue;
+        }
+        return { ok: true, server: sdev, pool, recvIf: gi, serverIp: h, relay: { router: r, ifName: gi.ifName, giaddr: gi.ip } };
+      }
+    }
+  }
+  return { ok: false, message: fails[0] || null };
+}
 
 /**
  * DHCP設定の PC/サーバー に、つながっている WS3 のアドレス範囲からIPを割り当てる(機器データを書き換える)
@@ -1130,6 +1206,16 @@ function isGatewayDevice(device) {
 function applyDhcp(devices, connections) {
   const net = makeNet(devices, connections);
   const used = new Map(); // "ws3id|lan" -> 次に払い出すオフセット
+  const leased = new Map(); // "ルーターid|プール名" -> 払い出したIPの Set
+  // 固定で使われているアドレス(DHCP サーバーは配る前に ping で確かめるので、使用中のものは配らない)
+  const inUse = new Set();
+  devices.forEach((d) => {
+    if (isHost(d)) {
+      if (d.ipMode !== 'dhcp' && isValidIp(d.ports[0].ip)) inUse.add(d.ports[0].ip);
+      return;
+    }
+    l3Interfaces(d).forEach((i) => inUse.add(i.ip));
+  });
 
   devices.filter((d) => isHost(d) && d.ipMode === 'dhcp').forEach((host) => {
     const port = host.ports[0];
@@ -1156,7 +1242,45 @@ function applyDhcp(devices, connections) {
           break;
         }
       }
-      if (!server) host.dhcpInfo = { ok: false, message: 'DHCPサーバー(WS3のLANポート)にケーブルでつながっていません' };
+      if (!server) {
+        const rr = dhcpFindRouter(net, startKey);
+        if (rr.ok) {
+          const { pool } = rr;
+          const k = `${rr.server.id}|${pool.name}`;
+          if (!leased.has(k)) leased.set(k, new Set());
+          const taken = leased.get(k);
+          const first = (ipToInt(pool.network) & ipToInt(pool.mask)) >>> 0;
+          const last = (first | (~ipToInt(pool.mask) >>> 0)) >>> 0;
+          let got = null;
+          for (let n = first + 1; n < last && n - first < 65536; n++) {
+            const ip = intToIp(n);
+            if (taken.has(ip) || inUse.has(ip) || dhcpExcluded(rr.server, ip)) continue;
+            got = ip;
+            break;
+          }
+          if (got) {
+            taken.add(got);
+            port.ip = got;
+            port.mask = pool.mask;
+            host.gateway = isValidIp(pool.defaultRouter) ? pool.defaultRouter : '';
+            host.dhcpInfo = {
+              ok: true,
+              server: `${rr.server.name}(プール ${pool.name})`,
+              serverIp: rr.serverIp,
+              serverDev: rr.server.id,
+              pool: pool.name,
+              dns: (pool.dns || [])[0] || '',
+              domain: pool.domain || '',
+              relay: rr.relay ? `${rr.relay.router.name} ${rr.relay.ifName}(giaddr ${rr.relay.giaddr})` : '',
+              noGateway: !isValidIp(pool.defaultRouter),
+            };
+            return;
+          }
+          host.dhcpInfo = { ok: false, message: `${rr.server.name} のプール ${pool.name}(${pool.network}/${maskLength(pool.mask)})に配れるアドレスが残っていません(excluded-address と使用中のアドレスを除く)` };
+        } else {
+          host.dhcpInfo = { ok: false, message: rr.message || 'DHCP サーバー(WS3 の LAN か、DHCP プールを設定したルーター)にケーブルでつながっていません' };
+        }
+      }
     }
 
     if (server) {
@@ -1175,7 +1299,7 @@ function applyDhcp(devices, connections) {
         port.ip = intToIp(ipToInt(cfg.dhcpStart) + offset);
         port.mask = cfg.mask;
         host.gateway = cfg.ip;
-        host.dhcpInfo = { ok: true, server: server.label, dns: cfg.ip };
+        host.dhcpInfo = { ok: true, server: server.label, serverIp: cfg.ip, dns: cfg.ip };
         return;
       }
     }
@@ -1185,6 +1309,13 @@ function applyDhcp(devices, connections) {
     port.mask = '255.255.0.0';
     host.gateway = '';
   });
+}
+
+// ルーターが配っているアドレス(show ip dhcp binding 用)
+function dhcpBindings(devices, routerId) {
+  return devices.filter((d) => isHost(d) && d.ipMode === 'dhcp' && d.dhcpInfo && d.dhcpInfo.ok && d.dhcpInfo.serverDev === routerId)
+    .map((d) => ({ ip: d.ports[0].ip, mac: d.mac, pool: d.dhcpInfo.pool, host: d.name, relay: d.dhcpInfo.relay }))
+    .sort((a, b) => ipToInt(a.ip) - ipToInt(b.ip));
 }
 
 // 機器が実際に使うDNSサーバー
@@ -1376,6 +1507,8 @@ function aclEvaluate(device, name, pkt) {
 
 // ACL の行ごとの「matches」の数(show access-lists 用。画面を開いている間だけ覚える)
 const aclHitCounts = new Map();
+// DHCP リレーの経路確認など、裏で調べるだけのときは true(ACL の当たり数・NAT 表を増やさない)
+let quietProbe = false;
 
 function aclHitKey(deviceId, name, seq) {
   return `${deviceId}|${name}|${seq}`;
@@ -1420,7 +1553,7 @@ function aclGate(net, router, iface, dir, replyIf) {
   const v = aclEvaluate(router, name, net.pkt);
   if (v.missing) return null;
   const key = aclHitKey(router.id, name, v.entry ? v.entry.seq : 'implicit');
-  aclHitCounts.set(key, (aclHitCounts.get(key) || 0) + 1);
+  if (!quietProbe) aclHitCounts.set(key, (aclHitCounts.get(key) || 0) + 1);
   if (v.permit) return null;
   const ifName = iface.ifName || iface.label;
   const why = v.entry
@@ -1513,6 +1646,7 @@ function natLookup(router, local, pkt) {
 }
 
 function natRecord(router, m, local, pkt) {
+  if (quietProbe) return;
   const table = natTable(router.id);
   if (m.type === 'dynamic' && !table.some((e) => e.type === 'dynamic' && !e.proto && e.local === local)) {
     table.push({ type: 'dynamic', proto: null, local, global: m.global });
@@ -2881,6 +3015,8 @@ window.NetLogic = {
   natPoolAddrs,
   resolveDestination,
   portStatus,
+  dhcpBindings,
+  dhcpPoolFor,
   stpInfo,
   etherChannelInfo,
   switchPortViews,
