@@ -77,7 +77,7 @@ function consoleLineClass(t) {
 
 function consoleBodyHtml(device, docked) {
   const ios = isIosDevice(device);
-  const quick = (ios ? IOS_QUICK[device.type] : QUICK_COMMANDS).map((c) => `<button class="cmd-quick-btn" data-cmd="${escapeHtml(c)}">${escapeHtml(c)}</button>`).join('');
+  const quick = (ios ? IOS_QUICK[device.layer3 ? 'l3switch' : device.type] : QUICK_COMMANDS).map((c) => `<button class="cmd-quick-btn" data-cmd="${escapeHtml(c)}">${escapeHtml(c)}</button>`).join('');
   return `<div class="console${docked ? ' docked' : ''}" data-dev="${device.id}">
     <div class="cmd-bar">
       ${docked ? '' : '<button class="cmd-big" title="画面の下に大きく開く">⤢ 大きく開く</button>'}

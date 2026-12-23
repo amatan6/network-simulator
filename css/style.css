@@ -1213,6 +1213,11 @@ body[data-mode="delete"] .port-dot:hover {
 .psec-body li.muted { color: #6b7280; }
 .psec-body .cfg-note { margin: 0; }
 
+/* L3 スイッチ */
+.device-l3switch { border-color: #0f766e; background: #f0fdfa; }
+.port-dot.routed-port { border-radius: 2px; transform: rotate(45deg); }
+.routed-badge { background: #0f766e; }
+
 /* HSRP */
 .hsrp-badge { background: #6b7280; white-space: nowrap; left: 58px; right: auto; }
 .hsrp-badge.active { background: #15803d; }

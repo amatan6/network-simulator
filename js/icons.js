@@ -8,6 +8,7 @@ const DEVICE_COLORS = {
   pc: '#2563eb',
   server: '#7c3aed',
   switch: '#059669',
+  l3switch: '#0f766e',
   router: '#ea580c',
   ws3: '#0891b2',
   satellite: '#4f46e5',
@@ -40,6 +41,19 @@ const DEVICE_ICON_BODY = {
     <path d="M10 15.5 H29 M26 13.2 L29.5 15.5 L26 17.8" fill="none" stroke="#fff" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
     <path d="M37 13.5 H18 M21 11.4 L17.5 13.5 L21 15.6" fill="none" stroke="#fff" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
     ${[8, 13, 18, 23, 28].map((x) => `<rect x="${x}" y="25" width="3.2" height="3" rx=".5" fill="#ecfdf5"/>`).join('')}`,
+  // L3 スイッチ: スイッチの箱の前に、ルーターと同じ4方向の矢印の丸
+  l3switch: (c) => `
+    <path d="M4 15 L12 8 H44 L36 15 Z" fill="${c}" opacity=".7"/>
+    <rect x="4" y="15" width="32" height="25" fill="${c}"/>
+    <path d="M36 15 L44 8 V33 L36 40 Z" fill="${c}" opacity=".85"/>
+    <circle cx="20" cy="26" r="9" fill="#f0fdfa"/>
+    <g fill="none" stroke="${c}" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M13 26 H18 M16.2 24.2 L18 26 L16.2 27.8"/>
+      <path d="M27 26 H22 M23.8 24.2 L22 26 L23.8 27.8"/>
+      <path d="M20 24 V19.5 M18.2 21.2 L20 19.4 L21.8 21.2"/>
+      <path d="M20 28 V32.5 M18.2 30.8 L20 32.6 L21.8 30.8"/>
+    </g>
+    ${[8, 13, 18, 23, 28].map((x) => `<rect x="${x}" y="36.3" width="3.2" height="2.2" rx=".5" fill="#ccfbf1"/>`).join('')}`,
   // ルーター: 円筒。上の面に4方向の矢印
   router: (c) => `
     <path d="M5 19 V30 A19 7.5 0 0 0 43 30 V19 Z" fill="${c}"/>

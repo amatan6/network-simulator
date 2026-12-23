@@ -113,7 +113,7 @@ function simFlood(net, startKey, startTag) {
       visited.add(id);
       const { dev, port } = getPort(net, tx.to);
       if (!dev || !port) return;
-      if (dev.type !== 'switch') {
+      if (dev.type !== 'switch' || port.routed) {
         cur.push({ ...tx, state: 'end' });
         return;
       }
@@ -173,7 +173,11 @@ function simBuilder(net, opts) {
   const txOf = (path) => {
     const list = [];
     for (let i = 0; i + 1 < path.length; i++) {
-      if (deviceIdFromPortKey(path[i]) !== deviceIdFromPortKey(path[i + 1])) list.push({ from: path[i], to: path[i + 1] });
+      if (deviceIdFromPortKey(path[i]) !== deviceIdFromPortKey(path[i + 1])) {
+        // l3: 着いたスイッチの中で IP として受け取るインターフェース(SVI / routed port)。L2 で通り抜けるだけなら null
+        const arrived = (getPort(net, path[i + 1]).port || {}).routed ? path[i + 1] : null;
+        list.push({ from: path[i], to: path[i + 1], l3: arrived });
+      } else if (list.length && !list[list.length - 1].l3 && isSviKey(net, path[i + 1])) list[list.length - 1].l3 = path[i + 1];
     }
     return list;
   };
@@ -310,7 +314,7 @@ function simBuilder(net, opts) {
   const egressOf = (dev, fromKey, endKey, pkt, outs) => {
     const o = outs.get(dev.id);
     if (o) return { outIf: o.outIf, nh: o.nh, how: o.how, pkt: o.pkt };
-    if (isHost(dev) || dev.type === 'switch') {
+    if (isHost(dev) || (dev.type === 'switch' && !canRoute(dev))) {
       const outIf = isHost(dev) ? hostIface(dev) : switchSrcIf(dev, pkt.dst);
       if (!outIf) return null;
       const near = sameSubnet(outIf.ip, outIf.mask, pkt.dst);
@@ -371,11 +375,10 @@ function simBuilder(net, opts) {
     while (i < list.length) {
       const dev = simDev(net, list[i].from);
       let j = i;
-      while (j < list.length - 1 && simDev(net, list[j].to).type === 'switch') j += 1;
+      while (j < list.length - 1 && simDev(net, list[j].to).type === 'switch' && !list[j].l3) j += 1;
       const seg = list.slice(i, j + 1).map((x) => ({ ...x }));
-      // 届くのは線のつながったポート。スイッチの管理IP(SVI)宛てのときだけ、中の仮想ポート
-      const lastOfPath = path[path.length - 1];
-      const endKey = j === list.length - 1 && isSviKey(net, lastOfPath) ? lastOfPath : seg[seg.length - 1].to;
+      // 届くのは線のつながったポート。スイッチの SVI が受け取るときだけ、中の仮想ポート
+      const endKey = seg[seg.length - 1].l3 || seg[seg.length - 1].to;
       const endDev = simDev(net, endKey);
 
       const space = dev.type === 'satellite' || dev.type === 'internet' || endDev.type === 'satellite' || endDev.type === 'internet';
@@ -387,7 +390,9 @@ function simBuilder(net, opts) {
         const parts = dev.type === 'satellite' ? ['電波を中継する(中身は見ない)'] : [];
         if (eg && eg.how) {
           if (!prev.sat) parts.push('自分宛ての MAC なので IP を見る');
-          parts.push(...pre, `宛先 ${pkt.dst} → ${eg.how}(${eg.outIf.ifName || simPortName(net, seg[0].from)} から出す)`, ...post);
+          const svi = String(eg.outIf.portId).match(/^vlan(\d+)$/);
+          const via = svi ? `${eg.outIf.ifName} から VLAN ${svi[1]} の中へ。出口は ${simPortName(net, seg[0].from)}` : `${eg.outIf.ifName || simPortName(net, seg[0].from)} から出す`;
+          parts.push(...pre, `宛先 ${pkt.dst} → ${eg.how}(${via})`, ...post);
           parts.push(prev.sat ? 'イーサネットの MAC アドレスを付ける' : 'MAC アドレスを次の区間用に付け替える');
         } else {
           if (dev.type === 'ws3' && space) parts.push('宛先が LAN の外なので、衛星回線へ出す');
@@ -439,8 +444,14 @@ function simBuilder(net, opts) {
     const at = endKey ? simDev(net, endKey) : net.deviceMap.get(ph.atId);
     if (!at) return false;
     let gaveArp = false;
-    if (!ph.noArpFail && !['satellite', 'internet'].includes(at.type) && !(hopped && isHost(at))) {
-      const eg = outs.get(at.id) || (!ph.v6 && (isHost(at) || at.type === 'switch') ? egressOf(at, null, null, pkt, outs) : null);
+    // 転送しないスイッチ(L2、または ip routing が OFF の L3)に、よそ宛てのパケットが届いた: ARP はせずに捨てる
+    const noForward = hopped && at.type === 'switch' && !canRoute(at);
+    if (noForward) {
+      const prev = events[events.length - 1];
+      if (prev && prev.to.id === at.id && prev.frame) prev.note = `自分宛ての MAC なので IP を見る。宛先 ${pkt.dst} は自分の IP ではないが、ルーティングをしないので転送できない`;
+    }
+    if (!noForward && !ph.noArpFail && !['satellite', 'internet'].includes(at.type) && !(hopped && isHost(at))) {
+      const eg = outs.get(at.id) || (!ph.v6 && (isHost(at) || (at.type === 'switch' && !canRoute(at))) ? egressOf(at, null, null, pkt, outs) : null);
       const usable = ph.v6 ? Boolean(eg) : eg && eg.outIf && isValidIp(eg.nh) && sameSubnet(eg.outIf.ip, eg.outIf.mask, eg.nh)
         && !(isHost(at) && hostSetupProblem(net, at));
       const prev = hopped && events.length ? events[events.length - 1] : null;
@@ -636,12 +647,13 @@ function simDhcp(net, b, o) {
       b.nextStep();
       layer.forEach((tx) => {
         const to = simDev(net, tx.to);
-        const hit = ok && tx.to === recvKey && tx.tag === recvIf.tag;
+        const svi = ok && isSviKey(net, recvKey); // L3 スイッチは、VLAN の中の SVI が受け取る
+        const hit = ok && (svi ? tx.state === 'relay' && to.id === recvDev.id && recvIf.portId === `vlan${tx.vlan}` : tx.to === recvKey && tx.tag === recvIf.tag);
         let note;
         if (tx.state === 'drop') note = `捨てる: ${tx.why}`;
-        else if (tx.state === 'relay') note = `ブロードキャストなので、VLAN ${tx.vlan} のほかのポート全部に流す`;
+        else if (tx.state === 'relay') note = `ブロードキャストなので、VLAN ${tx.vlan} のほかのポート全部に流す${hit ? `。${recvIf.ifName} も受け取る: ${hitNote}` : ''}`;
         else if (hit) note = hitNote;
-        else note = to.type === 'router' ? 'DHCP のプールも ip helper-address も使えないので捨てる(ルーターはブロードキャストを通さない)' : 'DHCP サーバーではないので捨てる';
+        else note = canRoute(to) ? 'DHCP のプールも ip helper-address も使えないので捨てる(ルーターはブロードキャストを通さない)' : 'DHCP サーバーではないので捨てる';
         b.add({
           fromKey: tx.from, toKey: tx.to, type: 'DHCP', flow: `dhcp-${msg}`, info: line, note,
           frame: b.mkFrame(host.mac, SIM_BCAST, tx.tag, tx.from),

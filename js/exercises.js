@@ -1087,6 +1087,113 @@ const EXERCISES = [
     ],
   },
   {
+    id: 'l3sw-svi',
+    kind: '設定',
+    level: 2,
+    title: 'L3 スイッチの SVI で VLAN 間ルーティング',
+    goal: [
+      'MSW1 は L3 スイッチ。VLAN 10・20 とアクセスポートは設定済み(PC1 = VLAN 10、PC2 = VLAN 20)',
+      'MSW1 でルーティングを有効にする(<code>ip routing</code>)',
+      'VLAN ごとのゲートウェイを SVI で作る: Vlan10 = <code>192.168.10.1/24</code>、Vlan20 = <code>192.168.20.1/24</code>',
+      'PC1(VLAN 10)と PC2(VLAN 20)が、ルーター無しで通信できるようにする',
+    ],
+    build(b) {
+      const msw = b.l3sw('MSW1', 800, 200);
+      b.vlan(msw, 10, 'SALES');
+      b.vlan(msw, 20, 'ENG');
+      b.access(msw, 'Fa0/1', 10);
+      b.access(msw, 'Fa0/2', 20);
+      b.link(b.pc('PC1', 660, 400, '192.168.10.11', '255.255.255.0', '192.168.10.1'), 'NIC', msw, 'Fa0/1');
+      b.link(b.pc('PC2', 940, 400, '192.168.20.12', '255.255.255.0', '192.168.20.1'), 'NIC', msw, 'Fa0/2');
+    },
+    checks: [
+      { label: 'MSW1 で ip routing が有効', test: (x) => x.routes('MSW1') },
+      { label: 'Vlan10 が 192.168.10.1/24 で up', test: (x) => x.svi('MSW1', 10, '192.168.10.1', '255.255.255.0') && x.sviUp('MSW1', 10) },
+      { label: 'Vlan20 が 192.168.20.1/24 で up', test: (x) => x.svi('MSW1', 20, '192.168.20.1', '255.255.255.0') && x.sviUp('MSW1', 20) },
+      { label: 'PC1 → PC2 に ping が通る', test: (x) => x.ping('PC1', 'PC2') },
+      { label: 'PC2 → PC1 に ping が通る', test: (x) => x.ping('PC2', 'PC1') },
+    ],
+    hints: [
+      'SVI(Switch Virtual Interface)は VLAN の中にある仮想のポート。<code>interface vlan 10</code> → <code>ip address …</code> で作り、PC のデフォルトゲートウェイにします',
+      'L3 スイッチは、最初は <code>ip routing</code> が OFF。入れないと VLAN どうしは転送されません',
+      '<code>show ip interface brief</code> で Vlan10・Vlan20 が up/up か、<code>show ip route</code> で C(直接接続)が2つ出るかを確認。サブインターフェースも encapsulation も要らないのが、Router-on-a-Stick との違いです',
+    ],
+    answer: [
+      { dev: 'MSW1', cli: ['enable', 'configure terminal', 'ip routing', 'interface vlan 10', 'ip address 192.168.10.1 255.255.255.0', 'interface vlan 20', 'ip address 192.168.20.1 255.255.255.0', 'end', 'show ip route'] },
+    ],
+  },
+  {
+    id: 'l3sw-routed-port',
+    kind: '設定',
+    level: 3,
+    title: 'L3 スイッチをルーターにつなぐ(no switchport)',
+    goal: [
+      'MSW1 の VLAN 10・20 の SVI と ip routing は設定済み(PC どうしは通信できる)。R1 は IP だけ設定済み',
+      'MSW1 の Fa0/8(R1 へのケーブル)を L3 のポートにして、<code>10.0.0.2/30</code> を付ける',
+      'MSW1 に R1(<code>10.0.0.1</code>)へのデフォルトルートを作る',
+      'R1 に、VLAN 10・20 のネットワークへ戻るルートを作る(静的ルートでも OSPF でもよい)',
+      'PC1・PC2 から SV(<code>172.16.0.10</code>)に通信できるようにする',
+    ],
+    build(b) {
+      const { msw } = b.l3Topo();
+      b.vlan(msw, 10, 'SALES');
+      b.vlan(msw, 20, 'ENG');
+      msw.ipRouting = true;
+      const r1 = b.router('R1', 960, 130);
+      b.ip(r1, 'Gi0/0', '10.0.0.1', '255.255.255.252');
+      b.ip(r1, 'Gi0/1', '172.16.0.1', '255.255.255.0');
+      b.link(msw, 'Fa0/8', r1, 'Gi0/0');
+      b.link(b.server('SV', 1090, 300, '172.16.0.10', '255.255.255.0', '172.16.0.1', '80'), 'NIC', r1, 'Gi0/1');
+    },
+    checks: [
+      { label: 'MSW1 の Fa0/8 が L3 のポートで、10.0.0.2/30', test: (x) => x.routedPort('MSW1', 'Fa0/8', '10.0.0.2', '255.255.255.252') },
+      { label: 'MSW1 に SV のネットワークへのルートがある', test: (x) => x.hasRoute('MSW1', '172.16.0.10') },
+      { label: 'R1 に VLAN 10・20 のネットワークへのルートがある', test: (x) => x.hasRoute('R1', '192.168.10.11') && x.hasRoute('R1', '192.168.20.12') },
+      { label: 'PC1 → SV に ping が通る', test: (x) => x.ping('PC1', 'SV') },
+      { label: 'PC2 → SV に ping が通る', test: (x) => x.ping('PC2', 'SV') },
+    ],
+    hints: [
+      'スイッチのポートは、最初は L2。<code>interface f0/8</code> で <code>no switchport</code> を先に打たないと、<code>ip address</code> はエラーになります',
+      'デフォルトルートは <code>ip route 0.0.0.0 0.0.0.0 10.0.0.1</code>。<code>ip default-gateway</code> は、ip routing が有効なときは使われません',
+      'R1 は 192.168.10.0/24 と 192.168.20.0/24 の場所を知らないので、<code>ip route 192.168.10.0 255.255.255.0 10.0.0.2</code> のように教えます。無いと「行きは届くのに返事が戻れない」になります',
+    ],
+    answer: [
+      { dev: 'MSW1', cli: ['enable', 'configure terminal', 'interface f0/8', 'no switchport', 'ip address 10.0.0.2 255.255.255.252', 'exit', 'ip route 0.0.0.0 0.0.0.0 10.0.0.1', 'end', 'show ip route'] },
+      { dev: 'R1', cli: ['enable', 'configure terminal', 'ip route 192.168.10.0 255.255.255.0 10.0.0.2', 'ip route 192.168.20.0 255.255.255.0 10.0.0.2', 'end', 'show ip route'] },
+    ],
+  },
+  {
+    id: 'trouble-l3sw',
+    kind: '故障',
+    level: 3,
+    title: 'L3 スイッチを入れたのに VLAN 間で通信できない',
+    goal: [
+      'PC1(VLAN 10)と PC2(VLAN 20)が通信できない。原因を<b>3つ</b>見つけて直す',
+      'ゲートウェイは MSW1 の SVI(Vlan10 = <code>192.168.10.1</code>、Vlan20 = <code>192.168.20.1</code>)。SVI の IP アドレスは正しい',
+      'MSW1 ↔ SW1 はトランク。SW1 の設定は正しい',
+      'ヒントになるコマンド: <code>show ip interface brief</code>、<code>show vlan brief</code>、<code>show ip route</code>、PC の <code>ipconfig</code>',
+    ],
+    build(b) {
+      const { msw } = b.l3Topo('192.168.20.254');
+      b.vlan(msw, 10, 'SALES');
+    },
+    checks: [
+      { label: 'PC1 → PC2 に ping が通る', test: (x) => x.ping('PC1', 'PC2') },
+      { fault: true, label: 'MSW1 に VLAN 20 が無く、Vlan20(SVI)が down だった', test: (x) => x.sviUp('MSW1', 20) },
+      { fault: true, label: 'MSW1 で ip routing が無効だった', test: (x) => x.routes('MSW1') },
+      { fault: true, label: 'PC2 のデフォルトゲートウェイが 192.168.20.254 だった(正しくは 192.168.20.1)', test: (x) => x.dev('PC2').gateway === '192.168.20.1' },
+    ],
+    hints: [
+      'MSW1 で <code>show ip interface brief</code>。Vlan10 は up/up なのに Vlan20 が down なら、<code>show vlan brief</code> に VLAN 20 があるか見ます(<code>interface vlan 20</code> を作っても、VLAN そのものは作られません)',
+      'SVI が両方 up でも通らないときは <code>show ip route</code>。ルーティングテーブルではなく「Default gateway is not set」と出たら、<code>ip routing</code> が入っていません',
+      '最後に PC2 の <code>ipconfig</code>。デフォルトゲートウェイが SVI の IP と合っているか確認します',
+    ],
+    answer: [
+      { dev: 'MSW1', cli: ['enable', 'configure terminal', 'vlan 20', 'name ENG', 'exit', 'ip routing', 'end', 'show ip interface brief', 'show ip route'] },
+      { dev: 'PC2', gui: '設定パネルでデフォルトゲートウェイを 192.168.20.1', apply: (d) => { d.gateway = '192.168.20.1'; } },
+    ],
+  },
+  {
     id: 'ws3-firewall',
     kind: '業務',
     level: 2,
@@ -1159,6 +1266,28 @@ function exBuilder(ids) {
       return d;
     },
     sw: (name, x, y) => b.add('switch', x, y, name),
+    l3sw: (name, x, y) => b.add('l3switch', x, y, name),
+    // SVI(interface vlan)に IP を付ける
+    svi(sw, vlan, ip, mask) {
+      sw.svis.push({ vlan, ip, mask, shutdown: false });
+    },
+    // MSW1(L3 スイッチ)─ trunk ─ SW1 ─ PC1(VLAN 10)・PC2(VLAN 20)
+    l3Topo(gw2 = '192.168.20.1') {
+      const msw = b.l3sw('MSW1', 700, 150);
+      const sw = b.sw('SW1', 700, 320);
+      b.link(msw, 'Fa0/1', sw, 'Fa0/8');
+      b.vlan(sw, 10, 'SALES');
+      b.vlan(sw, 20, 'ENG');
+      b.trunk(msw, 'Fa0/1');
+      b.trunk(sw, 'Fa0/8');
+      b.access(sw, 'Fa0/1', 10);
+      b.access(sw, 'Fa0/2', 20);
+      b.svi(msw, 10, '192.168.10.1', '255.255.255.0');
+      b.svi(msw, 20, '192.168.20.1', '255.255.255.0');
+      b.link(b.pc('PC1', 570, 490, '192.168.10.11', '255.255.255.0', '192.168.10.1'), 'NIC', sw, 'Fa0/1');
+      b.link(b.pc('PC2', 830, 490, '192.168.20.12', '255.255.255.0', gw2), 'NIC', sw, 'Fa0/2');
+      return { msw, sw };
+    },
     router: (name, x, y) => b.add('router', x, y, name),
     port,
     link(a, ap, c, cp) {
@@ -1422,6 +1551,11 @@ function exContext(ids) {
     v6Info: (name) => N.v6HostInfo(...all(), dev(name).id),
     v6Route: (r, prefix, len) => N.v6Routes(...all(), dev(r).id).list.find((e) => e.code === 'S' && N.fmt6(e.prefix) === prefix && e.len === len) || null,
     svi: (sw, vlan, ip, mask) => dev(sw).svis.some((v) => v.vlan === vlan && v.ip === ip && v.mask === mask && !v.shutdown),
+    sviUp: (sw, vlan) => N.portStatus(...all(), dev(sw).id, `vlan${vlan}`) === 'up',
+    routes: (sw) => N.canRoute(dev(sw)),
+    routedPort: (sw, pname, ip, mask) => Boolean(port(sw, pname).routed) && port(sw, pname).ip === ip && port(sw, pname).mask === mask,
+    // その IP 宛てのルートを持っているか(直接接続・静的・OSPF のどれでも)
+    hasRoute: (r, ip) => N.routingTable(...all(), dev(r).id).some((e) => N.ipInNetwork(ip, e.network, e.mask)),
     acl: (r, name) => N.findAcl(dev(r), name),
     aclPermits: (r, name, pkt) => Boolean(N.findAcl(dev(r), name)) && N.aclEvaluate(dev(r), name, pkt).permit,
     stp: (sw, vlan) => N.stpInfo(...all(), dev(sw).id).find((v) => v.vlan === vlan),

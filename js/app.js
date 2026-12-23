@@ -17,6 +17,11 @@ const DEVICE_TYPES = {
     label: 'スイッチ', icon: '🔀', width: 160, height: 64,
     portNames: ['Fa0/1', 'Fa0/2', 'Fa0/3', 'Fa0/4', 'Fa0/5', 'Fa0/6', 'Fa0/7', 'Fa0/8'],
   },
+  // L3 スイッチ: 中身は switch に layer3 の印を付けたもの(device.type は 'switch')
+  l3switch: {
+    label: 'L3 スイッチ', namePrefix: 'L3スイッチ', base: 'switch', icon: '🔀', width: 160, height: 64,
+    portNames: ['Fa0/1', 'Fa0/2', 'Fa0/3', 'Fa0/4', 'Fa0/5', 'Fa0/6', 'Fa0/7', 'Fa0/8'],
+  },
   router: {
     label: 'ルーター', icon: '📡', width: 100, height: 80,
     portNames: ['Gi0/0', 'Gi0/1', 'Gi0/2', 'Gi0/3'],
@@ -186,8 +191,13 @@ function log(msg) {
 
 // ---- 機器の作成/削除 ----
 
+// 部品・アイコンの種類(L3 スイッチだけ device.type と違う)
+function deviceKind(device) {
+  return device.layer3 ? 'l3switch' : device.type;
+}
+
 function nextDeviceName(type) {
-  const count = state.devices.filter((d) => d.type === type).length + 1;
+  const count = state.devices.filter((d) => deviceKind(d) === type).length + 1;
   const def = DEVICE_TYPES[type];
   return `${def.namePrefix || def.label}${count}`;
 }
@@ -199,7 +209,8 @@ function createDevice(type, x, y, name) {
   const ports = def.portNames.map((pname, i) => ({ id: `p${i}`, name: pname, ip: '', mask: '' }));
   const device = {
     id,
-    type,
+    type: def.base || type,
+    ...(type === 'l3switch' ? { layer3: true } : {}),
     name: name || nextDeviceName(type),
     x: Math.max(0, Math.round(x - def.width / 2)),
     y: Math.max(0, Math.round(y - def.height / 2)),
@@ -215,6 +226,7 @@ function addDevice(type, x, y) {
   if (!DEVICE_TYPES[type]) return;
   const device = createDevice(type, x, y);
   log(`${device.name} をキャンバスに配置しました`);
+  if (type === 'l3switch') log(`${device.name}: VLAN どうしをつなぐには、ip routing を入れて、interface vlan にゲートウェイの IP を付けます`);
   if (type === 'ws3') log(`${device.name}: アンテナ(上の●)を衛星へ、LAN(下の●)をPC/スイッチへつなぎます。Wi-FiはPC側で接続先SSIDを選びます`);
   render();
   autoSave();
@@ -377,7 +389,7 @@ function pingTargetIp(src, dst) {
     return p ? p.ip : '';
   }
   if (dst.type === 'switch') {
-    const v = (dst.svis || []).find((x) => !x.shutdown && window.NetLogic.isValidIp(x.ip));
+    const v = window.NetLogic.l3Interfaces(dst)[0] || (dst.svis || []).find((x) => !x.shutdown && window.NetLogic.isValidIp(x.ip));
     return v ? v.ip : '';
   }
   return '';
@@ -602,8 +614,8 @@ function deviceSubLabel(device) {
     return h ? `${h.ip} ほか` : '';
   }
   if (device.type === 'switch') {
-    const v = (device.svis || []).find((x) => !x.shutdown && window.NetLogic.isValidIp(x.ip));
-    return v ? v.ip : '';
+    const ips = window.NetLogic.l3Configs(device).filter(({ cfg }) => !cfg.shutdown && window.NetLogic.isValidIp(cfg.ip)).map(({ cfg }) => cfg.ip);
+    return ips.length > 1 ? `${ips[0]} ほか` : ips[0] || '';
   }
   const ip = device.ports[0] ? device.ports[0].ip : '';
   return ip || window.NetLogic.v6Main(state.devices, state.connections, device.id); // IPv4 が無ければ IPv6
@@ -618,13 +630,14 @@ function deviceBadge(device) {
         : `<div class="vlan-badge wifi-badge ng" title="Wi-Fi未接続">${uiIcon('wifi', 10)}未接続</div>`;
     }
     const att = window.NetLogic.attachedSwitchPort(state.devices, state.connections, device.id, device.ports[0].id);
+    if (att && att.port.routed) return '<div class="vlan-badge routed-badge" title="no switchport(L3 のポート)">routed</div>';
     if (att) {
       return att.port.mode === 'trunk'
         ? '<div class="vlan-badge trunk-badge">trunk</div>'
         : `<div class="vlan-badge" style="background:${vlanColor(att.port.accessVlan)}">VLAN ${att.port.accessVlan}</div>`;
     }
   }
-  if (device.type === 'router') {
+  if (device.type === 'router' || device.layer3) {
     const list = window.NetLogic.hsrpInfo(state.devices, state.connections, device.id).list;
     if (list.length) {
       const same = list.every((g) => g.state === list[0].state);
@@ -649,7 +662,7 @@ function renderDevices() {
   state.devices.forEach((device) => {
     const def = DEVICE_TYPES[device.type];
     const el = document.createElement('div');
-    el.className = `device device-${device.type}`
+    el.className = `device device-${device.type}${device.layer3 ? ' device-l3switch' : ''}`
       + (device.id === selectedDeviceId ? ' selected' : '')
       + (device.id === pendingPingDevice ? ' ping-pending' : '');
     el.dataset.id = device.id;
@@ -660,7 +673,7 @@ function renderDevices() {
 
     const sub = deviceSubLabel(device);
     el.innerHTML = `
-      <div class="device-icon">${deviceIcon(device.type, device.type === 'router' ? 36 : 30)}</div>
+      <div class="device-icon">${deviceIcon(deviceKind(device), device.type === 'router' ? 36 : 30)}</div>
       <div class="device-label">${escapeHtml(device.name)}</div>
       ${sub ? `<div class="device-ip${sub.includes('::') ? ' v6" title="' + escapeHtml(sub) : ''}">${escapeHtml(sub)}</div>` : ''}
       ${deviceBadge(device)}
@@ -681,7 +694,10 @@ function renderDevices() {
       dot.style.top = `${offset.y}px`;
       let vlanInfo = '';
       if (device.type === 'switch') {
-        if (port.mode === 'trunk') {
+        if (port.routed) {
+          dot.classList.add('routed-port');
+          vlanInfo = ' [routed port(no switchport)]';
+        } else if (port.mode === 'trunk') {
           dot.classList.add('trunk-port');
           vlanInfo = ` [trunk 許可:${port.allowedVlans} native:${port.nativeVlan}]`;
         } else {
@@ -740,7 +756,7 @@ function renderCables() {
     line.setAttribute('x2', p2.x);
     line.setAttribute('y2', p2.y);
     const isTrunkEnd = (dev, portId) => dev.type === 'switch'
-      && (dev.ports.find((p) => p.id === portId) || {}).mode === 'trunk';
+      && dev.ports.some((p) => p.id === portId && p.mode === 'trunk' && !p.routed);
     const trunk = isTrunkEnd(fromDevice, conn.fromPort) || isTrunkEnd(toDevice, conn.toPort);
     const radio = fromDevice.type === 'satellite' || toDevice.type === 'satellite';
     const unused = (isHostDevice(fromDevice) && fromDevice.conn === 'wifi') || (isHostDevice(toDevice) && toDevice.conn === 'wifi');
@@ -912,8 +928,8 @@ function renderConfigPanel() {
     return;
   }
   configPanelEl.classList.remove('hidden');
-  const def = DEVICE_TYPES[device.type];
-  let html = `<h3>${deviceIcon(device.type, 28)}<input id="cfg-name" value="${escapeHtml(device.name)}"></h3>`;
+  const def = DEVICE_TYPES[deviceKind(device)];
+  let html = `<h3>${deviceIcon(deviceKind(device), 28)}<input id="cfg-name" value="${escapeHtml(device.name)}"></h3>`;
   html += `<p class="device-type-label">種別: ${def.label}</p>`;
   if (device.type === 'router' || device.type === 'switch') {
     html += `<button class="cli-open add-btn" title="IOS 風のコマンドで設定・確認する">${uiIcon('terminal', 14)} CLI (IOS) を大きく開く</button>`;
@@ -942,18 +958,7 @@ function renderConfigPanel() {
         ${renderSubinterfaces(device, port)}
       </fieldset>`;
     });
-    html += '<h4>静的ルート</h4>';
-    html += '<table class="route-table"><thead><tr><th>宛先ネットワーク</th><th>マスク</th><th>ネクストホップ</th><th></th></tr></thead><tbody>';
-    (device.staticRoutes || []).forEach((route, idx) => {
-      html += `<tr data-idx="${idx}">
-        <td><input class="route-network" value="${escapeHtml(route.network)}" placeholder="10.0.0.0"></td>
-        <td><input class="route-mask" value="${escapeHtml(route.mask)}" placeholder="255.255.255.0"></td>
-        <td><input class="route-nexthop" value="${escapeHtml(route.nextHop)}" placeholder="192.168.1.2"></td>
-        <td><button class="route-delete" data-idx="${idx}">×</button></td>
-      </tr>`;
-    });
-    html += '</tbody></table>';
-    html += '<button id="cfg-add-route">+ ルートを追加</button>';
+    html += renderStaticRoutes(device);
     html += renderOspfSummary(device);
     html += renderAclNatSummary(device);
     html += renderHsrpSummary(device);
@@ -962,10 +967,21 @@ function renderConfigPanel() {
     html += renderConsole(device);
   } else if (device.type === 'switch') {
     ensureMirror(device);
+    if (device.layer3) html += renderIpRouting(device);
     html += renderVlanDatabase(device);
     html += renderSwitchports(device);
-    html += renderPortSecurity(device);
-    html += renderSvis(device);
+    if (device.layer3) {
+      html += renderSvis(device);
+      html += renderStaticRoutes(device);
+      html += renderOspfSummary(device);
+      html += renderAclNatSummary(device);
+      html += renderHsrpSummary(device);
+      html += renderDhcpSummary(device);
+      html += renderPortSecurity(device);
+    } else {
+      html += renderPortSecurity(device);
+      html += renderSvis(device);
+    }
     html += renderStpSummary(device);
 
     html += '<h4>ポートミラーリング(Wireshark等でのキャプチャ検証用)</h4>';
@@ -1319,7 +1335,7 @@ function renderVlanDatabase(device) {
   html += '<table class="cfg-table"><thead><tr><th>VLAN</th><th>名前</th><th>所属ポート</th><th></th></tr></thead><tbody>';
   device.vlans.slice().sort((a, b) => a.id - b.id).forEach((v) => {
     const members = device.ports
-      .filter((p) => p.mode === 'access' && p.accessVlan === v.id)
+      .filter((p) => p.mode === 'access' && !p.routed && p.accessVlan === v.id)
       .map((p) => p.name);
     html += `<tr>
       <td><span class="vlan-chip" style="background:${vlanColor(v.id)}">${v.id}</span></td>
@@ -1345,10 +1361,14 @@ function renderSwitchports(device) {
     html += `<tr data-port="${p.id}">
       <td class="sp-name">${conn} ${p.name}</td>
       <td><select class="sp-mode">
-        <option value="access"${p.mode === 'access' ? ' selected' : ''}>access</option>
-        <option value="trunk"${p.mode === 'trunk' ? ' selected' : ''}>trunk</option>
+        <option value="access"${p.mode === 'access' && !p.routed ? ' selected' : ''}>access</option>
+        <option value="trunk"${p.mode === 'trunk' && !p.routed ? ' selected' : ''}>trunk</option>
+        ${device.layer3 ? `<option value="routed"${p.routed ? ' selected' : ''}>routed</option>` : ''}
       </select></td><td>`;
-    if (p.mode === 'trunk') {
+    if (p.routed) {
+      html += `<input class="rp-ip" value="${escapeHtml(p.ip || '')}" placeholder="IP 例:10.0.0.2" title="IPアドレス">
+        <input class="rp-mask" value="${escapeHtml(p.mask || '')}" placeholder="マスク" title="サブネットマスク">`;
+    } else if (p.mode === 'trunk') {
       html += `<input class="sp-allowed" value="${escapeHtml(p.allowedVlans)}" placeholder="all" title="許可VLAN (all / 10,20 / 10-30)">
         <select class="sp-native" title="ネイティブVLAN">${vlanOptions(device, p.nativeVlan)}</select>`;
     } else {
@@ -1357,7 +1377,7 @@ function renderSwitchports(device) {
     html += '</td></tr>';
   });
   html += '</tbody></table>';
-  html += '<p class="cfg-note">trunk欄: 上=許可VLAN(all / 10,20 / 10-30)、下=ネイティブVLAN</p>';
+  html += `<p class="cfg-note">trunk欄: 上=許可VLAN(all / 10,20 / 10-30)、下=ネイティブVLAN${device.layer3 ? '。routed = no switchport(ルーターのポートと同じ。上=IPアドレス、下=マスク)' : ''}</p>`;
   return html;
 }
 
@@ -1381,8 +1401,32 @@ function renderSubinterfaces(device, port) {
 }
 
 // スイッチの管理IP(SVI = interface vlan)
+function renderStaticRoutes(device) {
+  let html = '';
+  html += '<h4>静的ルート</h4>';
+  html += '<table class="route-table"><thead><tr><th>宛先ネットワーク</th><th>マスク</th><th>ネクストホップ</th><th></th></tr></thead><tbody>';
+  (device.staticRoutes || []).forEach((route, idx) => {
+    html += `<tr data-idx="${idx}">
+      <td><input class="route-network" value="${escapeHtml(route.network)}" placeholder="10.0.0.0"></td>
+      <td><input class="route-mask" value="${escapeHtml(route.mask)}" placeholder="255.255.255.0"></td>
+      <td><input class="route-nexthop" value="${escapeHtml(route.nextHop)}" placeholder="192.168.1.2"></td>
+      <td><button class="route-delete" data-idx="${idx}">×</button></td>
+    </tr>`;
+  });
+  html += '</tbody></table>';
+  html += '<button id="cfg-add-route">+ ルートを追加</button>';
+  return html;
+}
+
+// L3 スイッチだけの設定: ip routing のオン/オフ
+function renderIpRouting(device) {
+  return `<h4>ルーティング</h4>
+    <label class="check-label"><input type="checkbox" id="cfg-ip-routing"${device.ipRouting ? ' checked' : ''}> ip routing (VLAN・ネットワークの間を転送する)</label>
+    ${device.ipRouting ? '' : '<p class="cfg-note warn">⚠ 今は OFF。L2 スイッチと同じで、VLAN どうしは通信できません。</p>'}`;
+}
+
 function renderSvis(device) {
-  let html = '<h4>管理IP (interface vlan)</h4>';
+  let html = `<h4>${device.layer3 ? 'SVI = VLAN のゲートウェイ' : '管理IP'} (interface vlan)</h4>`;
   html += '<table class="cfg-table svi-table"><thead><tr><th>SVI</th><th>IPアドレス</th><th>マスク</th><th>停止</th><th></th></tr></thead><tbody>';
   device.svis.forEach((v) => {
     html += `<tr data-vlan="${v.vlan}">
@@ -1395,6 +1439,10 @@ function renderSvis(device) {
   });
   html += '</tbody></table>';
   html += `<div class="inline-add"><input id="cfg-new-svi" type="number" min="1" max="4094" placeholder="VLAN番号"><button id="cfg-add-svi" class="add-btn">+ SVI</button></div>`;
+  if (device.layer3) {
+    html += '<p class="cfg-note">PC のデフォルトゲートウェイにする IP を、VLAN ごとに付けます。VLAN を作ってあり、その VLAN のポートが1つ以上 up していないと、SVI は down のままです。</p>';
+    return html;
+  }
   html += `<label>デフォルトゲートウェイ (ip default-gateway)${pathInput(device, 'ios.defaultGateway', '例: 192.168.1.1', { ip: true })}</label>`;
   html += '<p class="cfg-note">スイッチ自身に ping・リモート管理するためのIP。Vlan1 は最初 shutdown なので、使うときは「停止」を外します(no shutdown)。'
     + 'そのVLANにつながったポートが無いと line protocol は down のままです。</p>';
@@ -1466,7 +1514,7 @@ function renderPortSecurity(device) {
   let html = '<h4>ポートセキュリティ</h4>';
   html += '<p class="cfg-note">つないでよい機器を MAC アドレスで決める機能。チェックを入れたポートで有効になります。</p>';
   html += '<div class="psec-list">';
-  device.ports.forEach((p) => {
+  device.ports.filter((p) => !p.routed).forEach((p) => {
     const s = Object.assign(window.NetLogic.newPsec(), p.psec);
     html += `<div class="psec-row${s.enabled ? ' on' : ''}" data-port="${p.id}">
       <label class="psec-name"><input type="checkbox" class="psec-on"${s.enabled ? ' checked' : ''}> ${p.name}</label>`;
@@ -1600,17 +1648,14 @@ function renderOspfSummary(device) {
 // ACL と NAT の状態(設定は CLI で行う)
 function renderAclNatSummary(device) {
   const N = window.NetLogic;
-  let html = '<h4>ACL / NAT</h4>';
+  let html = `<h4>${device.layer3 ? 'ACL' : 'ACL / NAT'}</h4>`;
   const acls = N.aclSummary(device);
-  const ifs = [];
-  device.ports.forEach((p) => {
-    ifs.push([p.name, p]);
-    device.subinterfaces.filter((x) => x.parentPort === p.id).forEach((x) => ifs.push([`${p.name}.${N.subifNum(x)}`, x]));
-  });
+  const ifs = N.l3Configs(device).map((x) => [x.name, x.cfg]);
   const used = ifs.filter(([, x]) => x.aclIn || x.aclOut || x.nat);
   const nat = device.nat;
   const natUsed = nat.statics.length || nat.rules.length || nat.pools.length;
   if (!acls.length && !used.length && !natUsed) {
+    if (device.layer3) return `${html}<p class="cfg-note">未設定。CLI で <code>access-list 1 deny 192.168.20.0 0.0.0.255</code> などを作り、<code>interface vlan 10</code> で <code>ip access-group 1 out</code> のように付けます。</p>`;
     return `${html}<p class="cfg-note">未設定。CLI で <code>access-list 1 permit 192.168.1.0 0.0.0.255</code> → インターフェースで <code>ip access-group 1 out</code>、NAT は <code>ip nat inside</code> / <code>ip nat outside</code> → <code>ip nat inside source list 1 interface g0/1 overload</code> のように設定します。</p>`;
   }
   acls.forEach((a) => {
@@ -1662,10 +1707,7 @@ function renderDhcpSummary(device) {
   let html = '<h4>DHCP サーバー / リレー</h4>';
   const d = device.dhcp || { pools: [], excluded: [] };
   const helpers = [];
-  device.ports.forEach((p) => {
-    if (p.helpers) helpers.push([p.name, p.helpers]);
-    device.subinterfaces.filter((x) => x.parentPort === p.id && x.helpers).forEach((x) => helpers.push([`${p.name}.${N.subifNum(x)}`, x.helpers]));
-  });
+  N.l3Configs(device).filter((x) => x.cfg.helpers).forEach((x) => helpers.push([x.name, x.cfg.helpers]));
   if (!d.pools.length && !helpers.length) {
     return `${html}<p class="cfg-note">未設定。CLI で <code>ip dhcp excluded-address 192.168.10.1 192.168.10.10</code> → <code>ip dhcp pool LAN10</code> → <code>network 192.168.10.0 255.255.255.0</code> / <code>default-router 192.168.10.1</code> のように設定します。ほかのルーターの DHCP サーバーを使うときは、PC 側のインターフェースで <code>ip helper-address &lt;サーバーのIP&gt;</code>(リレー)。</p>`;
   }
@@ -1757,7 +1799,7 @@ function bindVlanEvents(device) {
       const id = Number(btn.dataset.vlan);
       device.vlans = device.vlans.filter((v) => v.id !== id);
       iosLog(device, `no vlan ${id}`);
-      const orphan = device.ports.filter((p) => p.mode === 'access' && p.accessVlan === id);
+      const orphan = device.ports.filter((p) => p.mode === 'access' && !p.routed && p.accessVlan === id);
       if (orphan.length) {
         log(`⚠ ${orphan.map((p) => p.name).join(', ')} はVLAN ${id} が無くなったため通信できなくなります(inactive)`);
       }
@@ -1771,10 +1813,38 @@ function bindVlanEvents(device) {
     const ifCmd = `interface ${port.name}`;
 
     tr.querySelector('.sp-mode').addEventListener('change', (e) => {
+      if (e.target.value === 'routed') {
+        if (port.channel) {
+          log(`⚠ ${port.name} は EtherChannel のメンバーなので、routed にできません(先に no channel-group)`);
+          renderConfigPanel();
+          return;
+        }
+        setPortRouted(port, true);
+        iosLog(device, ifCmd, 'no switchport');
+        refresh();
+        return;
+      }
+      if (port.routed) {
+        setPortRouted(port, false);
+        iosLog(device, ifCmd, 'switchport');
+      }
       port.mode = e.target.value;
       port.modeSet = true;
       iosLog(device, ifCmd, `switchport mode ${port.mode}`);
       refresh();
+    });
+
+    ['ip', 'mask'].forEach((key) => {
+      const input = tr.querySelector(`.rp-${key}`);
+      if (!input) return;
+      input.addEventListener('input', () => validateIpField(input));
+      input.addEventListener('change', () => {
+        const val = input.value.trim();
+        if (val && !window.NetLogic.isValidIp(val)) return;
+        port[key] = val;
+        afterConfigChange(false);
+        if (window.NetLogic.isValidIp(port.ip) && window.NetLogic.isValidIp(port.mask)) iosLog(device, ifCmd, `ip address ${port.ip} ${port.mask}`);
+      });
     });
 
     const accessSel = tr.querySelector('.sp-access-vlan');
@@ -1812,6 +1882,42 @@ function bindVlanEvents(device) {
       });
     }
   });
+}
+
+function bindStaticRoutes(device) {
+  configContentEl.querySelectorAll('.route-network, .route-mask, .route-nexthop').forEach((el) => {
+    el.addEventListener('input', () => validateIpField(el));
+    el.addEventListener('change', (e) => {
+      const tr = e.target.closest('tr');
+      const idx = Number(tr.dataset.idx);
+      const route = device.staticRoutes[idx];
+      if (!route) return;
+      if (e.target.classList.contains('route-network')) route.network = e.target.value.trim();
+      if (e.target.classList.contains('route-mask')) route.mask = e.target.value.trim();
+      if (e.target.classList.contains('route-nexthop')) route.nextHop = e.target.value.trim();
+      autoSave();
+      if ([route.network, route.mask, route.nextHop].every((v) => window.NetLogic.isValidIp(v))) {
+        iosLog(device, `ip route ${route.network} ${route.mask} ${route.nextHop}`);
+      }
+    });
+  });
+
+  configContentEl.querySelectorAll('.route-delete').forEach((btn) => {
+    btn.addEventListener('click', (e) => {
+      const idx = Number(e.target.dataset.idx);
+      device.staticRoutes.splice(idx, 1);
+      renderConfigPanel();
+      autoSave();
+    });
+  });
+
+  const addRouteBtn = document.getElementById('cfg-add-route');
+  if (addRouteBtn) {
+    addRouteBtn.addEventListener('click', () => {
+      device.staticRoutes.push({ network: '', mask: '', nextHop: '' });
+      renderConfigPanel();
+    });
+  }
 }
 
 function bindConfigEvents(device) {
@@ -1912,43 +2018,19 @@ function bindConfigEvents(device) {
       });
     });
 
-    configContentEl.querySelectorAll('.route-network, .route-mask, .route-nexthop').forEach((el) => {
-      el.addEventListener('input', () => validateIpField(el));
-      el.addEventListener('change', (e) => {
-        const tr = e.target.closest('tr');
-        const idx = Number(tr.dataset.idx);
-        const route = device.staticRoutes[idx];
-        if (!route) return;
-        if (e.target.classList.contains('route-network')) route.network = e.target.value.trim();
-        if (e.target.classList.contains('route-mask')) route.mask = e.target.value.trim();
-        if (e.target.classList.contains('route-nexthop')) route.nextHop = e.target.value.trim();
-        autoSave();
-        if ([route.network, route.mask, route.nextHop].every((v) => window.NetLogic.isValidIp(v))) {
-          iosLog(device, `ip route ${route.network} ${route.mask} ${route.nextHop}`);
-        }
-      });
-    });
-
-    configContentEl.querySelectorAll('.route-delete').forEach((btn) => {
-      btn.addEventListener('click', (e) => {
-        const idx = Number(e.target.dataset.idx);
-        device.staticRoutes.splice(idx, 1);
-        renderConfigPanel();
-        autoSave();
-      });
-    });
-
-    const addRouteBtn = document.getElementById('cfg-add-route');
-    if (addRouteBtn) {
-      addRouteBtn.addEventListener('click', () => {
-        device.staticRoutes.push({ network: '', mask: '', nextHop: '' });
-        renderConfigPanel();
-      });
-    }
+    bindStaticRoutes(device);
   } else if (device.type === 'switch') {
     bindConsole(device);
     bindVlanEvents(device);
     bindSviEvents(device);
+    if (device.layer3) {
+      bindStaticRoutes(device);
+      document.getElementById('cfg-ip-routing').addEventListener('change', (e) => {
+        device.ipRouting = e.target.checked;
+        iosLog(device, device.ipRouting ? 'ip routing' : 'no ip routing');
+        afterConfigChange(true);
+      });
+    }
     const mirror = ensureMirror(device);
     const destSelect = document.getElementById('cfg-mirror-dest');
     destSelect.addEventListener('change', (e) => {
