@@ -620,6 +620,7 @@ function refreshDhcp() {
   if (tripped.length) notifyHsrp(window.NetLogic.updateHsrp(state.devices, state.connections));
   window.NetLogic.applyDhcp(state.devices, state.connections);
   notifyDot1x(); // js/dot1x-ui.js
+  notifyDhcp(); // js/snoop-ui.js
 }
 
 // 機器アイコンの下に出す1行
@@ -752,6 +753,10 @@ function renderDevices() {
       if (dx && dx.status !== 'down') {
         dot.classList.add(dx.blocked ? 'dot1x-closed' : 'dot1x-open');
         extra += ` [802.1X: ${dx.text}]`;
+      }
+      if (device.type === 'switch' && device.snoop.enabled && !port.routed && window.NetLogic.snoopVlans(device).length && window.NetLogic.snoopTrusted(device, port)) {
+        dot.classList.add('snoop-trust');
+        extra += ' [DHCP スヌーピング: 信頼ポート]';
       }
       dot.title = `${port.name}${port.ip ? ` : ${port.ip}` : ''}${vlanInfo} ${linkText}${extra}`;
       dot.addEventListener('click', (e) => {
@@ -1129,6 +1134,7 @@ function renderConfigPanel() {
       html += renderSvis(device);
     }
     html += renderDot1xSwitch(device); // js/dot1x-ui.js
+    html += renderSnoop(device); // js/snoop-ui.js
     html += renderStpSummary(device);
     html += renderEcBalance(device);
 
@@ -1271,7 +1277,7 @@ function renderHostConfig(device) {
   if (device.ipMode === 'dhcp') {
     const info = device.dhcpInfo || {};
     html += info.ok
-      ? `<p class="port-status"><span class="lamp up"></span>${escapeHtml(info.server)} からDHCPで取得${info.relay ? `(${escapeHtml(info.relay)} がリレー)` : ''}</p>${info.noGateway ? '<p class="port-status warn">⚠ DHCP サーバーがデフォルトゲートウェイを配っていません(プールに default-router が無い)。ほかのネットワークへは行けません</p>' : ''}`
+      ? `<p class="port-status"><span class="lamp up"></span>${escapeHtml(info.server)} からDHCPで取得${info.relay ? `(${escapeHtml(info.relay)} がリレー)` : ''}</p>${info.noGateway ? '<p class="port-status warn">⚠ DHCP サーバーがデフォルトゲートウェイを配っていません(プールに default-router が無い)。ほかのネットワークへは行けません</p>' : ''}${(info.others || []).length ? `<p class="port-status warn">⚠ ほかの DHCP サーバー(${escapeHtml(info.others.join(', '))})からも Offer が来ています。先に届いたほうを使っています</p>` : ''}`
       : `<p class="port-status warn">⚠ DHCPで取得できません: ${escapeHtml(info.message || '')}</p>`;
     html += `<table class="cfg-table kv-table">
       <tr><th>IPアドレス</th><td>${escapeHtml(port.ip)}</td></tr>
@@ -1875,6 +1881,7 @@ function renderDhcpSummary(device) {
     return `${html}<p class="cfg-note">未設定。CLI で <code>ip dhcp excluded-address 192.168.10.1 192.168.10.10</code> → <code>ip dhcp pool LAN10</code> → <code>network 192.168.10.0 255.255.255.0</code> / <code>default-router 192.168.10.1</code> のように設定します。ほかのルーターの DHCP サーバーを使うときは、PC 側のインターフェースで <code>ip helper-address &lt;サーバーのIP&gt;</code>(リレー)。</p>`;
   }
   if (d.disabled) html += '<p class="port-status warn">⚠ no service dhcp で止めています</p>';
+  if (d.relayTrustAll) html += '<p class="cfg-note">オプション82付きの Discover も受け取る(ip dhcp relay information trust-all)</p>';
   const binds = N.dhcpBindings(state.devices, device.id);
   if (d.pools.length) {
     html += '<ul class="ospf-list">';
@@ -1923,6 +1930,7 @@ function bindVlanEvents(device) {
   };
   bindPortSecurity(device, redraw);
   bindDot1xSwitch(device, redraw);
+  bindSnoop(device, redraw);
 
   const refresh = () => {
     renderConfigPanel();

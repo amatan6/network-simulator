@@ -1419,6 +1419,77 @@ const EXERCISES = [
     ],
   },
   {
+    id: 'dhcp-snooping',
+    kind: '設定',
+    level: 3,
+    title: 'DHCP スヌーピング(偽の DHCP サーバーを使わせない)',
+    goal: [
+      '正しい DHCP サーバーは R1(<code>192.168.1.0/24</code>)。だれかが SW1 の Fa0/3 に家庭用ルーター(ROGUE)をつないだ。R1 より近くて返事が先に届くので、PC1・PC2 が <code>192.168.66.x</code> をもらってしまい、SV に届かない',
+      'ROGUE は<b>つないだまま・設定も変えず</b>に、SW1 の DHCP スヌーピング(VLAN <code>1</code>)で防ぐ。信頼するのは、SW2・R1 の側の Fa0/8 だけ(SW2 は設定しない)',
+      'R1 は、スイッチが付ける「オプション82」付きの Discover を受け取らない。SW1 で付けないようにする',
+      '確認は <code>show ip dhcp snooping binding</code>。シミュレーションを ON にして PC1 で <code>ipconfig /renew</code> を打つと、Discover がどこへ流れるか見られる',
+    ],
+    build(b) {
+      const { sw } = b.snoopTopo();
+      const rogue = b.router('ROGUE', 740, 420);
+      b.ip(rogue, 'Gi0/0', '192.168.66.1', '255.255.255.0');
+      b.pool(rogue, 'HOME', '192.168.66.0', '255.255.255.0', '192.168.66.1', '192.168.66.1');
+      b.link(rogue, 'Gi0/0', sw, 'Fa0/3');
+      b.link(b.dhcpPc('PC1', 440, 420), 'NIC', sw, 'Fa0/1');
+      b.link(b.dhcpPc('PC2', 580, 420), 'NIC', sw, 'Fa0/2');
+    },
+    checks: [
+      { label: 'SW1 の VLAN 1 で DHCP スヌーピングが動いている', test: (x) => x.snooping('SW1', 1) },
+      { label: '信頼ポートは Fa0/8 だけ', test: (x) => x.trusted('SW1') === 'Fa0/8' },
+      { label: 'ROGUE はつながったまま、DHCP サーバーとして動いている', test: (x) => x.linked('ROGUE', 'Gi0/0') && !x.dev('ROGUE').dhcp.disabled && Boolean(x.dhcpPool('ROGUE', '192.168.66.0')) },
+      { label: 'PC1・PC2 が R1 から 192.168.1.x をもらう', test: (x) => ['PC1', 'PC2'].every((n) => x.dhcpGot(n, '192.168.1.0', '255.255.255.0')) },
+      { label: 'PC1 → SV に ping が通る', test: (x) => x.ping('PC1', 'SV') },
+    ],
+    hints: [
+      '全体の <code>ip dhcp snooping</code> と、VLAN の <code>ip dhcp snooping vlan 1</code>。両方そろって初めて動きます',
+      '最初は全ポートが「信頼しない」。R1 の側の <code>interface f0/8</code> に <code>ip dhcp snooping trust</code> を入れないと、正しいサーバーにも届きません',
+      'ここまでで PC が 169.254.x.x になったら、R1 がオプション82付きの Discover を捨てています。<code>no ip dhcp snooping information option</code>(または R1 で <code>ip dhcp relay information trust-all</code>)',
+    ],
+    answer: [
+      { dev: 'SW1', cli: ['enable', 'configure terminal', 'ip dhcp snooping vlan 1', 'no ip dhcp snooping information option', 'interface f0/8', 'ip dhcp snooping trust', 'exit', 'ip dhcp snooping', 'end', 'show ip dhcp snooping', 'show ip dhcp snooping binding'] },
+    ],
+  },
+  {
+    id: 'trouble-dhcp-snooping',
+    kind: '故障',
+    level: 3,
+    title: 'DHCP スヌーピングを入れたら、だれもアドレスをもらえない',
+    goal: [
+      'SW1・SW2 に DHCP スヌーピングを入れたら、PC1(SW1)も PC2(SW2)も <code>169.254.x.x</code> になった。DHCP サーバーは R1',
+      '原因は <b>2つ</b>。<b>スヌーピングは2台とも動かしたまま</b>、PC1・PC2 が R1 からアドレスをもらい、SV に ping が通るようにする',
+      'ヒントになるコマンド: PC で <code>ipconfig /renew</code>、SW1・SW2 で <code>show ip dhcp snooping</code>、<code>show running-config</code>',
+    ],
+    build(b) {
+      const { sw, sw2 } = b.snoopTopo();
+      [sw, sw2].forEach((s) => Object.assign(s.snoop, { enabled: true, vlans: '1' }));
+      b.port(sw, 'Fa0/7').snoop = { trust: true, rate: null };
+      b.port(sw2, 'Fa0/8').snoop = { trust: true, rate: null };
+      b.link(b.dhcpPc('PC1', 480, 420), 'NIC', sw, 'Fa0/1');
+      b.link(b.dhcpPc('PC2', 700, 420), 'NIC', sw2, 'Fa0/2');
+    },
+    checks: [
+      { label: 'PC1・PC2 が R1 から 192.168.1.x をもらう', test: (x) => ['PC1', 'PC2'].every((n) => x.dhcpGot(n, '192.168.1.0', '255.255.255.0')) },
+      { label: 'PC1 → SV、PC2 → SV に ping が通る', test: (x) => x.ping('PC1', 'SV') && x.ping('PC2', 'SV') },
+      { label: 'スヌーピングは SW1・SW2 とも動いたまま(PC のポートは信頼しない)', test: (x) => x.snooping('SW1', 1) && x.snooping('SW2', 1) && !x.trusted('SW1').includes('Fa0/1') && !x.trusted('SW2').includes('Fa0/2') },
+      { fault: true, label: 'SW1 の信頼ポートが Fa0/7 で、R1 の側(Fa0/8)ではなかった', test: (x) => x.trusted('SW1') === 'Fa0/8' },
+      { fault: true, label: 'オプション82付きの Discover が、SW2(信頼しないポート)と R1 で捨てられていた', test: (x) => ['PC1', 'PC2'].every((n) => x.dhcpGot(n, '192.168.1.0', '255.255.255.0')) },
+    ],
+    hints: [
+      'PC1 で <code>ipconfig /renew</code>。下のログに、Discover がどのスイッチのどのポートで止まったかが出ます',
+      '信頼ポートは「DHCP サーバーに向かう側」です。SW1 から見て R1 はどのポートの先? <code>show ip dhcp snooping</code> の Interface の欄と見くらべます',
+      '信頼ポートを直しても PC がもらえないときはオプション82。R1 は、オプション82付きで giaddr が 0 の Discover を捨てます。SW1・SW2 の両方で <code>no ip dhcp snooping information option</code>',
+    ],
+    answer: [
+      { dev: 'SW1', cli: ['enable', 'configure terminal', 'no ip dhcp snooping information option', 'interface f0/7', 'no ip dhcp snooping trust', 'interface f0/8', 'ip dhcp snooping trust', 'end'] },
+      { dev: 'SW2', cli: ['enable', 'configure terminal', 'no ip dhcp snooping information option', 'end', 'show ip dhcp snooping binding'] },
+    ],
+  },
+  {
     id: 'wlan-basic',
     kind: '設定',
     level: 2,
@@ -1732,6 +1803,20 @@ function exBuilder(ids) {
       b.link(b.dhcpPc('PC3', 980, 430), 'NIC', sw2, 'Fa0/1');
       return { r1, r2 };
     },
+    // SW1 ─ SW2 ─ R1(DHCP サーバー 192.168.1.0/24)─ SV(10.0.0.10)
+    snoopTopo() {
+      const sw = b.sw('SW1', 460, 220);
+      const sw2 = b.sw('SW2', 680, 260);
+      const r1 = b.router('R1', 710, 90);
+      b.ip(r1, 'Gi0/0', '192.168.1.1', '255.255.255.0');
+      b.ip(r1, 'Gi0/1', '10.0.0.1', '255.255.255.0');
+      r1.dhcp.excluded.push({ start: '192.168.1.1', end: '192.168.1.10' });
+      b.pool(r1, 'LAN', '192.168.1.0', '255.255.255.0', '192.168.1.1', '10.0.0.10');
+      b.link(sw, 'Fa0/8', sw2, 'Fa0/1');
+      b.link(sw2, 'Fa0/8', r1, 'Gi0/0');
+      b.link(b.server('SV', 860, 100, '10.0.0.10', '255.255.255.0', '10.0.0.1', '53,80'), 'NIC', r1, 'Gi0/1');
+      return { sw, sw2, r1 };
+    },
     // R1(Gi0/0 = 管理 192.168.1.0/24、.10 = VLAN 10、.20 = VLAN 20。DHCP あり)─ SW1 ─ WLC1(Fa0/7)・AP1(Fa0/1)。R1 の先に SV
     // branch: AP1 は置かない(支店側に別に置く)、noTrunk: WLC1 のポートを access のままにする
     wlanTopo(opt = {}) {
@@ -1954,6 +2039,10 @@ function exContext(ids) {
       const d = port(sw, pname).dot1x;
       return Boolean(d && d.control === 'auto' && d.pae);
     },
+    // DHCP スヌーピング: その VLAN で動いているか / 信頼ポートの一覧 / ケーブルがつながっているか
+    snooping: (sw, vlan) => N.snoopOn(dev(sw), vlan),
+    trusted: (sw) => dev(sw).ports.filter((p) => N.snoopTrusted(dev(sw), p)).map((p) => p.name).join(','),
+    linked: (name, pname) => N.portStatus(...all(), dev(name).id, port(name, pname).id) === 'up',
     dot1xBy(sw, pname) {
       const s = (N.dot1xPorts(...all(), dev(sw).id).find((p) => p.port.name === pname) || {}).st;
       return s && !s.blocked ? s.by : '';

@@ -67,9 +67,10 @@ function simPsecWhy(port) {
 
 /**
  * ブロードキャストが届く範囲。スイッチは受け取ったポート以外の、同じ VLAN のポート全部に流す
+ * dhcp: PC からの DHCP なら true。DHCP スヌーピングのスイッチは、信頼ポートにだけ流す(js/snoop.js)
  * @returns [[{ from, to, tag, state, vlan }]] 段ごと。state: relay(スイッチが受けて流す) / air(AP・WLC・CAPWAP の途中) / end(端末・ルーター) / drop
  */
-function simFlood(net, startKey, startTag, frame) {
+function simFlood(net, startKey, startTag, frame, dhcp) {
   const layers = [];
   const visited = new Set();
   const srcMac = keyMac(net, startKey);
@@ -92,6 +93,7 @@ function simFlood(net, startKey, startTag, frame) {
       if (!peer) return;
       const tag = switchEgress(p, vlan);
       if (tag === undefined || l2PortBlocked(net, sw, p.id, vlan)) return;
+      if (dhcp && snoopOn(sw, vlan) && !snoopTrusted(sw, p)) return;
       const g = isBundled(sw.id, p.id);
       if (g != null) {
         if (used.has(g) || p.id !== lane(sw.id, g)) return;
@@ -147,9 +149,15 @@ function simFlood(net, startKey, startTag, frame) {
         cur.push({ ...tx, state: 'drop', vlan, why: simPsecWhy(port) });
         return;
       }
-      const relay = { ...tx, state: 'relay', vlan };
+      const snoop = dhcp && snoopOn(dev, vlan);
+      const got = snoop ? snoopReceive(dev, port, vlan, tx.opt82) : { drop: '', opt82: tx.opt82 };
+      if (got.drop) {
+        cur.push({ ...tx, state: 'drop', vlan, why: `DHCP スヌーピング: ${got.drop}` });
+        return;
+      }
+      const relay = { ...tx, state: 'relay', vlan, snoop, add82: got.opt82 && got.opt82 !== tx.opt82 };
       cur.push(relay);
-      next.push(...fanOut(dev, vlan, port.id).map((x) => ({ ...x, prev: relay })));
+      next.push(...fanOut(dev, vlan, port.id).map((x) => ({ ...x, prev: relay, opt82: got.opt82 })));
     });
     if (cur.length) layers.push(cur);
     layer = next;
@@ -678,6 +686,8 @@ function simDhcp(net, b, o) {
   let recvKey = null;
   let recvIf = null;
   let relay = null;
+  let cands = []; // Discover が届く(はずの)DHCP サーバー・ルーター全部
+  let chosen = null;
   const assoc = host.conn === 'wifi' ? net.assoc.get(host.id) : null;
   if (host.conn === 'wifi' && !(assoc && assoc.ok && assoc.ap)) {
     const a = assoc;
@@ -686,17 +696,13 @@ function simDhcp(net, b, o) {
       recvKey = portKey(a.ws3.id, 'wlan');
     }
   } else {
-    const ws3 = net.devices.find((d) => d.type === 'ws3' && l2Search(net, startKey, null, (k, t) => k === portKey(d.id, 'p0') && t === null));
-    if (ws3) {
-      recvIf = l3Interfaces(ws3).find((i) => i.portId === 'p0');
-      recvKey = portKey(ws3.id, 'p0');
-    } else {
-      const f = dhcpFindRouter(net, startKey);
-      if (f.ok) {
-        recvIf = f.recvIf;
-        recvKey = portKey(recvIf.deviceId, recvIf.portId);
-        if (f.relay) relay = { router: f.relay.router, server: f.server, serverIp: f.serverIp, giaddr: f.relay.giaddr };
-      }
+    const f = dhcpFind(net, startKey);
+    cands = f.cands;
+    chosen = info.ok ? f.list.find((c) => c.key === info.offer) || null : null;
+    if (chosen) {
+      recvIf = chosen.recvIf;
+      recvKey = portKey(recvIf.deviceId, recvIf.portId);
+      if (chosen.relay) relay = { router: chosen.relay.router, server: chosen.server, serverIp: chosen.serverIp, giaddr: chosen.relay.giaddr };
     }
   }
   const ok = Boolean(info.ok && recvIf);
@@ -704,8 +710,22 @@ function simDhcp(net, b, o) {
   const ip = ok ? host.ports[0].ip : '';
   const downPath = ok ? l2Search(net, startKey, null, ifaceTarget(recvIf)) : null;
 
+  // スヌーピングのスイッチの、この VLAN で動いている信頼ポート
+  const heldText = (sw, vlan) => {
+    const list = sw.ports.filter((p) => snoopTrusted(sw, p) && net.cables.get(portKey(sw.id, p.id)) && switchEgress(p, vlan) !== undefined).map((p) => p.name);
+    return list.length ? `(${list.join(', ')})` : '(1つも無い)';
+  };
+  // 使わなかった DHCP サーバーに届いたとき
+  const candNote = (tx, msg) => {
+    if (tx.outer) return '';
+    const c = cands.find((x) => portKey(x.recvIf.deviceId, x.recvIf.portId) === receiverKey(net, tx.to) && x.recvIf.tag === tx.tag);
+    if (!c) return '';
+    if (!c.ok) return `捨てる: ${c.why}`;
+    return msg === 'DHCP Discover' ? 'こちらも DHCP サーバーなので Offer を返す。ただし PC は、先に届いた別の Offer を使う' : '「選んだサーバー」が自分ではないので、出した Offer を取り下げる';
+  };
+
   const broadcast = (msg, line, more, hitNote) => {
-    simFlood(net, startKey, null, { srcIp: '0.0.0.0', dstIp: '255.255.255.255' }).forEach((layer) => {
+    simFlood(net, startKey, null, { srcIp: '0.0.0.0', dstIp: '255.255.255.255' }, true).forEach((layer) => {
       b.nextStep();
       layer.forEach((tx) => {
         const to = simDev(net, tx.to);
@@ -713,9 +733,15 @@ function simDhcp(net, b, o) {
         const hit = ok && (svi ? tx.state === 'relay' && to.id === recvDev.id && recvIf.portId === `vlan${tx.vlan}` : receiverKey(net, tx.to) === recvKey && tx.tag === recvIf.tag && !tx.outer);
         let note;
         if (tx.state === 'drop') note = `捨てる: ${tx.why}`;
-        else if (tx.state === 'relay') note = `ブロードキャストなので、VLAN ${tx.vlan} のほかのポート全部に流す${hit ? `。${recvIf.ifName} も受け取る: ${hitNote}` : ''}`;
+        else if (tx.state === 'relay') {
+          note = tx.snoop
+            ? `DHCP スヌーピング: PC からの ${msg} なので、信頼ポート${heldText(to, tx.vlan)}にだけ流す${tx.add82 ? '。オプション82(このスイッチのこのポートから来た、という印)を付ける' : ''}`
+            : `ブロードキャストなので、VLAN ${tx.vlan} のほかのポート全部に流す`;
+          if (hit) note += `。${recvIf.ifName} も受け取る: ${hitNote}`;
+        }
         else if (hit) note = hitNote;
         else if (tx.state === 'air') note = tx.airNote;
+        else if (candNote(tx, msg)) note = candNote(tx, msg);
         else note = canRoute(to) ? 'DHCP のプールも ip helper-address も使えないので捨てる(ルーターはブロードキャストを通さない)' : 'DHCP サーバーではないので捨てる';
         b.add({
           tx, fromKey: tx.from, toKey: tx.to, type: 'DHCP', flow: `dhcp-${msg}`, info: line, note,
@@ -736,6 +762,12 @@ function simDhcp(net, b, o) {
       l4: [['メッセージ', msg], ['ポート', '67 → 67(UDP)'], ['PC の MAC(chaddr)', host.mac], ['giaddr(中継したルーター)', relay.giaddr], ...(more || [])], okNote,
     });
   };
+  const snoopNote = (tx, msg) => {
+    const s = chosen && chosen.up.seen.find((x) => x.sw.id === deviceIdFromPortKey(tx.to));
+    if (!s) return '';
+    const bind = msg === 'DHCP Ack' && !s.trusted ? `。バインディング表に「${host.name} の MAC・${ip}・VLAN ${s.vlan}・${s.port.name}」を書く` : '';
+    return `DHCP スヌーピング: 信頼ポート ${simPortName(net, tx.to)} から来たので通す${bind}。`;
+  };
   const down = (msg, line, more, okNote) => {
     const seg = b.txOf(downPath);
     b.tagSegment(seg, null, startKey);
@@ -744,7 +776,7 @@ function simDhcp(net, b, o) {
       b.nextStep();
       b.add({
         tx, fromKey: tx.from, toKey: tx.to, type: 'DHCP', flow: `dhcp-${msg}`, info: line,
-        note: i === all.length - 1 ? okNote : tx.airNote || `MAC アドレステーブルを見て ${simPortName(net, all[i + 1].from)} だけに出す`,
+        note: i === all.length - 1 ? okNote : tx.airNote || `${snoopNote(tx, msg)}MAC アドレステーブルを見て ${simPortName(net, all[i + 1].from)} だけに出す`,
         frame: b.mkFrame(srcMac, host.mac, tx.tag, tx.from),
         ip: { src: recvIf.ip, dst: ip, ttl: 255, proto: 'UDP(17)' }, l4: l4(msg, false, more),
       });

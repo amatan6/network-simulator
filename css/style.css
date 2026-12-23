@@ -1265,3 +1265,9 @@ body[data-mode="delete"] .port-dot:hover {
 #config-content .radius-table.servers input { padding-left: 4px; padding-right: 2px; font-size: 12px; }
 .radius-table + .add-btn { margin-bottom: 8px; }
 #config-content .radius-table input { width: 100%; min-width: 0; margin: 0; }
+
+/* ---- DHCP スヌーピング ---- */
+.port-dot.snoop-trust { box-shadow: 0 0 0 2px #fff, 0 0 0 4px #2563eb; }
+.snoop-ports { display: grid; grid-template-columns: repeat(4, 1fr); gap: 2px 4px; margin: 6px 0; font-size: 12px; }
+.snoop-ports > span { grid-column: 1 / -1; font-weight: 600; }
+#config-content .snoop-ports label { margin: 0; gap: 4px; white-space: nowrap; }

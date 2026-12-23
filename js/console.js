@@ -451,7 +451,7 @@ async function cmdIpconfig(device, args) {
     refreshAfterDhcpChange();
     simStart([{ type: 'dhcp', srcId: device.id }]);
     if (info.ok) {
-      log(`${device.name}: ipconfig /renew — ${info.server} から Discover→Offer→Request→Ack で ${device.ports[0].ip} を取得${info.relay ? `(${info.relay} がリレー)` : ""}`);
+      log(`${device.name}: ipconfig /renew — ${info.server} から Discover→Offer→Request→Ack で ${device.ports[0].ip} を取得${info.relay ? `(${info.relay} がリレー)` : ""}${(info.others || []).length ? `。${info.others.join('・')} からも Offer が来たが、先に届いたほうを使う` : ''}`);
       await printLines(device, ipconfigLines(device, false).map((text, i) => ({ text, delay: i === 0 ? 1200 : 0 })));
     } else {
       log(`❌ ${device.name}: ipconfig /renew 失敗 — ${info.message || ''}`);

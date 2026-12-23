@@ -11,7 +11,7 @@
 const IOS_QUICK = {
   l3switch: ['enable', 'configure terminal', 'show ip interface brief', 'show ip route', 'show vlan brief', 'show interfaces trunk', 'show interfaces status', 'show ip ospf neighbor', 'show ip dhcp binding', 'show standby brief', 'show spanning-tree', 'show running-config', 'end'],
   router: ['enable', 'configure terminal', 'show ip interface brief', 'show ip route', 'show ip ospf neighbor', 'show access-lists', 'show ip nat translations', 'show ip dhcp binding', 'show standby brief', 'show ipv6 interface brief', 'show ipv6 route', 'show running-config', 'end'],
-  switch: ['enable', 'configure terminal', 'show vlan brief', 'show interfaces trunk', 'show spanning-tree', 'show etherchannel summary', 'show mac address-table', 'show running-config', 'end'],
+  switch: ['enable', 'configure terminal', 'show vlan brief', 'show interfaces trunk', 'show spanning-tree', 'show etherchannel summary', 'show mac address-table', 'show ip dhcp snooping', 'show running-config', 'end'],
 };
 
 const IOS_MODE_SUFFIX = {
@@ -310,6 +310,7 @@ function iosShowTree(device, priv) {
       delete k.ipv6;
     }
   }
+  if (sw) iosAddDhcpKey(k, 'snooping', iosSnoopShowKey()); // js/snoop-ui.js
   if (priv) {
     k['running-config'] = { h: '今動いている設定', run: showRunningConfig };
     k['startup-config'] = { h: '保存済みの設定(起動時に読み込む)', run: showStartupConfig };
@@ -481,6 +482,8 @@ function iosConfigTree(device) {
     };
     k.ipv6 = iosV6ConfigKey(false);
     k.no.k.ipv6 = iosV6ConfigKey(true);
+    iosAddDhcpKey(k, 'relay', iosRelayInfoKey(false, false)); // js/snoop-ui.js
+    iosAddDhcpKey(k.no.k, 'relay', iosRelayInfoKey(true, false));
     k.service = { h: 'サービスの設定', k: { dhcp: { h: 'DHCP サーバー/リレーを動かす(既定でON)', run: (c) => cfgServiceDhcp(c, true) } } };
     k.no.k.service = { h: 'サービスを止める', k: { dhcp: { h: 'DHCP サーバー/リレーを止める', run: (c) => cfgServiceDhcp(c, false) } } };
     k.ip.k.nat = {
@@ -503,6 +506,10 @@ function iosConfigTree(device) {
       delete k.ipv6;
       delete k.no.k.ipv6;
     }
+  }
+  if (sw) {
+    iosAddDhcpKey(k, 'snooping', iosSnoopConfigKey(false)); // js/snoop-ui.js
+    iosAddDhcpKey(k.no.k, 'snooping', iosSnoopConfigKey(true));
   }
   return { k };
 }
@@ -584,12 +591,13 @@ function setPortRouted(p, routed) {
     p.routed = true;
     delete p.psec;
     delete p.dot1x;
+    delete p.snoop;
     return;
   }
   delete p.routed;
   p.ip = '';
   p.mask = '';
-  ['aclIn', 'aclOut', 'helpers', 'hsrp'].forEach((key) => delete p[key]);
+  ['aclIn', 'aclOut', 'helpers', 'relayTrusted', 'hsrp'].forEach((key) => delete p[key]);
 }
 
 function iosInterfaceTree(device, mode) {
@@ -723,6 +731,8 @@ function iosInterfaceTree(device, mode) {
     };
     k.ipv6 = iosV6IfKey(false);
     k.no.k.ipv6 = iosV6IfKey(true);
+    iosAddDhcpKey(k, 'relay', iosRelayInfoKey(false, true));
+    iosAddDhcpKey(k.no.k, 'relay', iosRelayInfoKey(true, true));
     k.standby = {
       h: 'HSRP(ゲートウェイの二重化)',
       arg: '<グループ番号> ip <仮想IP> | priority <0-255> | preempt | track <IF> [減らす値]',
@@ -752,6 +762,12 @@ function iosInterfaceTree(device, mode) {
         k.no.k.switchport.h = 'L3 のポート(routed port)にする / スイッチポートの設定を戻す';
       }
     }
+  }
+  if (sw && mode !== 'svi') { // 上の「L3 のポートだけ」の制限を付けた後に足す(js/snoop-ui.js)
+    const [on, off] = [iosSnoopIfKey(false), iosSnoopIfKey(true)];
+    if (l3) [on, off].forEach((n) => iosPortKindGuard(n, false));
+    iosAddDhcpKey(k, 'snooping', on);
+    iosAddDhcpKey(k.no.k, 'snooping', off);
   }
   return { k };
 }
@@ -1633,7 +1649,7 @@ function iosRunningConfig(device) {
   if (device.ios.enableSecret) L.push(`enable secret 5 ${fakeMd5Crypt(device.ios.enableSecret)}`, '!');
   if (!device.ios.domainLookup) L.push('no ip domain-lookup', '!');
   const l3 = N.isL3Switch(device);
-  if (device.type === 'switch') L.push(...iosDot1xGlobalLines(device));
+  if (device.type === 'switch') L.push(...iosDot1xGlobalLines(device), ...iosSnoopGlobalLines(device));
   if (l3 && device.ipRouting) L.push('ip routing', '!');
   if (device.type === 'router' || l3) L.push(...iosDhcpConfigLines(device));
   if (device.type === 'router' && device.v6.routing) L.push('ipv6 unicast-routing', '!');
@@ -1667,7 +1683,7 @@ function iosRunningConfig(device) {
       L.push(`interface Port-channel${po.id}`);
       if (po.description) L.push(` description ${po.description}`);
       if (po.routed) L.push(' no switchport', N.isValidIp(po.ip) && N.isValidIp(po.mask) ? ` ip address ${po.ip} ${po.mask}` : ' no ip address', ...iosIfAclNatLines(po));
-      else L.push(...iosSwitchportLines(po), ...iosStpPortLines(po));
+      else L.push(...iosSwitchportLines(po), ...iosStpPortLines(po), ...iosSnoopPortLines(po));
       if (po.shutdown) L.push(' shutdown');
       L.push('!');
     });
@@ -1676,7 +1692,7 @@ function iosRunningConfig(device) {
       if (p.description) L.push(` description ${p.description}`);
       if (p.routed && p.channel) L.push(' no switchport', ' no ip address', ` channel-group ${p.channel.group} mode ${p.channel.mode}`);
       else if (p.routed) L.push(' no switchport', N.isValidIp(p.ip) && N.isValidIp(p.mask) ? ` ip address ${p.ip} ${p.mask}` : ' no ip address', ...iosIfAclNatLines(p));
-      else L.push(...iosSwitchportLines(p), ...iosPsecLines(p), ...iosDot1xPortLines(p), ...iosStpPortLines(p));
+      else L.push(...iosSwitchportLines(p), ...iosPsecLines(p), ...iosDot1xPortLines(p), ...iosStpPortLines(p), ...iosSnoopPortLines(p));
       if (p.shutdown) L.push(' shutdown');
       L.push('!');
     });
@@ -2979,6 +2995,7 @@ async function clearAclCounters(c) {
 // running-config: インターフェースの ACL / NAT の行
 function iosIfAclNatLines(cfg) {
   const L = [];
+  if (cfg.relayTrusted) L.push(' ip dhcp relay information trusted');
   (cfg.helpers || []).forEach((h) => L.push(` ip helper-address ${h}`));
   if (cfg.aclIn) L.push(` ip access-group ${cfg.aclIn} in`);
   if (cfg.aclOut) L.push(` ip access-group ${cfg.aclOut} out`);
@@ -3785,6 +3802,7 @@ function iosDhcpConfigLines(device) {
   if (!d) return [];
   const L = [];
   if (d.disabled) L.push('no service dhcp', '!');
+  if (d.relayTrustAll) L.push('ip dhcp relay information trust-all', '!');
   d.excluded.forEach((e) => L.push(`ip dhcp excluded-address ${e.start}${e.end !== e.start ? ` ${e.end}` : ''}`));
   if (d.excluded.length) L.push('!');
   d.pools.forEach((p) => {
