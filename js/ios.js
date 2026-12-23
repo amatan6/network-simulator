@@ -9,9 +9,9 @@
  */
 
 const IOS_QUICK = {
-  l3switch: ['enable', 'configure terminal', 'show ip interface brief', 'show ip route', 'show vlan brief', 'show interfaces trunk', 'show interfaces status', 'show ip ospf neighbor', 'show ip dhcp binding', 'show standby brief', 'show spanning-tree', 'show running-config', 'end'],
-  router: ['enable', 'configure terminal', 'show ip interface brief', 'show ip route', 'show ip ospf neighbor', 'show access-lists', 'show ip nat translations', 'show ip dhcp binding', 'show standby brief', 'show ipv6 interface brief', 'show ipv6 route', 'show running-config', 'end'],
-  switch: ['enable', 'configure terminal', 'show vlan brief', 'show interfaces trunk', 'show spanning-tree', 'show etherchannel summary', 'show mac address-table', 'show ip dhcp snooping', 'show ip arp inspection', 'show running-config', 'end'],
+  l3switch: ['enable', 'configure terminal', 'show ip interface brief', 'show ip route', 'show vlan brief', 'show interfaces trunk', 'show interfaces status', 'show ip ospf neighbor', 'show ip dhcp binding', 'show standby brief', 'show spanning-tree', 'show logging', 'show ntp status', 'show running-config', 'end'],
+  router: ['enable', 'configure terminal', 'show ip interface brief', 'show ip route', 'show ip ospf neighbor', 'show access-lists', 'show ip nat translations', 'show ip dhcp binding', 'show standby brief', 'show ipv6 interface brief', 'show ipv6 route', 'show logging', 'show ntp status', 'show running-config', 'end'],
+  switch: ['enable', 'configure terminal', 'show vlan brief', 'show interfaces trunk', 'show spanning-tree', 'show etherchannel summary', 'show mac address-table', 'show ip dhcp snooping', 'show ip arp inspection', 'show logging', 'show ntp status', 'show running-config', 'end'],
 };
 
 const IOS_MODE_SUFFIX = {
@@ -313,6 +313,7 @@ function iosShowTree(device, priv) {
   }
   if (sw) iosAddDhcpKey(k, 'snooping', iosSnoopShowKey()); // js/snoop-ui.js
   if (sw) iosDaiShowKeys(k); // js/arp-ui.js
+  iosTimelogShowKeys(k); // js/timelog-ui.js
   if (priv) {
     k['running-config'] = { h: '今動いている設定', run: showRunningConfig };
     k['startup-config'] = { h: '保存済みの設定(起動時に読み込む)', run: showStartupConfig };
@@ -376,6 +377,7 @@ function iosExecTree(device, priv) {
       if (device.type === 'switch') delete k.clear.k.ip.k.nat;
     }
     if (device.type === 'switch') iosDaiExecKeys(k); // js/arp-ui.js
+    iosTimelogExecKeys(k); // js/timelog-ui.js
   }
   return { k };
 }
@@ -515,6 +517,7 @@ function iosConfigTree(device) {
     iosAddDhcpKey(k.no.k, 'snooping', iosSnoopConfigKey(true));
     iosDaiConfigKeys(k); // js/arp-ui.js
   }
+  iosTimelogConfigKeys(k); // js/timelog-ui.js
   return { k };
 }
 
@@ -573,7 +576,7 @@ async function ifSwitchport(c, on) {
     if (up) lines.push(`%LINEPROTO-5-UPDOWN: Line protocol on Interface ${full}, changed state to down`, `%LINEPROTO-5-UPDOWN: Line protocol on Interface ${full}, changed state to up`);
   });
   iosApplied();
-  if (lines.length) await iosOut(device, '', ...lines);
+  if (lines.length) iosMsg(device, '', ...lines);
 }
 
 // メンバーのポートを、Port-channel と違う種類(L2 / L3)にしようとしているか
@@ -1019,7 +1022,7 @@ function iosCtrlZ(device) {
   if (cs.busy || !iosInConfig(st)) return;
   cs.lines.push({ text: `${iosPrompt(device)}^Z`, cls: 'c-prompt' });
   st.mode = 'priv';
-  cs.lines.push('%SYS-5-CONFIG_I: Configured from console by console');
+  iosMsg(device, '%SYS-5-CONFIG_I: Configured from console by console');
   paintConsole(device);
 }
 
@@ -1079,16 +1082,19 @@ async function runIosCommand(device, raw) {
   cs.busy = true;
   cs.stop = false;
   paintConsole(device);
+  const simBefore = sim.jobs;
+  syslogSimJob = null;
   const ospfBefore = iosOspfSnapshot(device);
   const ecBefore = device.type === 'switch' ? iosEcSnapshot() : null;
   try {
     await iosExecute(device, line, textWidth(prompt));
     const adj = iosOspfDiff(device, ospfBefore);
-    if (adj.length) cs.lines.push(...adj);
+    if (adj.length) iosMsg(device, ...adj);
     if (ecBefore) {
       const ec = iosEcDiff(device, ecBefore);
-      if (ec.length) cs.lines.push(...ec);
+      if (ec.length) iosMsg(device, ...ec);
     }
+    syslogSimAfter(device, simBefore); // js/timelog-ui.js
   } finally {
     if (cs.lines.length > 600) cs.lines.splice(0, cs.lines.length - 600);
     cs.busy = false;
@@ -1133,7 +1139,8 @@ async function iosConfigure(c) {
 
 function iosEnd(c) {
   c.st.mode = 'priv';
-  return iosOut(c.device, '%SYS-5-CONFIG_I: Configured from console by console');
+  iosMsg(c.device, '%SYS-5-CONFIG_I: Configured from console by console');
+  return Promise.resolve();
 }
 
 function iosExit(c) {
@@ -1652,7 +1659,7 @@ function iosRouteConfigLines(device) {
 
 function iosRunningConfig(device) {
   const N = window.NetLogic;
-  const L = ['!', 'version 15.2', 'no service timestamps log datetime msec', 'no service timestamps debug datetime msec', 'no service password-encryption', '!', `hostname ${device.name}`, '!'];
+  const L = ['!', 'version 15.2', ...iosStampLines(device), '!', `hostname ${device.name}`, '!', ...iosTimelogHeadLines(device)];
   if (device.ios.enableSecret) L.push(`enable secret 5 ${fakeMd5Crypt(device.ios.enableSecret)}`, '!');
   if (!device.ios.domainLookup) L.push('no ip domain-lookup', '!');
   const l3 = N.isL3Switch(device);
@@ -1720,6 +1727,7 @@ function iosRunningConfig(device) {
     if (m.sourcePorts.length || m.destinationPort) L.push('!');
     L.push(...iosRadiusLines(device));
   }
+  L.push(...iosTimelogTailLines(device)); // js/timelog-ui.js
   L.push('line con 0', '!', 'line vty 0 4', ' login', '!', 'end');
   return L;
 }
@@ -2072,12 +2080,12 @@ async function ifShutdown(c, down) {
     v.shutdown = down;
     iosApplied();
     const name = `Vlan${v.vlan}`;
-    if (down && !was) await iosOut(device, '', `%LINK-5-CHANGED: Interface ${name}, changed state to administratively down`);
+    if (down && !was) iosMsg(device, '', `%LINK-5-CHANGED: Interface ${name}, changed state to administratively down`);
     if (!down && was) {
       const st = window.NetLogic.sviStatus(state.devices, state.connections, device, v);
       const lines = ['', `%LINK-5-CHANGED: Interface ${name}, changed state to up`];
       if (st === 'up') lines.push(`%LINEPROTO-5-UPDOWN: Line protocol on Interface ${name}, changed state to up`);
-      await iosOut(device, ...lines);
+      iosMsg(device, ...lines);
       if (st !== 'up') log(`💡 ${device.name} ${name}: VLAN ${v.vlan} ${st === 'down' ? 'が作られていない' : 'に up しているポートが無い'}ため、line protocol は down のままです`);
     }
     return;
@@ -2120,7 +2128,7 @@ async function ifShutdown(c, down) {
     msgs.push(...viol);
   });
   iosApplied();
-  if (msgs.length) await iosOut(device, '', ...msgs);
+  if (msgs.length) iosMsg(device, '', ...msgs);
 }
 
 // 同じ機器のほかのインターフェースで、ネットワークが重なっているもの
@@ -3076,7 +3084,7 @@ function iosEcDiff(device, before) {
     if (swId === device.id) mine.push(...lines);
     else {
       const other = state.devices.find((d) => d.id === swId);
-      if (other) getConsole(other).lines.push(...lines);
+      if (other) iosMsg(other, ...lines);
     }
   });
   return mine;

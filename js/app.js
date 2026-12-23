@@ -597,7 +597,7 @@ function errDisableLog({ device, port, reason, action, mac, from, elsewhere }) {
 
 function notifyErrDisable(list) {
   list.forEach((t) => {
-    getConsole(t.device).lines.push(...errDisableLines(t));
+    iosMsg(t.device, ...errDisableLines(t)); // js/timelog-ui.js
     errDisableLog(t);
   });
 }
@@ -607,7 +607,7 @@ function notifyHsrp(list) {
   list.forEach(({ device, ifName, group, vip, from, to }) => {
     const line = (x, y) => `%HSRP-5-STATECHANGE: ${fullIfName(ifName)} Grp ${group} state ${x} -> ${y}`;
     const steps = { Active: from === 'Standby' ? [line('Standby', 'Active')] : [line('Speak', 'Standby'), line('Standby', 'Active')], Standby: from === 'Active' ? [line('Active', 'Speak'), line('Speak', 'Standby')] : [line('Speak', 'Standby')] }[to];
-    getConsole(device).lines.push(...(steps || [line(from, to)]));
+    iosMsg(device, ...(steps || [line(from, to)]));
     if (to === 'Active') log(`🔁 ${device.name} ${ifName} が HSRP グループ ${group} の Active になりました(仮想 IP ${vip} あての通信を受け持つ)`);
   });
 }
@@ -622,6 +622,7 @@ function refreshDhcp() {
   notifyDot1x(); // js/dot1x-ui.js
   notifyDhcp(); // js/snoop-ui.js
   notifyArp(); // js/arp-ui.js
+  notifyNtp(); // js/timelog-ui.js
 }
 
 // 機器アイコンの下に出す1行
@@ -1120,6 +1121,7 @@ function renderConfigPanel() {
     html += renderHsrpSummary(device);
     html += renderV6Router(device);
     html += renderDhcpSummary(device);
+    html += renderTimelog(device); // js/timelog-ui.js
     html += renderConsole(device);
   } else if (device.type === 'switch') {
     ensureMirror(device);
@@ -1141,6 +1143,7 @@ function renderConfigPanel() {
     html += renderDot1xSwitch(device); // js/dot1x-ui.js
     html += renderSnoop(device); // js/snoop-ui.js
     html += renderDai(device); // js/arp-ui.js
+    html += renderTimelog(device); // js/timelog-ui.js
     html += renderStpSummary(device);
     html += renderEcBalance(device);
 
@@ -1215,6 +1218,7 @@ const PATH_CHECKS = {
   vlanid: (v) => (v < 1 || v > 4094 || !Number.isInteger(v) ? 'VLAN 番号は 1〜4094 で入力してください' : ''),
   ifname: (v) => (!/^[\w-]{1,32}$/.test(v) || v.toLowerCase() === 'management' ? 'インターフェース名は、半角の英数字・_・- で入力してください(management は使えません)' : ''),
   radiusport: (v) => (v < 1 || v > 65535 || !Number.isInteger(v) ? 'ポート番号は 1〜65535 で入力してください(ふつうは 1812)' : ''),
+  stratum: (v) => (v < 1 || v > 14 || !Number.isInteger(v) ? '階層は 1〜14 で入力してください' : ''),
   port: (v) => (v < 0 || v > 65535 || !Number.isInteger(v) ? 'ポート番号は 1〜65535 で入力してください' : ''),
 };
 
@@ -1302,6 +1306,7 @@ function renderHostConfig(device) {
   html += `<label>待ち受けポート(TCP)${pathInput(device, 'openPorts', '例: 80,443 (空欄=なし)')}</label>`;
   html += '<p class="cfg-note">他の機器から Test-NetConnection -Port で確かめるときの、開いているポートです。</p>';
   html += renderDot1xHost(device); // js/dot1x-ui.js
+  html += renderTimelogServer(device); // js/timelog-ui.js
   html += renderArpSpoof(device); // js/arp-ui.js
   html += renderConsole(device);
   return html;
@@ -1939,6 +1944,7 @@ function bindVlanEvents(device) {
   bindDot1xSwitch(device, redraw);
   bindSnoop(device, redraw);
   bindDai(device, redraw);
+  bindTimelog(device, redraw); // js/timelog-ui.js
 
   const refresh = () => {
     renderConfigPanel();
@@ -2136,6 +2142,7 @@ function bindConfigEvents(device) {
 
   if (device.type === 'pc' || device.type === 'server') {
     bindDot1xHost(device);
+    bindTimelogServer(device);
     bindConsole(device);
   } else if (window.NetLogic.isAirDevice(device)) {
     bindAirEvents(device);
@@ -2145,6 +2152,7 @@ function bindConfigEvents(device) {
     bindInternetEvents(device);
   } else if (device.type === 'router') {
     bindConsole(device);
+    bindTimelog(device, () => afterConfigChange(true)); // js/timelog-ui.js
     configContentEl.querySelectorAll('.cfg-port-shut').forEach((cb) => {
       cb.addEventListener('change', () => {
         const port = device.ports.find((p) => p.id === cb.dataset.port);

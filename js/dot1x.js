@@ -68,18 +68,10 @@ function radiusTry(devices, connections, sw, srv, user, password) {
   const ng = (code, why, more) => ({ ...base, code, why, ...more });
   if (!isValidIp(srv.ip)) return ng('noaddr', `radius server ${srv.name} に address ipv4 がありません`);
   if (!srv.key) return ng('nokey', `radius server ${srv.name} に key(共有キー)がありません`);
-  const { result: r, trace } = simRun(() => routerPing(devices, connections, sw.id, srv.ip, { proto: 'udp', port: srv.authPort }));
-  const cut = trace.findIndex((t) => t.start === 'reply');
-  const start = trace.find((t) => t.start === 'forward');
-  const at = {
-    srcIp: (start && start.pkt.src) || r.srcIp || '',
-    path: r.portPath, back: r.replyPortPath,
-    goTrace: cut < 0 ? trace : trace.slice(0, cut), backTrace: cut < 0 ? [] : trace.slice(cut),
-  };
-  const why = String(r.message || '').replace(/^往路\(Echo Request\)失敗: /, '').replace('応答(Echo Reply)', '応答');
-  if (cut < 0) return ng('unreachable', r.self ? `${srv.ip} は ${sw.name} 自身のアドレスです` : `${srv.ip} に届きません: ${why}`, at);
-  const dev = findDevice(devices, trace[cut].dev);
-  const seen = trace[cut].pkt.dst; // サーバーから見たスイッチのアドレス
+  const p = udpProbe(devices, connections, sw.id, srv.ip, srv.authPort); // js/timelog.js
+  const at = { srcIp: p.srcIp, path: p.path, back: p.backPath, goTrace: p.goTrace, backTrace: p.backTrace };
+  if (!p.arrived) return ng('unreachable', p.self ? `${srv.ip} は ${sw.name} 自身のアドレスです` : `${srv.ip} に届きません: ${p.why}`, at);
+  const { dev, seen } = p; // seen: サーバーから見たスイッチのアドレス
   Object.assign(at, { dev, seen });
   const rad = dev.type === 'server' ? dev.radius : null;
   if (!rad || !rad.enabled) return ng('noservice', `${dev.name} で RADIUS サービスが動いていません`, at);
@@ -87,7 +79,7 @@ function radiusTry(devices, connections, sw, srv, user, password) {
   const client = rad.clients.find((c) => c.ip === seen);
   if (!client) return ng('client', `${dev.name} に、クライアントとして ${sw.name} の IP(${seen})が登録されていません。知らない相手なので返事をしません`, at);
   if (client.key !== srv.key) return ng('key', `共有キーが ${sw.name} と ${dev.name} で違います。${dev.name} は返事をしません`, at);
-  if (!r.success) return ng('noreturn', why, at);
+  if (!p.back) return ng('noreturn', p.why, at);
   const u = rad.users.find((x) => x.name === user);
   if (!u) return { ...base, ...at, answered: true, code: 'user', why: `${dev.name} にユーザー「${user}」が登録されていません` };
   if (u.password !== password) return { ...base, ...at, answered: true, code: 'password', why: `ユーザー「${user}」のパスワードが違います` };

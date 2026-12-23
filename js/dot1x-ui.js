@@ -54,7 +54,7 @@ function notifyDot1x() {
       if ((dot1xSeen.get(key) || '') === sig) return;
       dot1xSeen.set(key, sig);
       if (silent || !sig) return;
-      getConsole(sw).lines.push(...dot1xLogLines(sw, p, st));
+      iosMsg(sw, ...dot1xLogLines(sw, p, st));
       log(`${st.blocked ? '🔒' : '🔓'} ${sw.name} ${p.name}(${st.host.name}): ${st.blocked ? '802.1X で閉じています — ' : ''}${st.text}`);
     });
   });

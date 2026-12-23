@@ -4,7 +4,7 @@
  * app.js / console.js / ios.js からは simStart(jobs) を呼ぶ(モードが OFF なら何もしない)
  */
 
-const SIM_COLORS = { ARP: '#0891b2', ICMP: '#7c3aed', TCP: '#2563eb', DNS: '#be185d', DHCP: '#15803d', NDP: '#0891b2', ICMPv6: '#7c3aed', EAPOL: '#b45309', RADIUS: '#9333ea' };
+const SIM_COLORS = { ARP: '#0891b2', ICMP: '#7c3aed', TCP: '#2563eb', DNS: '#be185d', DHCP: '#15803d', NDP: '#0891b2', ICMPv6: '#7c3aed', EAPOL: '#b45309', RADIUS: '#9333ea', NTP: '#0f766e', SYSLOG: '#a16207' };
 const SIM_SPEEDS = { slow: 1800, normal: 1000, fast: 450 };
 
 const sim = {
@@ -55,6 +55,8 @@ function simJobTitle(job) {
     dhcp: () => `${from.name} が DHCP でアドレスを取得`,
     icmp6: () => `${from.name} → ${to} に ping(IPv6)`,
     dot1x: () => `${from.name} が 802.1X で認証`,
+    ntp: () => `${from.name} が ${to} に時刻を聞く(NTP)`,
+    syslog: () => `${from.name} が ${to} にログを送る(Syslog)`,
     slaac: () => `${from.name} が IPv6 アドレスを自動設定(SLAAC)`,
   }[job.type]();
 }

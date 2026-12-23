@@ -182,6 +182,7 @@ function normalizeDevice(device) {
   normalizeDot1x(device); // js/dot1x.js
   normalizeSnoop(device); // js/snoop.js
   normalizeArp(device); // js/arp.js
+  normalizeTimelog(device); // js/timelog.js
   normalizeV6(device); // js/ipv6.js
   if (device.type === 'ws3') {
     const d = defaultWs3();
@@ -2070,8 +2071,8 @@ function hostDnsServer(host) {
 // パケットの情報は net.pkt に入れて運ぶ: { proto: icmp|tcp|udp|ospf, src, dst, srcPort, dstPort, icmpType, reply }
 // ルーターは「受け取るとき(in)」と「送り出すとき(out)」に ACL を見る。NAT は inside → outside へ出るときに送信元を変える
 
-const ACL_PORT_NAMES = { www: 80, http: 80, domain: 53, telnet: 23, ftp: 21, 'ftp-data': 20, smtp: 25, pop3: 110, ssh: 22, https: 443, tftp: 69, snmp: 161, ntp: 123, bootps: 67, bootpc: 68 };
-const ACL_PORT_LABELS = { 80: 'www', 53: 'domain', 23: 'telnet', 21: 'ftp', 20: 'ftp-data', 25: 'smtp', 110: 'pop3', 69: 'tftp', 161: 'snmp', 123: 'ntp', 67: 'bootps', 68: 'bootpc' };
+const ACL_PORT_NAMES = { www: 80, http: 80, domain: 53, telnet: 23, ftp: 21, 'ftp-data': 20, smtp: 25, pop3: 110, ssh: 22, https: 443, tftp: 69, snmp: 161, ntp: 123, bootps: 67, bootpc: 68, syslog: 514 };
+const ACL_PORT_LABELS = { 80: 'www', 53: 'domain', 23: 'telnet', 21: 'ftp', 20: 'ftp-data', 25: 'smtp', 110: 'pop3', 69: 'tftp', 161: 'snmp', 123: 'ntp', 67: 'bootps', 68: 'bootpc', 514: 'syslog' };
 const ACL_ICMP_TYPES = ['echo', 'echo-reply', 'unreachable', 'time-exceeded'];
 const ACL_PROTOS = ['ip', 'icmp', 'tcp', 'udp', 'ospf'];
 const ACL_ANY = { ip: '0.0.0.0', wc: '255.255.255.255' };
@@ -2487,8 +2488,9 @@ function arriveAt(net, dstIf, path, visited, depth) {
 
 function makePkt(kind, src, dst, reply) {
   if (kind.proto === 'icmp') return { proto: 'icmp', icmpType: reply ? 'echo-reply' : 'echo', src, dst, reply };
-  if (reply) return { proto: kind.proto, src, dst, srcPort: kind.port, dstPort: 49152, reply: true };
-  return { proto: kind.proto, src, dst, srcPort: 49152, dstPort: kind.port, reply: false };
+  const from = kind.srcPort || 49152; // NTP は送信元も 123
+  if (reply) return { proto: kind.proto, src, dst, srcPort: kind.port, dstPort: from, reply: true };
+  return { proto: kind.proto, src, dst, srcPort: from, dstPort: kind.port, reply: false };
 }
 
 /**

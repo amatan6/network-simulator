@@ -1271,3 +1271,11 @@ body[data-mode="delete"] .port-dot:hover {
 .snoop-ports { display: grid; grid-template-columns: repeat(4, 1fr); gap: 2px 4px; margin: 6px 0; font-size: 12px; }
 .snoop-ports > span { grid-column: 1 / -1; font-weight: 600; }
 #config-content .snoop-ports label { margin: 0; gap: 4px; white-space: nowrap; }
+
+/* 届いたログ(Syslog サーバー) */
+.syslog-box { max-height: 260px; overflow-y: auto; margin: 6px 0; border: 1px solid #e5e7eb; border-radius: 6px; }
+.syslog-box .cfg-table { width: 100%; table-layout: fixed; margin: 0; font-size: 11px; }
+.syslog-box th:nth-child(1), .syslog-box th:nth-child(2) { width: 76px; }
+.syslog-box td { vertical-align: top; overflow-wrap: anywhere; }
+.syslog-box .sev-high td:nth-child(2) { color: #b91c1c; font-weight: 700; }
+.syslog-box .sev-mid td:nth-child(2) { color: #b45309; font-weight: 700; }

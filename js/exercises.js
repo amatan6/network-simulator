@@ -1568,6 +1568,79 @@ const EXERCISES = [
     ],
   },
   {
+    id: 'ntp-syslog',
+    kind: '設定',
+    level: 2,
+    title: '時計を合わせて(NTP)、ログをサーバーに集める(Syslog)',
+    goal: [
+      'SV(<code>10.0.0.10</code>)では、NTP と Syslog のサービスが動いている。IP アドレスと経路は設定済み',
+      '<b>時計</b>: R1 は SV に、SW1 は R1(<code>192.168.1.1</code>)に、NTP で合わせる。どちらも日本時間(<code>JST</code>、UTC+9)で表示する',
+      '<b>ログ</b>: R1 と SW1 のログに日付と時刻(ミリ秒まで)を付けて、SV へ送る。送るのは <code>notifications</code>(レベル 5)まで',
+      '終わったら SW1 の<code>Fa0/3</code>(PC2)で <code>shutdown</code> → <code>no shutdown</code> して、SV の画面にログが届くのを見る',
+    ],
+    build(b) {
+      b.logTopo();
+    },
+    checks: [
+      { label: 'R1 が SV(10.0.0.10)に NTP で同期している', test: (x) => x.ntpRef('R1') === '10.0.0.10' },
+      { label: 'SW1 が R1(192.168.1.1)に NTP で同期している', test: (x) => x.ntpRef('SW1') === '192.168.1.1' },
+      { label: 'R1 と SW1 の時計が日本時間(JST、UTC+9)', test: (x) => ['R1', 'SW1'].every((n) => x.dev(n).clock.zone.name === 'JST' && x.dev(n).clock.zone.min === 540) },
+      { label: 'R1 と SW1 のログに、日付と時刻(ミリ秒まで)が付く', test: (x) => ['R1', 'SW1'].every((n) => x.logStamp(n)) },
+      { label: 'R1 と SW1 のログが SV に届く', test: (x) => x.logTo('R1', '10.0.0.10') && x.logTo('SW1', '10.0.0.10') },
+      { label: 'SV へ送るのは notifications(5)まで', test: (x) => ['R1', 'SW1'].every((n) => x.dev(n).logging.trap === 5) },
+    ],
+    hints: [
+      '時計: グローバル設定モードで <code>clock timezone JST 9</code> と <code>ntp server &lt;IP&gt;</code>。<code>show clock</code> と <code>show ntp status</code> で確かめます',
+      'NTP は上から順に合わせます。R1 が合っていないと、R1 は SW1 に時刻を教えられません。階層(stratum)は SV が 1、R1 が 2、SW1 が 3 になります',
+      '時刻を付けるのは <code>service timestamps log datetime msec</code>。<code>localtime</code> も付けると、日本時間で出ます(付けないと UTC)',
+      '送り先は <code>logging host &lt;IP&gt;</code>、レベルは <code>logging trap notifications</code>。<code>show logging</code> で確かめます',
+    ],
+    answer: [
+      { dev: 'R1', cli: ['enable', 'configure terminal', 'clock timezone JST 9', 'ntp server 10.0.0.10', 'service timestamps log datetime msec localtime', 'logging host 10.0.0.10', 'logging trap notifications', 'end', 'show clock', 'show ntp status', 'show logging'] },
+      { dev: 'SW1', cli: ['enable', 'configure terminal', 'clock timezone JST 9', 'ntp server 192.168.1.1', 'service timestamps log datetime msec localtime', 'logging host 10.0.0.10', 'logging trap notifications', 'interface f0/3', 'shutdown', 'no shutdown', 'end', 'show ntp associations'] },
+    ],
+  },
+  {
+    id: 'trouble-ntp-syslog',
+    kind: '故障',
+    level: 3,
+    title: 'SW1 のログがサーバーに届かず、時刻も 1993 年のまま',
+    goal: [
+      'R1 と SW1 の時計を NTP で合わせて、ログを SV(<code>10.0.0.10</code>)に集める設定を入れた。ところが <b>SW1 のログだけ</b> SV に届かず、R1 も SW1 も時計が 1993 年のまま。ping は通る',
+      '原因は <b>2つ</b>(どちらも R1 の設定)。SW1 のログが SV に届き、R1 と SW1 の時計が合うようにする。R1 の <code>Gi0/0</code> の ACL 100 は付けたままにする',
+      'ヒントになるコマンド: R1 で <code>show ntp associations</code>、<code>show access-lists</code>、SW1 で <code>show logging</code>、<code>show ntp status</code>',
+    ],
+    build(b) {
+      const { sw, r1 } = b.logTopo();
+      r1.ntp.servers.push({ ip: '10.0.0.100', prefer: false });
+      sw.ntp.servers.push({ ip: '192.168.1.1', prefer: false });
+      [r1, sw].forEach((d) => {
+        d.clock.zone = { name: 'JST', min: 540 };
+        d.logging.hosts.push('10.0.0.10');
+        d.logging.stamp = { kind: 'datetime', msec: true, local: true, zone: false, year: false };
+      });
+      b.acl(r1, '100', 'extended', ['permit icmp any any', 'permit tcp any any', 'permit udp any any eq ntp']);
+      b.port(r1, 'Gi0/0').aclIn = '100';
+    },
+    checks: [
+      { label: 'SW1 と R1 のログが SV に届く', test: (x) => x.logTo('SW1', '10.0.0.10') && x.logTo('R1', '10.0.0.10') },
+      { label: 'R1 は SV に、SW1 は R1 に同期している', test: (x) => x.ntpRef('R1') === '10.0.0.10' && x.ntpRef('SW1') === '192.168.1.1' },
+      { label: 'R1 の Gi0/0 に ACL 100 が付いたままで、ほかの UDP(TFTP など)は止めている', test: (x) => x.port('R1', 'Gi0/0').aclIn === '100' && !x.udpArrives('SW1', '10.0.0.10', 69) },
+      { fault: true, label: 'R1 の NTP サーバーの IP が違っていた(10.0.0.100 → 10.0.0.10)', test: (x) => x.dev('R1').ntp.servers.some((s) => s.ip === '10.0.0.10') },
+      { fault: true, label: 'R1 の ACL 100 が、Syslog(UDP 514)を止めていた', test: (x) => x.udpArrives('SW1', '10.0.0.10', 514) },
+    ],
+    hints: [
+      'SW1 の <code>show logging</code> では、送った数だけは増えます。Syslog は UDP で返事が無いので、届いていなくても SW1 は気づきません。途中で止めている物を探します',
+      'R1 の <code>show access-lists</code> を見ます。ping(ICMP)と TCP と NTP は許可。では Syslog の番号(UDP 514)は?',
+      'SW1 の時計が合わないのは、教える側の R1 が合っていないから。R1 の <code>show ntp associations</code> で、相手の IP と reach(届いたしるし。0 は一度も届いていない)を見ます',
+    ],
+    answer: [
+      { dev: 'SW1', cli: ['enable', 'show logging', 'show ntp status'] },
+      { dev: 'R1', cli: ['enable', 'show ntp associations', 'show access-lists', 'configure terminal', 'no ntp server 10.0.0.100', 'ntp server 10.0.0.10', 'access-list 100 permit udp any host 10.0.0.10 eq syslog', 'end', 'show ntp associations'] },
+      { dev: 'SW1', cli: ['configure terminal', 'end', 'show clock'] },
+    ],
+  },
+  {
     id: 'wlan-basic',
     kind: '設定',
     level: 2,
@@ -1895,6 +1968,23 @@ function exBuilder(ids) {
       b.link(b.server('SV', 860, 100, '10.0.0.10', '255.255.255.0', '10.0.0.1', '53,80'), 'NIC', r1, 'Gi0/1');
       return { sw, sw2, r1 };
     },
+    // PC1 ─ SW1(管理用 192.168.1.2)─ R1 ─ SV(10.0.0.10。NTP と Syslog のサービス)
+    logTopo() {
+      const sw = b.sw('SW1', 520, 270);
+      const r1 = b.router('R1', 680, 120);
+      b.mgmt(sw, '192.168.1.2');
+      sw.ios.defaultGateway = '192.168.1.1';
+      b.ip(r1, 'Gi0/0', '192.168.1.1', '255.255.255.0');
+      b.ip(r1, 'Gi0/1', '10.0.0.1', '255.255.255.0');
+      b.link(sw, 'Fa0/8', r1, 'Gi0/0');
+      b.link(b.pc('PC1', 460, 420, '192.168.1.10', '255.255.255.0', '192.168.1.1'), 'NIC', sw, 'Fa0/1');
+      b.link(b.pc('PC2', 620, 420, '192.168.1.20', '255.255.255.0', '192.168.1.1'), 'NIC', sw, 'Fa0/3');
+      const sv = b.server('SV', 850, 200, '10.0.0.10', '255.255.255.0', '10.0.0.1');
+      Object.assign(sv.ntpd, { enabled: true, stratum: 1 });
+      sv.syslogd.enabled = true;
+      b.link(sv, 'NIC', r1, 'Gi0/1');
+      return { sw, r1, sv };
+    },
     // DHCP スヌーピングを、VLAN 1 で動かしておく(R1 が受け取れるように、オプション82は付けない)
     snoopOn(sw, trustPort) {
       Object.assign(sw.snoop, { enabled: true, vlans: '1', option82: false });
@@ -2137,6 +2227,20 @@ function exContext(ids) {
     arpTrusted: (sw) => dev(sw).ports.filter((p) => N.daiTrusted(dev(sw), p)).map((p) => p.name).join(','),
     arpPermit: (sw, ip, mac) => dev(sw).arpAcls.some((a) => a.entries.some((e) => e.action === 'permit' && e.mac === mac && N.wildcardMatch(ip, e.ip, e.wc))),
     spoofing: (name, ip) => dev(name).arpSpoof.enabled && dev(name).arpSpoof.ip === ip,
+    // NTP で合わせている相手(していなければ空)/ ログに日付と時刻が付くか / ログがサーバーに届くか / UDP のその番号が届くか
+    ntpRef(name) {
+      const s = N.ntpState(dev(name));
+      return s && s.synced ? s.ref : '';
+    },
+    logStamp(name) {
+      const s = dev(name).logging.stamp;
+      return Boolean(s && s.kind === 'datetime' && s.msec);
+    },
+    logTo(name, ip) {
+      const l = dev(name).logging;
+      return l.on && l.trap !== null && l.hosts.includes(ip) && N.syslogProbe(...all(), dev(name), ip).ok;
+    },
+    udpArrives: (name, ip, p) => N.udpProbe(...all(), dev(name).id, ip, p).arrived,
     linked: (name, pname) => N.portStatus(...all(), dev(name).id, port(name, pname).id) === 'up',
     dot1xBy(sw, pname) {
       const s = (N.dot1xPorts(...all(), dev(sw).id).find((p) => p.port.name === pname) || {}).st;

@@ -29,7 +29,7 @@ function notifyArp() {
     daiSeen.set(sw, new Set(rows.map(key)));
     if (!before) return; // 初めて見る機器は知らせない
     rows.filter((r) => !before.has(key(r))).forEach((r) => {
-      getConsole(sw).lines.push(`%SW_DAI-4-${r.by === 'acl' ? 'ACL_DENY' : 'DHCP_SNOOPING_DENY'}: 1 Invalid ARPs (Req) on ${r.port.name}, vlan ${r.vlan}.([${ciscoMac(r.arp.mac)}/${r.arp.ip}/0000.0000.0000/${r.arp.ip}])`);
+      iosMsg(sw, `%SW_DAI-4-${r.by === 'acl' ? 'ACL_DENY' : 'DHCP_SNOOPING_DENY'}: 1 Invalid ARPs (Req) on ${r.port.name}, vlan ${r.vlan}.([${ciscoMac(r.arp.mac)}/${r.arp.ip}/0000.0000.0000/${r.arp.ip}])`);
       log(`🛑 ${r.why}`);
     });
   });
