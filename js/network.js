@@ -147,8 +147,9 @@ function normalizeDevice(device) {
     if (!Array.isArray(device.svis)) device.svis = [];
     if (!device.svis.some((v) => v.vlan === 1)) device.svis.unshift({ vlan: 1, ip: '', mask: '', shutdown: true });
     // L3 スイッチ: ipRouting = ip routing、ポートの routed = no switchport(ルーターのポートとして使う)
+    // Port-channel も routed にできる(L3 EtherChannel)。IP・ACL などは Port-channel に入れ、メンバーには入れない
     if (device.layer3) device.ipRouting = Boolean(device.ipRouting);
-    else device.ports.forEach((p) => { delete p.routed; });
+    else device.ports.concat(device.portChannels).forEach((p) => { delete p.routed; });
   }
   if (device.type === 'router' || isL3Switch(device)) {
     if (!Array.isArray(device.subinterfaces)) device.subinterfaces = [];
@@ -157,7 +158,7 @@ function normalizeDevice(device) {
     if (!Array.isArray(device.acls)) device.acls = [];
     // NAT: 静的(statics)・プール(pools)・動的のルール(rules)。inside/outside はインターフェースの nat に入る
     device.nat = Object.assign({ statics: [], pools: [], rules: [] }, device.nat);
-    device.ports.concat(device.subinterfaces, device.svis || []).forEach((x) => {
+    device.ports.concat(device.subinterfaces, device.svis || [], device.portChannels || []).forEach((x) => {
       if (x.hsrp) x.hsrp = { version: x.hsrp.version === 2 ? 2 : 1, groups: (x.hsrp.groups || []).map((g) => Object.assign(newHsrpGroup(g.group), g)) };
     });
     // DHCP サーバー: pools = [{ name, network, mask, defaultRouter, dns: [], domain, lease }]、excluded = [{ start, end }]
@@ -323,6 +324,24 @@ function ws3Associate(devices, host) {
 
 // ---- ネットワーク(ケーブル+無線)のモデル ----
 
+// 使えるケーブル。shutdown・err-disabled のポートと、Wi-Fi で使っている機器のケーブルは除く
+function liveCables(deviceMap, connections) {
+  // Wi-Fiで使っている機器のケーブルは使わない(NICが1つのため)
+  const wirelessHost = (id) => {
+    const d = deviceMap.get(id);
+    return d && isHost(d) && d.conn === 'wifi';
+  };
+  // shutdown(管理上の停止)しているポートのケーブルは通さない
+  const adminDown = (deviceId, portId) => {
+    const d = deviceMap.get(deviceId);
+    const p = d && d.ports.find((x) => x.id === portId);
+    return Boolean(p && (p.shutdown || p.errdis));
+  };
+  return connections
+    .filter((c) => !wirelessHost(c.fromDevice) && !wirelessHost(c.toDevice) && !adminDown(c.fromDevice, c.fromPort) && !adminDown(c.toDevice, c.toPort))
+    .map((c) => [portKey(c.fromDevice, c.fromPort), portKey(c.toDevice, c.toPort)]);
+}
+
 function makeNet(devices, connections) {
   const deviceMap = new Map(devices.map((d) => [d.id, d]));
   const assoc = new Map();
@@ -330,12 +349,6 @@ function makeNet(devices, connections) {
     const a = ws3Associate(devices, d);
     if (a) assoc.set(d.id, a);
   });
-
-  // Wi-Fiで使っている機器のケーブルは使わない(NICが1つのため)
-  const wirelessHost = (id) => {
-    const d = deviceMap.get(id);
-    return d && isHost(d) && d.conn === 'wifi';
-  };
 
   const cables = new Map();
   const links = new Map();
@@ -346,18 +359,7 @@ function makeNet(devices, connections) {
     links.get(b).push(a);
   };
 
-  // shutdown(管理上の停止)しているポートのケーブルは通さない
-  const adminDown = (deviceId, portId) => {
-    const d = deviceMap.get(deviceId);
-    const p = d && d.ports.find((x) => x.id === portId);
-    return Boolean(p && (p.shutdown || p.errdis));
-  };
-
-  connections.forEach((c) => {
-    if (wirelessHost(c.fromDevice) || wirelessHost(c.toDevice)) return;
-    if (adminDown(c.fromDevice, c.fromPort) || adminDown(c.toDevice, c.toPort)) return;
-    const a = portKey(c.fromDevice, c.fromPort);
-    const b = portKey(c.toDevice, c.toPort);
+  liveCables(deviceMap, connections).forEach(([a, b]) => {
     cables.set(a, b);
     cables.set(b, a);
     addLink(a, b);
@@ -411,16 +413,17 @@ function canRoute(device) {
 }
 
 // IP の設定(ip address・ACL・HSRP・リレー)を入れられるインターフェースの一覧
-// ルーター: ポートとサブインターフェース / L3 スイッチ: no switchport のポートと SVI
+// ルーター: ポートとサブインターフェース / L3 スイッチ: no switchport のポート・Port-channel と SVI
 function l3Configs(device) {
   const list = [];
   const sw = device.type === 'switch';
   device.ports.forEach((p) => {
-    if (sw && !p.routed) return;
+    if (sw && (!p.routed || p.channel)) return; // EtherChannel のメンバーは、Port-channel のほうに設定する
     list.push({ name: p.name, cfg: p, portId: p.id });
     (device.subinterfaces || []).filter((s) => s.parentPort === p.id).sort((a, b) => subifNum(a) - subifNum(b))
       .forEach((s) => list.push({ name: `${p.name}.${subifNum(s)}`, cfg: s, portId: p.id }));
   });
+  if (sw) (device.portChannels || []).filter((po) => po.routed).forEach((po) => list.push({ name: `Po${po.id}`, cfg: po, portId: `po${po.id}` }));
   if (sw) (device.svis || []).forEach((v) => list.push({ name: `Vlan${v.vlan}`, cfg: v, portId: `vlan${v.vlan}` }));
   return list;
 }
@@ -429,6 +432,33 @@ function l3Configs(device) {
 function isSviKey(net, key) {
   const dev = net.deviceMap.get(deviceIdFromPortKey(key));
   return Boolean(dev) && dev.type === 'switch' && /^vlan\d+$/.test(portIdFromPortKey(key));
+}
+
+// L3 スイッチの Port-channel(no switchport)を表す仮想ポートキーか ("dev3::po1")
+function isPoKey(net, key) {
+  const dev = net.deviceMap.get(deviceIdFromPortKey(key));
+  return Boolean(dev) && dev.type === 'switch' && /^po\d+$/.test(portIdFromPortKey(key));
+}
+
+// L3 の Port-channel で、今束ねているポート(1本も無ければ down)
+function poPorts(net, key) {
+  const g = etherChannels(net).groups.get(deviceIdFromPortKey(key)).get(Number(portIdFromPortKey(key).slice(2)));
+  return g && g.up && g.po && g.po.routed ? g.members.filter((m) => m.flag === 'P').map((m) => m.port) : [];
+}
+
+// L3 の Port-channel のメンバーに着いたフレームは、Port-channel が受け取る。それ以外のポートはそのまま返す
+function receiverKey(net, key) {
+  const { dev, port } = getPort(net, key);
+  if (!dev || !port || dev.type !== 'switch' || !port.routed || !port.channel) return key;
+  const poKey = portKey(dev.id, `po${port.channel.group}`);
+  return poPorts(net, poKey).includes(port) ? poKey : key;
+}
+
+function poDownText(net, key, label) {
+  const g = etherChannels(net).groups.get(deviceIdFromPortKey(key)).get(Number(portIdFromPortKey(key).slice(2)));
+  const why = g && g.po && g.po.shutdown ? 'shutdown 中'
+    : g && g.members.length ? g.members.map((m) => `${m.port.name}: ${m.why || 'down'}`).join('、') : 'channel-group に入っているポートがありません';
+  return `${label} の Port-channel が down しています(${why})`;
 }
 
 function l2Search(net, startKey, startTag, isTarget) {
@@ -453,6 +483,15 @@ function l2Search(net, startKey, startTag, isTarget) {
       if (visited.has(v)) return;
       visited.add(v);
       queue.push({ key: peer, tag: outTag, path: [startKey, outKey, peer] });
+    });
+  }
+  // L3 の Port-channel から送る: 束ねているポートのどれか1本から出す
+  if (isPoKey(net, startKey)) {
+    poPorts(net, startKey).forEach((p) => {
+      const outKey = portKey(deviceIdFromPortKey(startKey), p.id);
+      const peer = net.cables.get(outKey);
+      visited.add(`${peer}|${startTag}`);
+      queue.push({ key: peer, tag: startTag, path: [startKey, outKey, peer] });
     });
   }
   (net.links.get(startKey) || []).forEach((first) => {
@@ -488,7 +527,12 @@ function l2Search(net, startKey, startTag, isTarget) {
       if (p) return p;
       continue;
     }
-    if (!dev || !port || dev.type !== 'switch' || port.routed) continue; // スイッチ以外(と routed port)はフレームを中継しない
+    if (!dev || !port || dev.type !== 'switch') continue; // スイッチ以外はフレームを中継しない
+    if (port.routed) { // no switchport のポートも中継しない。束ねてあれば Port-channel が受け取る
+      const poKey = receiverKey(net, key);
+      if (poKey !== key && poKey !== startKey && reached(poKey, tag, [...path, poKey])) return [...path, poKey];
+      continue;
+    }
 
     const vlan = switchIngress(dev, port, tag);
     if (vlan === undefined) continue;
@@ -533,7 +577,7 @@ function psecOf(port) {
 // ポートキーの持ち主が送信元に使う MAC(スイッチの物理ポートは中継するだけなので null)
 function keyMac(net, key) {
   const dev = net.deviceMap.get(deviceIdFromPortKey(key));
-  if (!dev || (dev.type === 'switch' && !isSviKey(net, key) && !(getPort(net, key).port || {}).routed)) return null;
+  if (!dev || (dev.type === 'switch' && !isSviKey(net, key) && !isPoKey(net, key) && !(getPort(net, key).port || {}).routed)) return null;
   return isHost(dev) ? dev.mac : ifaceMac(dev.id, portIdFromPortKey(key));
 }
 
@@ -575,6 +619,7 @@ function macsBehind(net, sw, port) {
       if (!dev || dev.id === sw.id) return false;
       let macs = [];
       if (isSviKey(net, k)) macs = endpointMacs(net, dev, portIdFromPortKey(k), null);
+      else if (isPoKey(net, k)) macs = endpointMacs(net, dev, portIdFromPortKey(k), t);
       else if (p && (dev.type !== 'switch' || p.routed)) macs = endpointMacs(net, dev, p.id, t);
       macs.forEach((mac) => rows.push({ vlan, mac, dev, path }));
       return false;
@@ -682,7 +727,11 @@ function physicallyConnected(net, startKey, targetKey) {
     const key = queue.shift();
     const next = [...(net.links.get(key) || [])];
     const { dev, port } = getPort(net, key);
-    if (dev && dev.type === 'switch' && !(port && port.routed) && (key !== startKey || isSviKey(net, key))) {
+    if (isPoKey(net, key)) {
+      const n = Number(portIdFromPortKey(key).slice(2));
+      dev.ports.filter((p) => p.routed && p.channel && p.channel.group === n).forEach((p) => next.push(portKey(dev.id, p.id)));
+    } else if (dev && dev.type === 'switch' && port && port.routed && port.channel) next.push(portKey(dev.id, `po${port.channel.group}`));
+    else if (dev && dev.type === 'switch' && !(port && port.routed) && (key !== startKey || isSviKey(net, key))) {
       if (isSviKey(net, targetKey) && deviceIdFromPortKey(targetKey) === dev.id) return true;
       dev.ports.filter((p) => !p.routed).forEach((p) => next.push(portKey(dev.id, p.id)));
     }
@@ -708,12 +757,16 @@ function describeAttachment(net, deviceId, portId) {
   }
   if (portId === 'wlan') return 'Wi-Fi';
   if (dev0 && dev0.type === 'switch' && /^vlan\d+$/.test(portId)) return `${dev0.name} の中の VLAN ${portId.slice(4)}`;
+  if (dev0 && dev0.type === 'switch' && /^po\d+$/.test(portId)) {
+    const ports = poPorts(net, portKey(deviceId, portId));
+    return ports.length ? `${ports.map((p) => p.name).join('・')} を束ねて → ${describeAttachment(net, deviceId, ports[0].id)}` : '束ねられていない';
+  }
   const peer = net.cables.get(portKey(deviceId, portId));
   if (!peer) return 'ケーブル未接続';
   const { dev, port } = getPort(net, peer);
   if (!dev || !port) return '不明';
   if (dev.type !== 'switch') return `${dev.name} ${port.name}`;
-  if (port.routed) return `${dev.name} ${port.name} [routed port(no switchport)]`;
+  if (port.routed) return `${dev.name} ${port.name} [${port.channel ? `L3 の Port-channel${port.channel.group}` : 'routed port'}(no switchport)]`;
   if (port.mode === 'trunk') {
     return `${dev.name} ${port.name} [trunk 許可:${port.allowedVlans} native:${port.nativeVlan}]`;
   }
@@ -799,7 +852,10 @@ function diagnoseL2(net, from, to) {
     const a = net.assoc.get(fromDev.id);
     if (!a || !a.ok) return a ? a.message : `${from.label} がWi-Fiに接続されていません`;
   }
-  if (!(net.links.get(fromKey) || []).length && !isSviKey(net, fromKey)) {
+  for (const [k, e] of [[fromKey, from], [toKey, to]]) {
+    if (isPoKey(net, k) && !poPorts(net, k).length) return poDownText(net, k, e.label);
+  }
+  if (!(net.links.get(fromKey) || []).length && !isSviKey(net, fromKey) && !isPoKey(net, fromKey)) {
     return `${from.label} のポートにケーブルが接続されていません`;
   }
   if (!physicallyConnected(net, fromKey, toKey)) {
@@ -843,7 +899,7 @@ function poConfig(sw, group) {
   return (sw.portChannels || []).find((p) => p.id === group) || null;
 }
 
-// Port-channel の L2 設定(access/trunk・VLAN)。メンバーはこれと同じでないと束ねられない(suspended)
+// Port-channel の設定。L2 なら access/trunk・VLAN がメンバーと同じ、L3(routed)ならメンバーも no switchport でないと束ねられない(suspended)
 function newPortChannel(group, from) {
   return {
     id: group,
@@ -855,16 +911,21 @@ function newPortChannel(group, from) {
     description: '',
     shutdown: false,
     stp: { portfast: false, bpduguard: false, cost: null, priority: 128 },
+    ip: '',
+    mask: '',
+    ...(from && from.routed ? { routed: true } : {}),
   };
 }
 
 function l2Same(a, b) {
+  if (a.routed || b.routed) return Boolean(a.routed) === Boolean(b.routed);
   if (a.mode !== b.mode) return false;
   if (a.mode === 'trunk') return a.allowedVlans === b.allowedVlans && a.nativeVlan === b.nativeVlan;
   return a.accessVlan === b.accessVlan;
 }
 
 function l2Text(p) {
+  if (p.routed) return 'L3(no switchport)';
   return p.mode === 'trunk' ? `trunk(許可 ${p.allowedVlans}・native ${p.nativeVlan})` : `access VLAN ${p.accessVlan}`;
 }
 
@@ -1335,7 +1396,10 @@ function l3Interfaces(device) {
       if (v.shutdown || !isValidIp(v.ip) || !switchHasVlan(device, v.vlan)) return;
       list.push({ deviceId: device.id, portId: `vlan${v.vlan}`, tag: null, ip: v.ip, mask: v.mask, label: `${device.name} Vlan${v.vlan}`, ifName: `Vlan${v.vlan}` });
     });
-    device.ports.filter((p) => p.routed && !p.shutdown && isValidIp(p.ip)).forEach((p) => {
+    (device.portChannels || []).filter((po) => po.routed && !po.shutdown && isValidIp(po.ip)).forEach((po) => {
+      list.push({ deviceId: device.id, portId: `po${po.id}`, tag: null, ip: po.ip, mask: po.mask, label: `${device.name} Po${po.id}`, ifName: `Po${po.id}` });
+    });
+    device.ports.filter((p) => p.routed && !p.channel && !p.shutdown && isValidIp(p.ip)).forEach((p) => {
       list.push({ deviceId: device.id, portId: p.id, tag: null, ip: p.ip, mask: p.mask, label: `${device.name} ${p.name}`, ifName: p.name });
     });
     return list;
@@ -1476,7 +1540,7 @@ function hsrpState(net) {
 
 // 仮想 IP を、今 Active のルーターのインターフェースとして返す(返事に使う MAC は仮想 MAC)
 function hsrpVips(net) {
-  if (!net.devices.some((d) => canRoute(d) && (d.ports.some((p) => p.hsrp) || (d.subinterfaces || []).some((s) => s.hsrp) || (d.svis || []).some((v) => v.hsrp)))) return [];
+  if (!net.devices.some((d) => canRoute(d) && (d.ports.some((p) => p.hsrp) || (d.subinterfaces || []).some((s) => s.hsrp) || (d.svis || []).concat(d.portChannels || []).some((v) => v.hsrp)))) return [];
   return hsrpState(net).rows.filter((x) => x.state === 'Active').map((x) => ({
     ...x.i,
     ip: x.g.vip,
@@ -2813,9 +2877,9 @@ function findMirrorCaptures(devices, connections, portPath) {
   if (!portPath || portPath.length < 2) return [];
   portPath = expandTunnelPath(portPath);
   const captures = [];
-  // L3 スイッチの中の「SVI → SVI」は飛ばして、入ったポートと出たポートだけ見る
+  // L3 スイッチの中の「SVI → SVI」や Port-channel は飛ばして、入ったポートと出たポートだけ見る
   const own = (k) => deviceIdFromPortKey(portPath[k] || '');
-  portPath = portPath.filter((key, k) => !(/::vlan\d+$/.test(key) && own(k - 1) === own(k) && own(k + 1) === own(k)));
+  portPath = portPath.filter((key, k) => !(/::(vlan|po)\d+$/.test(key) && own(k - 1) === own(k) && own(k + 1) === own(k)));
 
   for (let i = 0; i < portPath.length - 1; i++) {
     const deviceIdA = deviceIdFromPortKey(portPath[i]);
@@ -3049,6 +3113,17 @@ function arpNeighbors(devices, connections, srcDeviceId) {
 
 // ---- ルーター/スイッチ(IOS CLI)用 ----
 
+// Port-channel の状態: 束ねているポートが1本でもあれば up
+function poStatus(devices, connections, sw, group) {
+  const po = poConfig(sw, group);
+  if (!po) return 'down';
+  if (po.shutdown) return 'admin';
+  // makeNet から呼ばれることもあるので、束ねる計算に要るものだけ作る
+  const net = { devices, deviceMap: new Map(devices.map((d) => [d.id, d])), cables: new Map() };
+  liveCables(net.deviceMap, connections).forEach(([a, b]) => net.cables.set(a, b).set(b, a));
+  return etherChannels(net).groups.get(sw.id).get(group).up ? 'up' : 'down';
+}
+
 // ポートの状態: 'admin'(shutdown) / 'up' / 'down'(ケーブルなし・相手がshutdown)
 function portStatus(devices, connections, deviceId, portId) {
   const dev = findDevice(devices, deviceId);
@@ -3058,6 +3133,7 @@ function portStatus(devices, connections, deviceId, portId) {
     const s = v ? sviStatus(devices, connections, dev, v) : 'down';
     return s === 'updown' ? 'down' : s;
   }
+  if (!port && dev && dev.type === 'switch' && /^po\d+$/.test(portId)) return poStatus(devices, connections, dev, Number(portId.slice(2)));
   if (!port) return 'down';
   if (port.shutdown) return 'admin';
   if (port.errdis) return 'err';

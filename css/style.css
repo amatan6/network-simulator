@@ -569,6 +569,7 @@ body[data-mode="delete"] .port-dot:hover {
 .switchport-table td:first-child { white-space: nowrap; width: 72px; }
 .switchport-table td:nth-child(2) { width: 78px; }
 #config-content .switchport-table .sp-allowed { margin-bottom: 2px; }
+.switchport-table .muted { color: #6b7280; font-size: 11px; }
 
 .vlan-members { color: #4b5563; word-break: break-all; }
 

@@ -715,7 +715,7 @@ function renderDevices() {
       if (device.type === 'switch') {
         if (port.routed) {
           dot.classList.add('routed-port');
-          vlanInfo = ' [routed port(no switchport)]';
+          vlanInfo = port.channel ? ` [L3 の Port-channel${port.channel.group} のメンバー(no switchport)]` : ' [routed port(no switchport)]';
         } else if (port.mode === 'trunk') {
           dot.classList.add('trunk-port');
           vlanInfo = ` [trunk 許可:${port.allowedVlans} native:${port.nativeVlan}]`;
@@ -856,7 +856,7 @@ function renderCables() {
     ring.setAttribute('class', 'ec-ring');
     svgEl.appendChild(ring);
     const po = (sw.portChannels || []).find((x) => x.id === b.group);
-    const label = (b.group === b.peerGroup ? `Po${b.group}` : `Po${b.group}/Po${b.peerGroup}`) + (po && po.mode === 'trunk' ? ' trunk' : '');
+    const label = (b.group === b.peerGroup ? `Po${b.group}` : `Po${b.group}/Po${b.peerGroup}`) + (po && po.routed ? ' L3' : po && po.mode === 'trunk' ? ' trunk' : '');
     cableText(cx, cy - r - 7, label, 'cable-tag ec-tag');
   });
 
@@ -1392,7 +1392,9 @@ function renderSwitchports(device) {
         <option value="trunk"${p.mode === 'trunk' && !p.routed ? ' selected' : ''}>trunk</option>
         ${device.layer3 ? `<option value="routed"${p.routed ? ' selected' : ''}>routed</option>` : ''}
       </select></td><td>`;
-    if (p.routed) {
+    if (p.routed && p.channel) {
+      html += `<span class="muted">Po${p.channel.group} のメンバー</span>`;
+    } else if (p.routed) {
       html += `<input class="rp-ip" value="${escapeHtml(p.ip || '')}" placeholder="IP 例:10.0.0.2" title="IPアドレス">
         <input class="rp-mask" value="${escapeHtml(p.mask || '')}" placeholder="マスク" title="サブネットマスク">`;
     } else if (p.mode === 'trunk') {
@@ -1403,8 +1405,18 @@ function renderSwitchports(device) {
     }
     html += '</td></tr>';
   });
+  if (device.layer3) {
+    device.portChannels.forEach((po, i) => {
+      const up = window.NetLogic.portStatus(state.devices, state.connections, device.id, `po${po.id}`) === 'up';
+      html += `<tr data-po="${po.id}"><td class="sp-name"><span class="lamp ${up ? 'up' : 'down'}"></span> Po${po.id}</td>
+        <td><select class="po-mode"><option value="l2"${po.routed ? '' : ' selected'}>L2</option><option value="routed"${po.routed ? ' selected' : ''}>routed</option></select></td>
+        <td>${po.routed
+    ? `${pathInput(device, `portChannels.${i}.ip`, 'IP 例:10.0.0.1', { ip: true })}${pathInput(device, `portChannels.${i}.mask`, 'マスク', { ip: true })}`
+    : `<span class="muted">${po.mode === 'trunk' ? 'trunk' : `access VLAN ${po.accessVlan}`}</span>`}</td></tr>`;
+    });
+  }
   html += '</tbody></table>';
-  html += `<p class="cfg-note">trunk欄: 上=許可VLAN(all / 10,20 / 10-30)、下=ネイティブVLAN${device.layer3 ? '。routed = no switchport(ルーターのポートと同じ。上=IPアドレス、下=マスク)' : ''}</p>`;
+  html += `<p class="cfg-note">trunk欄: 上=許可VLAN(all / 10,20 / 10-30)、下=ネイティブVLAN${device.layer3 ? '。routed = no switchport(ルーターのポートと同じ。上=IPアドレス、下=マスク)。ポートを束ねるのは CLI の channel-group(できた Po を routed にすると L3 EtherChannel)' : ''}</p>`;
   return html;
 }
 
@@ -1648,7 +1660,7 @@ function renderStpSummary(device) {
   html += `<p class="cfg-note">${mode}。ルートブリッジは priority が小さい(同じなら MAC が小さい)スイッチ。CLI の <code>show spanning-tree</code> で詳しく見られます。</p>`;
   ec.forEach((g) => {
     const flags = g.members.map((m) => `${m.name}(${m.flag})`).join(' ');
-    html += `<p class="cfg-note">Port-channel${g.group}: ${g.up ? `<span class="lamp up"></span>${escapeHtml(g.protocol)}で ${escapeHtml(g.peer)} と束ねている` : '<span class="lamp down"></span>束ねられていない'} / ${flags || 'メンバーなし'}</p>`;
+    html += `<p class="cfg-note">Port-channel${g.group}${g.po && g.po.routed ? '(L3)' : ''}: ${g.up ? `<span class="lamp up"></span>${escapeHtml(g.protocol)}で ${escapeHtml(g.peer)} と束ねている` : '<span class="lamp down"></span>束ねられていない'} / ${flags || 'メンバーなし'}</p>`;
     g.members.filter((m) => m.why && m.flag !== 'P').forEach((m) => { html += `<p class="cfg-note warn">⚠ ${escapeHtml(m.name)}: ${escapeHtml(m.why)}</p>`; });
   });
   return html;
@@ -1835,18 +1847,33 @@ function bindVlanEvents(device) {
     });
   });
 
+  configContentEl.querySelectorAll('.switchport-table tr[data-po]').forEach((tr) => {
+    const po = device.portChannels.find((p) => p.id === Number(tr.dataset.po));
+    if (!po) return;
+    tr.querySelector('.po-mode').addEventListener('change', (e) => {
+      const on = e.target.value === 'routed';
+      setPoRouted(device, po, on);
+      iosLog(device, `interface port-channel ${po.id}`, on ? 'no switchport' : 'switchport');
+      refresh();
+    });
+    tr.querySelectorAll('[data-path]').forEach((el) => el.addEventListener('change', () => {
+      if (window.NetLogic.isValidIp(po.ip) && window.NetLogic.isValidIp(po.mask)) iosLog(device, `interface port-channel ${po.id}`, `ip address ${po.ip} ${po.mask}`);
+    }));
+  });
+
   configContentEl.querySelectorAll('.switchport-table tr[data-port]').forEach((tr) => {
     const port = device.ports.find((p) => p.id === tr.dataset.port);
     if (!port) return;
     const ifCmd = `interface ${port.name}`;
 
     tr.querySelector('.sp-mode').addEventListener('change', (e) => {
-      if (e.target.value === 'routed') {
-        if (port.channel) {
-          log(`⚠ ${port.name} は EtherChannel のメンバーなので、routed にできません(先に no channel-group)`);
-          renderConfigPanel();
-          return;
-        }
+      const toL3 = e.target.value === 'routed';
+      if (toL3 !== Boolean(port.routed) && poKindConflict(device, port, toL3)) {
+        log(`⚠ ${port.name} は Port-channel${port.channel.group}(${toL3 ? 'L2' : 'L3'})のメンバーです。下の Po${port.channel.group} のモードで、束ごと切り替えます`);
+        renderConfigPanel();
+        return;
+      }
+      if (toL3) {
         setPortRouted(port, true);
         iosLog(device, ifCmd, 'no switchport');
         refresh();

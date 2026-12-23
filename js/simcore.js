@@ -25,7 +25,7 @@ function simPortName(net, key) {
   if (!dev) return '';
   if (port) return port.name;
   const m = portIdFromPortKey(key).match(/^vlan(\d+)$/);
-  return m ? `Vlan${m[1]}` : portIdFromPortKey(key);
+  return m ? `Vlan${m[1]}` : portIdFromPortKey(key).replace(/^po/, 'Po');
 }
 
 function simDev(net, key) {
@@ -103,6 +103,9 @@ function simFlood(net, startKey, startTag) {
   let layer = isSviKey(net, startKey)
     ? fanOut(simDev(net, startKey), Number(portIdFromPortKey(startKey).slice(4)), null)
     : (net.links.get(startKey) || []).map((to) => ({ from: startKey, to, tag: startTag }));
+  if (isPoKey(net, startKey)) { // L3 の Port-channel: 束ねたうちの1本だけ使う
+    layer = poPorts(net, startKey).slice(0, 1).map((p) => portKey(deviceIdFromPortKey(startKey), p.id)).map((from) => ({ from, to: net.cables.get(from), tag: startTag }));
+  }
   // WLC・AP 自身が送るときは、自分の先にいる Wi-Fi の端末にも流す
   if (isAirDevice(simDev(net, startKey))) layer.push(...airFlood(net, { to: startKey, tag: startTag }).next);
 
@@ -156,10 +159,10 @@ function simTxOf(net, path) {
   const list = [];
   for (let i = 0; i + 1 < path.length; i++) {
     if (deviceIdFromPortKey(path[i]) !== deviceIdFromPortKey(path[i + 1])) {
-      // l3: 着いたスイッチの中で IP として受け取るインターフェース(SVI / routed port)。L2 で通り抜けるだけなら null
-      const arrived = (getPort(net, path[i + 1]).port || {}).routed ? path[i + 1] : null;
+      // l3: 着いたスイッチの中で IP として受け取るインターフェース(SVI / routed port / L3 の Port-channel)。L2 で通り抜けるだけなら null
+      const arrived = (getPort(net, path[i + 1]).port || {}).routed ? receiverKey(net, path[i + 1]) : null;
       list.push({ from: path[i], to: path[i + 1], l3: arrived });
-    } else if (list.length && !list[list.length - 1].l3 && (isSviKey(net, path[i + 1])
+    } else if (list.length && !list[list.length - 1].l3 && (isSviKey(net, path[i + 1]) || isPoKey(net, path[i + 1])
       || (i + 2 === path.length && isAirDevice(simDev(net, path[i + 1]))))) list[list.length - 1].l3 = path[i + 1]; // WLC 自身宛てが、トンネルで着いたときも同じ
   }
   return list;
@@ -284,7 +287,7 @@ function simBuilder(net, opts) {
       layer.forEach((tx) => {
         const to = simDev(net, tx.to);
         let note;
-        const owner = !seg && (tx.state === 'end' || (tx.state === 'air' && !tx.outer)) && (v6 ? ifaces6(net, to) : simIfacesV(net, to)).find((i) => (v6 ? has6(i, parse6(nh)) : i.ip === nh) && portKey(to.id, i.portId) === tx.to);
+        const owner = !seg && (tx.state === 'end' || (tx.state === 'air' && !tx.outer)) && (v6 ? ifaces6(net, to) : simIfacesV(net, to)).find((i) => (v6 ? has6(i, parse6(nh)) : i.ip === nh) && portKey(to.id, i.portId) === receiverKey(net, tx.to));
         if (owner) {
           const chain = [];
           for (let t = tx; t; t = t.prev) chain.push(t);
@@ -424,7 +427,8 @@ function simBuilder(net, opts) {
         if (eg && eg.how) {
           if (!prev.sat) parts.push('自分宛ての MAC なので IP を見る');
           const svi = String(eg.outIf.portId).match(/^vlan(\d+)$/);
-          const via = svi ? `${eg.outIf.ifName} から VLAN ${svi[1]} の中へ。出口は ${simPortName(net, seg[0].from)}` : `${eg.outIf.ifName || simPortName(net, seg[0].from)} から出す`;
+          const via = isPoKey(net, portKey(dev.id, eg.outIf.portId)) ? `${eg.outIf.ifName} から出す。使うのは束ねたうちの1本、${simPortName(net, seg[0].from)}`
+            : svi ? `${eg.outIf.ifName} から VLAN ${svi[1]} の中へ。出口は ${simPortName(net, seg[0].from)}` : `${eg.outIf.ifName || simPortName(net, seg[0].from)} から出す`;
           parts.push(...pre, `宛先 ${pkt.dst} → ${eg.how}(${via})`, ...post);
           parts.push(prev.sat ? 'イーサネットの MAC アドレスを付ける' : 'MAC アドレスを次の区間用に付け替える');
         } else {
@@ -684,7 +688,7 @@ function simDhcp(net, b, o) {
       layer.forEach((tx) => {
         const to = simDev(net, tx.to);
         const svi = ok && isSviKey(net, recvKey); // L3 スイッチは、VLAN の中の SVI が受け取る
-        const hit = ok && (svi ? tx.state === 'relay' && to.id === recvDev.id && recvIf.portId === `vlan${tx.vlan}` : tx.to === recvKey && tx.tag === recvIf.tag && !tx.outer);
+        const hit = ok && (svi ? tx.state === 'relay' && to.id === recvDev.id && recvIf.portId === `vlan${tx.vlan}` : receiverKey(net, tx.to) === recvKey && tx.tag === recvIf.tag && !tx.outer);
         let note;
         if (tx.state === 'drop') note = `捨てる: ${tx.why}`;
         else if (tx.state === 'relay') note = `ブロードキャストなので、VLAN ${tx.vlan} のほかのポート全部に流す${hit ? `。${recvIf.ifName} も受け取る: ${hitNote}` : ''}`;

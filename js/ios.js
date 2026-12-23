@@ -60,6 +60,7 @@ function iosInConfig(st) {
 // ---- 名前・表記 ----
 
 function fullIfName(name) {
+  if (/^Po\d/.test(name)) return `Port-channel${name.slice(2)}`;
   for (const [, ab, full] of IF_TYPES) {
     if (name.startsWith(ab)) return full + name.slice(ab.length);
   }
@@ -180,6 +181,8 @@ function parseSviToken(text) {
 function iosL3Name(device, text) {
   const vlan = device.type === 'switch' ? parseSviToken(text) : null;
   if (vlan) return `Vlan${vlan}`;
+  const po = window.NetLogic.isL3Switch(device) ? parsePoToken(text) : null;
+  if (po && iosPo(device, po)) return `Po${po}`;
   const r = parseIfToken(device, text);
   if (!r || (r.sub != null && device.type !== 'router')) return null;
   return r.sub != null ? `${r.port.name}.${r.sub}` : r.port.name;
@@ -485,7 +488,11 @@ function iosPortKindGuard(node, routed) {
   if (node.run) {
     const { run } = node;
     node.run = (c) => {
-      const bad = iosCurPorts(c).find((p) => Boolean(p.routed) !== routed);
+      const po = c.st.mode === 'if' && c.st.po != null ? iosPo(c.device, c.st.po) : null;
+      const list = routed ? iosCurL3(c) : [po, ...iosCurPorts(c)].filter(Boolean);
+      const member = routed && list.find((p) => p.routed && p.channel);
+      if (member) return iosOut(c.device, `% ${fullIfName(member.name)} は Port-channel${member.channel.group} のメンバーです。IP などの設定は interface port-channel ${member.channel.group} に入れます`);
+      const bad = list.find((p) => Boolean(p.routed) !== routed);
       return bad ? iosPortKindError(c, bad, routed) : run(c);
     };
   }
@@ -507,13 +514,18 @@ async function iosPortKindError(c, port, needRouted) {
 async function ifSwitchport(c, on) {
   const { device } = c;
   if (c.st.po != null) {
-    await iosOut(device, '※ Port-channel を L3 のポートにする設定(L3 EtherChannel)は、このシミュレーターでは未対応です');
+    const po = iosPo(device, c.st.po);
+    if (!po || Boolean(po.routed) !== on) return;
+    const n = setPoRouted(device, po, !on);
+    iosApplied();
+    if (n) log(`💡 ${device.name}: メンバーのポート ${n} 本も${on ? ' switchport(L2)' : ' no switchport(L3)'}に合わせました。実機では、先に物理ポートを ${on ? 'switchport' : 'no switchport'} にしてから channel-group に入れるのが確実です`);
     return;
   }
   const ports = iosCurPorts(c);
-  const member = ports.find((p) => p.channel);
-  if (!on && member) {
-    await iosOut(device, `% ${fullIfName(member.name)} は EtherChannel のメンバーです。先に no channel-group で外します(L3 EtherChannel は未対応)`);
+  const member = ports.find((p) => poKindConflict(device, p, !on));
+  if (member) {
+    await iosOut(device, `% ${fullIfName(member.name)} は Port-channel${member.channel.group}(${on ? 'L3' : 'L2'})のメンバーです`);
+    log(`💡 束ごと切り替えるなら interface port-channel ${member.channel.group} で ${on ? 'switchport' : 'no switchport'}、このポートだけなら先に no channel-group で外します`);
     return;
   }
   const lines = [];
@@ -526,6 +538,19 @@ async function ifSwitchport(c, on) {
   });
   iosApplied();
   if (lines.length) await iosOut(device, '', ...lines);
+}
+
+// メンバーのポートを、Port-channel と違う種類(L2 / L3)にしようとしているか
+function poKindConflict(device, port, routed) {
+  const po = port.channel ? iosPo(device, port.channel.group) : null;
+  return Boolean(po) && Boolean(po.routed) !== routed;
+}
+
+// Port-channel とメンバー全部を L3 / L2 に切り替える。@returns 一緒に変わったメンバーの数
+function setPoRouted(device, po, routed) {
+  const members = device.ports.filter((p) => p.channel && p.channel.group === po.id && Boolean(p.routed) !== routed);
+  [po, ...members].forEach((p) => setPortRouted(p, routed));
+  return members.length;
 }
 
 // 切り替えると、反対側の設定(L3 なら IP・ACL など、L2 ならポートセキュリティ)は消える
@@ -691,7 +716,7 @@ function iosInterfaceTree(device, mode) {
       delete k.ipv6;
       delete k.no.k.ipv6;
       if (mode !== 'svi') {
-        [k.switchport, k['spanning-tree'], k['channel-group'], k.no.k.switchport, k.no.k['spanning-tree']].forEach((n) => iosPortKindGuard(n, false));
+        [k.switchport, k['spanning-tree'], k.no.k.switchport, k.no.k['spanning-tree']].forEach((n) => iosPortKindGuard(n, false));
         [k.ip, k.no.k.ip, k.standby, k.no.k.standby].forEach((n) => iosPortKindGuard(n, true));
         k.switchport.run = (c) => ifSwitchport(c, true);
         k.switchport.h = 'スイッチポートの設定(だけで打つと L2 のポートに戻す)';
@@ -1229,6 +1254,10 @@ async function showIpIntBrief(c) {
     }
   });
   if (device.type === 'switch') {
+    device.portChannels.forEach((po) => {
+      const ok = po.routed && N.isValidIp(po.ip);
+      lines.push(row(`Port-channel${po.id}`, ok ? po.ip : 'unassigned', ok ? 'manual' : 'unset', ...word(iosStatus(device, { id: `po${po.id}` }))));
+    });
     device.svis.forEach((v) => {
       const s = N.sviStatus(state.devices, state.connections, device, v);
       const [st, pr] = s === 'admin' ? ['administratively down', 'down'] : s === 'up' ? ['up', 'up'] : s === 'updown' ? ['up', 'down'] : ['down', 'down'];
@@ -1377,6 +1406,15 @@ async function showInterfaces(c) {
     await iosOut(device, ...lines);
     return;
   }
+  const poNo = device.type === 'switch' && c.rest.length ? parsePoToken(c.rest.join('')) : null;
+  if (poNo !== null) {
+    if (!iosPo(device, poNo)) {
+      await iosOut(device, `% Port-channel${poNo} はありません(channel-group か interface port-channel ${poNo} で作ります)`);
+      return;
+    }
+    await iosOut(device, ...iosPoLines(device, poNo));
+    return;
+  }
   if (c.rest.length) {
     const r = parseIfToken(device, c.rest.join(''));
     if (!r || (r.sub != null && device.type !== 'router')) {
@@ -1411,7 +1449,27 @@ async function showInterfaces(c) {
     else lines.push('  Encapsulation ARPA, loopback not set');
     if (!sub) lines.push(s === 'up' ? `  Full-duplex, ${device.type === 'router' ? '1000Mb/s' : '100Mb/s'}, media type is RJ45` : '  Auto-duplex, Auto-speed, media type is RJ45');
   });
+  if (!c.rest.length && device.type === 'switch') device.portChannels.forEach((po) => lines.push(...iosPoLines(device, po.id)));
   await iosOut(device, ...lines);
+}
+
+// show interfaces port-channel N。帯域(BW)は、束ねている本数の合計になる
+function iosPoLines(device, group) {
+  const N = window.NetLogic;
+  const po = iosPo(device, group);
+  const g = N.etherChannelInfo(state.devices, state.connections, device.id).find((x) => x.group === group);
+  const act = g.members.filter((m) => m.flag === 'P').map((m) => m.name);
+  const s = iosStatus(device, { id: `po${group}` });
+  const mac = ciscoMac(N.ifaceMac(device.id, `po${group}`));
+  const lines = [
+    `Port-channel${group} ${s === 'admin' ? 'is administratively down, line protocol is down (disabled)' : s === 'up' ? 'is up, line protocol is up (connected)' : 'is down, line protocol is down (notconnect)'}`,
+    `  Hardware is EtherChannel, address is ${mac} (bia ${mac})`,
+  ];
+  if (po.description) lines.push(`  Description: ${po.description}`);
+  if (po.routed && N.isValidIp(po.ip) && N.isValidIp(po.mask)) lines.push(`  Internet address is ${po.ip}/${N.maskLength(po.mask)}`);
+  lines.push(`  MTU 1500 bytes, BW ${100000 * Math.max(1, act.length)} Kbit/sec, DLY 100 usec,`, '  Encapsulation ARPA, loopback not set');
+  if (s === 'up') lines.push('  Full-duplex, 100Mb/s, link type is auto, media type is unknown', `  Members in this channel: ${act.join(' ')}`);
+  return lines;
 }
 
 async function showIfTrunk(c) {
@@ -1420,7 +1478,7 @@ async function showIfTrunk(c) {
   const ecs = N.etherChannelInfo(state.devices, state.connections, device.id);
   const bundled = new Set(ecs.flatMap((g) => g.members.filter((m) => m.flag === 'P').map((m) => m.id)));
   const trunks = device.ports.filter((p) => p.mode === 'trunk' && !p.routed && iosStatus(device, p) === 'up' && !bundled.has(p.id));
-  ecs.filter((g) => g.up && g.po && g.po.mode === 'trunk').forEach((g) => trunks.push({ ...g.po, name: `Po${g.group}`, stpId: `po${g.group}` }));
+  ecs.filter((g) => g.up && g.po && g.po.mode === 'trunk' && !g.po.routed).forEach((g) => trunks.push({ ...g.po, name: `Po${g.group}`, stpId: `po${g.group}` }));
   // STP でブロックしている VLAN は「forwarding state」の欄から外す
   const stp = N.stpInfo(state.devices, state.connections, device.id);
   const fwd = (p) => vlanSetText(new Set([...vlanSetOf(p.allowedVlans)].filter((v) => device.vlans.some((x) => x.id === v)
@@ -1453,7 +1511,7 @@ async function showIfStatus(c) {
     lines.push(`${p.name.padEnd(10)}${padEndW((p.description || '').slice(0, 18), 19)}${st.padEnd(13)}${vlan.padEnd(11)}${dup} 10/100BaseTX`);
   });
   window.NetLogic.etherChannelInfo(state.devices, state.connections, device.id).forEach((g) => {
-    const vlan = g.po && g.po.mode === 'trunk' ? 'trunk' : String(g.po ? g.po.accessVlan : 1);
+    const vlan = g.po && g.po.routed ? 'routed' : g.po && g.po.mode === 'trunk' ? 'trunk' : String(g.po ? g.po.accessVlan : 1);
     lines.push(`${`Po${g.group}`.padEnd(10)}${padEndW(((g.po && g.po.description) || '').slice(0, 18), 19)}${(g.up ? 'connected' : 'notconnect').padEnd(13)}${vlan.padEnd(11)}${g.up ? 'a-full  a-100' : '  auto   auto'}`);
   });
   await iosOut(device, ...lines);
@@ -1577,14 +1635,16 @@ function iosRunningConfig(device) {
     (device.portChannels || []).forEach((po) => {
       L.push(`interface Port-channel${po.id}`);
       if (po.description) L.push(` description ${po.description}`);
-      L.push(...iosSwitchportLines(po), ...iosStpPortLines(po));
+      if (po.routed) L.push(' no switchport', N.isValidIp(po.ip) && N.isValidIp(po.mask) ? ` ip address ${po.ip} ${po.mask}` : ' no ip address', ...iosIfAclNatLines(po));
+      else L.push(...iosSwitchportLines(po), ...iosStpPortLines(po));
       if (po.shutdown) L.push(' shutdown');
       L.push('!');
     });
     device.ports.forEach((p) => {
       L.push(`interface ${fullIfName(p.name)}`);
       if (p.description) L.push(` description ${p.description}`);
-      if (p.routed) L.push(' no switchport', N.isValidIp(p.ip) && N.isValidIp(p.mask) ? ` ip address ${p.ip} ${p.mask}` : ' no ip address', ...iosIfAclNatLines(p));
+      if (p.routed && p.channel) L.push(' no switchport', ' no ip address', ` channel-group ${p.channel.group} mode ${p.channel.mode}`);
+      else if (p.routed) L.push(' no switchport', N.isValidIp(p.ip) && N.isValidIp(p.mask) ? ` ip address ${p.ip} ${p.mask}` : ' no ip address', ...iosIfAclNatLines(p));
       else L.push(...iosSwitchportLines(p), ...iosPsecLines(p), ...iosStpPortLines(p));
       if (p.shutdown) L.push(' shutdown');
       L.push('!');
@@ -2058,7 +2118,7 @@ async function ifIpAddress(c) {
     );
     return;
   }
-  const port = iosCurPorts(c)[0];
+  const port = iosCurL3(c)[0];
   // 同じルーターの他のインターフェースとセグメントが重なっていないか
   const clash = iosIpClash(device, sub || port, ip, mask);
   if (clash) {
@@ -2078,8 +2138,7 @@ async function ifIpAddress(c) {
 }
 
 async function ifNoIpAddress(c) {
-  const sub = c.st.mode === 'subif' ? iosCurSub(c) : null;
-  const target = c.st.mode === 'svi' ? iosCurSvi(c) : sub || iosCurPorts(c)[0];
+  const target = iosCurL3(c)[0];
   target.ip = '';
   target.mask = '';
   iosApplied();
@@ -2604,10 +2663,11 @@ function iosAclTree(type) {
   };
 }
 
-// 今設定しているインターフェース(ポート / サブインターフェース)の設定データ
+// 今設定しているインターフェース(ポート / サブインターフェース / SVI / Port-channel)の、IP などの設定データ
 function iosCurL3(c) {
   if (c.st.mode === 'subif') return [iosCurSub(c)].filter(Boolean);
   if (c.st.mode === 'svi') return [iosCurSvi(c)].filter(Boolean);
+  if (c.st.mode === 'if' && c.st.po != null) return [iosPo(c.device, c.st.po)].filter(Boolean); // メンバーには入れない
   return iosCurPorts(c);
 }
 
@@ -2992,6 +3052,14 @@ async function ifChannelGroup(c) {
     return;
   }
   let po = iosPo(device, group);
+  // L2 のポートと L3 のポートは、同じ束に入れられない
+  const l3 = Boolean((po || ports[0]).routed);
+  const odd = ports.find((p) => Boolean(p.routed) !== l3);
+  if (odd) {
+    await iosOut(device, `Command rejected (Port-channel${group}, ${odd.name}): Either port is L2 and port-channel is L3, or vice-versa`);
+    log(`💡 ${device.name}: ${odd.name} は ${odd.routed ? 'L3(no switchport)' : 'L2(switchport)'}、Port-channel${group} は ${l3 ? 'L3' : 'L2'} なので混ぜられません。先に ${odd.name} を ${l3 ? 'no switchport' : 'switchport'} にそろえます`);
+    return;
+  }
   if (!po) {
     po = N.newPortChannel(group, ports[0]);
     device.portChannels.push(po);
@@ -3002,6 +3070,11 @@ async function ifChannelGroup(c) {
     // Port-channel の設定(access/trunk・VLAN)をメンバーにも合わせる
     Object.assign(p, { mode: po.mode, accessVlan: po.accessVlan, allowedVlans: po.allowedVlans, nativeVlan: po.nativeVlan });
     p.channel = { group, mode };
+    if (p.routed) {
+      if (N.isValidIp(p.ip)) log(`💡 ${device.name} ${p.name} の IP アドレス ${p.ip} は消えました。束ねたあとは interface port-channel ${group} に付けます`);
+      setPortRouted(p, false);
+      setPortRouted(p, true);
+    }
   });
   iosApplied();
   if (mode === 'passive' || mode === 'auto') log(`💡 ${mode} は自分からは誘わない待ちのモードです。相手が ${mode === 'passive' ? 'active' : 'desirable'} でないと束ねられません`);
@@ -3224,7 +3297,7 @@ async function showEtherchannel(c) {
     '------+-------------+-----------+----------------------------------------------',
   ];
   groups.forEach((g) => {
-    const po = `Po${g.group}(S${g.up ? 'U' : 'D'})`;
+    const po = `Po${g.group}(${g.po && g.po.routed ? 'R' : 'S'}${g.up ? 'U' : 'D'})`;
     const ports = g.members.map((m) => `${m.name}(${m.flag})`).join(' ');
     lines.push(`${String(g.group).padEnd(7)}${po.padEnd(18)}${g.protocol.padEnd(8)}${ports}`);
   });

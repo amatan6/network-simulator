@@ -1194,6 +1194,75 @@ const EXERCISES = [
     ],
   },
   {
+    id: 'l3-etherchannel',
+    kind: '設定',
+    level: 3,
+    title: 'L3 EtherChannel で L3 スイッチどうしを束ねる',
+    goal: [
+      'MSW1 と MSW2 は2本のケーブルでつながっている。SVI(Vlan10 = 192.168.10.1、Vlan20 = 192.168.20.1)と ip routing は設定済み',
+      'MSW1 の Fa0/7・Fa0/8 と MSW2 の Fa0/1・Fa0/2 を LACP で束ねて、<b>L3 の</b> Port-channel 1 にする',
+      'Port-channel 1 に IP を付ける: MSW1 = <code>10.0.0.1/30</code>、MSW2 = <code>10.0.0.2/30</code>',
+      'お互いの VLAN へのルートを作る(OSPF でも静的ルートでもよい)',
+      'PC1 から PC2 に ping が通り、ケーブルが1本切れても通信が続くようにする',
+    ],
+    build(b) {
+      b.l3Pair();
+    },
+    checks: [
+      { label: 'MSW1 の Port-channel 1 が L3 で、2本とも束ねている(RU / P)', test: (x) => x.po('MSW1', 1).routed === true && x.bundled('MSW1', 1, 2) },
+      { label: 'MSW2 の Port-channel 1 が L3 で、2本とも束ねている(RU / P)', test: (x) => x.po('MSW2', 1).routed === true && x.bundled('MSW2', 1, 2) },
+      { label: 'プロトコルが LACP', test: (x) => x.ec('MSW1', 1).protocol === 'LACP' && x.ec('MSW2', 1).protocol === 'LACP' },
+      { label: 'Port-channel 1 の IP が 10.0.0.1/30(MSW1)と 10.0.0.2/30(MSW2)', test: (x) => x.poIp('MSW1', 1, '10.0.0.1', '255.255.255.252') && x.poIp('MSW2', 1, '10.0.0.2', '255.255.255.252') },
+      { label: 'お互いの VLAN へのルートがある', test: (x) => x.hasRoute('MSW1', '192.168.20.12') && x.hasRoute('MSW2', '192.168.10.11') },
+      { label: 'PC1 → PC2 に ping が通る', test: (x) => x.ping('PC1', 'PC2') },
+      { label: 'MSW1 の Fa0/7 が切れても、PC1 → PC2 に ping が通る', test: (x) => x.pingIf((d) => { d('MSW1').ports.find((p) => p.name === 'Fa0/7').shutdown = true; }, 'PC1', 'PC2') },
+    ],
+    hints: [
+      '順番が大事: <code>interface range f0/7 - 8</code> → <code>no switchport</code>(先に L3 にする)→ <code>channel-group 1 mode active</code>。L3 のポートから作ると、Port-channel も L3 になります',
+      'IP アドレスは物理ポートではなく <code>interface port-channel 1</code> に付けます。<code>show etherchannel summary</code> で <code>Po1(RU)</code> なら L3 で使えている、<code>Po1(SU)</code> なら L2 のまま',
+      'OSPF なら両方で <code>router ospf 1</code> → <code>network 10.0.0.0 0.0.0.3 area 0</code> と、自分の VLAN の network。2本を1つの口として見るので、ネイバーは1つだけです',
+    ],
+    answer: [
+      { dev: 'MSW1', cli: ['enable', 'configure terminal', 'interface range f0/7 - 8', 'no switchport', 'channel-group 1 mode active', 'interface port-channel 1', 'ip address 10.0.0.1 255.255.255.252', 'router ospf 1', 'network 10.0.0.0 0.0.0.3 area 0', 'network 192.168.10.0 0.0.0.255 area 0', 'end'] },
+      { dev: 'MSW2', cli: ['enable', 'configure terminal', 'interface range f0/1 - 2', 'no switchport', 'channel-group 1 mode passive', 'interface port-channel 1', 'ip address 10.0.0.2 255.255.255.252', 'router ospf 1', 'network 10.0.0.0 0.0.0.3 area 0', 'network 192.168.20.0 0.0.0.255 area 0', 'end', 'show etherchannel summary', 'show ip ospf neighbor', 'show ip route'] },
+    ],
+  },
+  {
+    id: 'trouble-l3-etherchannel',
+    kind: '故障',
+    level: 3,
+    title: 'L3 EtherChannel の先に通信できない',
+    goal: [
+      'MSW1 の Fa0/7・Fa0/8 と MSW2 の Fa0/1・Fa0/2 を L3 の Port-channel 1 で束ねて、OSPF で経路を交換しているはずが、PC1 から PC2 に ping が通らない',
+      '束ねるはずの2本のうち1本も、うまく入っていない。原因を<b>3つ</b>見つけて直す',
+      'Port-channel 1 の IP は MSW1 = <code>10.0.0.1/30</code>、MSW2 = <code>10.0.0.2/30</code> にする約束。MSW1 の IP は正しい',
+      'ヒントになるコマンド: <code>show etherchannel summary</code>、<code>show ip ospf neighbor</code>、<code>show ip protocols</code>、<code>show running-config</code>',
+    ],
+    build(b) {
+      const { m1, m2 } = b.l3Pair();
+      b.poL3(m1, ['Fa0/7', 'Fa0/8'], 1, 'active', '10.0.0.1', '255.255.255.252');
+      b.poL3(m2, ['Fa0/1', 'Fa0/2'], 1, 'passive', '10.0.0.2', '255.255.255.0');
+      delete b.port(m2, 'Fa0/2').routed;
+      b.ospf(m1, { networks: [b.net('10.0.0.0', '0.0.0.3', '0'), b.net('192.168.10.0', '0.0.0.255', '0')], passive: ['Vlan10', 'Po1'] });
+      b.ospf(m2, { networks: [b.net('10.0.0.0', '0.0.0.3', '0'), b.net('192.168.20.0', '0.0.0.255', '0')], passive: ['Vlan20'] });
+    },
+    checks: [
+      { label: 'PC1 → PC2 に ping が通る', test: (x) => x.ping('PC1', 'PC2') },
+      { fault: true, label: 'MSW2 の Fa0/2 だけ L2(switchport)のままで、束に入れず suspended だった', test: (x) => x.bundled('MSW2', 1, 2) && x.po('MSW2', 1).routed === true },
+      { fault: true, label: 'MSW2 の Port-channel 1 のマスクが /24 だった(正しくは /30)', test: (x) => x.poIp('MSW2', 1, '10.0.0.2', '255.255.255.252') },
+      { fault: true, label: 'MSW1 の Port-channel 1 が passive-interface で、OSPF の Hello を送っていなかった', test: (x) => !x.dev('MSW1').ospf.passive.includes('Po1') && x.nbrs('MSW1') === 1 },
+    ],
+    hints: [
+      'まず両方で <code>show etherchannel summary</code>。(s) は suspended = Port-channel と設定が違う印。MSW2 の <code>show running-config</code> で、Fa0/1 と Fa0/2 の <code>no switchport</code> を見比べます',
+      '次に OSPF。<code>show ip ospf neighbor</code> が空なら、Hello が出ていないか、条件が合っていません。MSW1 の <code>show ip protocols</code> の Passive Interface に、あってはいけないものがあります',
+      'Hello が届いても、サブネットマスクが両端で違うとネイバーになりません。<code>show interfaces port-channel 1</code> の /長さ を見比べます',
+    ],
+    answer: [
+      { dev: 'MSW2', cli: ['enable', 'configure terminal', 'interface f0/2', 'no switchport', 'interface port-channel 1', 'ip address 10.0.0.2 255.255.255.252', 'end', 'show etherchannel summary'] },
+      { dev: 'MSW1', cli: ['enable', 'configure terminal', 'router ospf 1', 'no passive-interface port-channel 1', 'end', 'show ip ospf neighbor', 'show ip route'] },
+    ],
+  },
+  {
     id: 'wlan-basic',
     kind: '設定',
     level: 2,
@@ -1394,6 +1463,29 @@ function exBuilder(ids) {
       b.link(b.pc('PC1', 570, 490, '192.168.10.11', '255.255.255.0', '192.168.10.1'), 'NIC', sw, 'Fa0/1');
       b.link(b.pc('PC2', 830, 490, '192.168.20.12', '255.255.255.0', gw2), 'NIC', sw, 'Fa0/2');
       return { msw, sw };
+    },
+    // PC1(VLAN 10)─ MSW1 = 2本 = MSW2 ─ PC2(VLAN 20)。どちらも L3 スイッチで、SVI と ip routing は設定済み
+    l3Pair() {
+      const side = (n, x, vlan, pc, ip) => {
+        const m = b.l3sw(`MSW${n}`, x, n === 1 ? 110 : 270); // 斜めに置いて、2本のケーブルが重ならないようにする
+        b.vlan(m, vlan, n === 1 ? 'SALES' : 'ENG');
+        b.access(m, pc, vlan);
+        b.svi(m, vlan, `192.168.${vlan}.1`, '255.255.255.0');
+        m.ipRouting = true;
+        b.link(b.pc(`PC${n}`, n === 1 ? x - 10 : x + 70, n === 1 ? 330 : 460, ip, '255.255.255.0', `192.168.${vlan}.1`), 'NIC', m, pc);
+        return m;
+      };
+      const m1 = side(1, 560, 10, 'Fa0/1', '192.168.10.11');
+      const m2 = side(2, 780, 20, 'Fa0/8', '192.168.20.12');
+      b.link(m1, 'Fa0/7', m2, 'Fa0/1');
+      b.link(m1, 'Fa0/8', m2, 'Fa0/2');
+      return { m1, m2 };
+    },
+    // L3 の Port-channel(メンバーも no switchport)
+    poL3(sw, pnames, group, mode, ip, mask) {
+      pnames.forEach((n) => { port(sw, n).routed = true; });
+      b.channel(sw, pnames, group, mode);
+      Object.assign(sw.portChannels.find((p) => p.id === group), { ip, mask });
     },
     router: (name, x, y) => b.add('router', x, y, name),
     port,
@@ -1715,6 +1807,7 @@ function exContext(ids) {
     ec: (sw, group) => N.etherChannelInfo(...all(), dev(sw).id).find((g) => g.group === group) || { members: [], protocol: '-' },
     bundled: (sw, group, n) => x.ec(sw, group).up === true && x.ec(sw, group).members.filter((m) => m.flag === 'P').length >= n,
     po: (sw, group) => dev(sw).portChannels.find((p) => p.id === group) || {},
+    poIp: (sw, group, ip, mask) => x.po(sw, group).ip === ip && x.po(sw, group).mask === mask,
     // DHCP でもらえたか(net を渡すと、そのネットワークのアドレスか・min 以上かも見る)
     dhcpGot(name, network, mask, min) {
       const d = dev(name);
