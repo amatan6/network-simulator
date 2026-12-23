@@ -128,9 +128,9 @@ function hostUdp(devices, connections, src, ip, kind) {
 /**
  * @returns { arrived, back(返事も戻るか), dev(届いた機器), seen(相手から見た自分のアドレス), why, self, srcIp, path, backPath, goTrace, backTrace }
  */
-function udpProbe(devices, connections, fromId, ip, port, srcPort) {
+function udpProbe(devices, connections, fromId, ip, port, srcPort, proto = 'udp') {
   const src = findDevice(devices, fromId);
-  const kind = { proto: 'udp', port, srcPort };
+  const kind = { proto, port, srcPort };
   const { result: r, trace } = simRun(() => (isHost(src) ? hostUdp(devices, connections, src, ip, kind) : routerPing(devices, connections, fromId, ip, kind)));
   const cut = trace.findIndex((t) => t.start === 'reply');
   const start = trace.find((t) => t.start === 'forward');

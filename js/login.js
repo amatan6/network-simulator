@@ -78,6 +78,7 @@ function tcpListen(device, port, srcIp) {
     return { open: m.open, what: m.why ? `。${m.why}` : '' };
   }
   if (!isHost(device)) return { open: false, what: '' };
+  if (port === 21 && device.filed && device.filed.ftp) return { open: true, what: '(FTP サービス)' };
   const open = parsePortList(device.openPorts).has(port);
   return { open, what: open ? '' : '。待ち受けポートは機器の設定で変えられます' };
 }

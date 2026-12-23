@@ -1793,6 +1793,99 @@ const EXERCISES = [
     ],
   },
   {
+    id: 'config-backup',
+    kind: '設定',
+    level: 2,
+    title: '設定をサーバーにバックアップして、交換した機器に戻す(TFTP / FTP)',
+    goal: [
+      'ファイルサーバー SV(<code>10.0.0.10</code>)で、TFTP と FTP のサービスが動いている',
+      '<b>バックアップ(TFTP)</b>: R1 の今の設定を、TFTP で <code>r1-confg</code> という名前で SV に保存する',
+      '<b>バックアップ(FTP)</b>: SW1 の今の設定を、FTP で <code>sw1-confg</code> という名前で SV に保存する。FTP のユーザー名は <code>backup</code>、パスワードは <code>sample-pass1</code>',
+      '<b>復元</b>: SW2 は故障して新品に交換した(名前は <code>Switch</code>、設定は空)。前の SW2 の設定が SV に <code>sw2-confg</code> の名前である。SW2 に仮の IP(VLAN 1、<code>192.168.1.3/24</code>)とゲートウェイ(<code>192.168.1.1</code>)を付けて、TFTP で戻す',
+      '戻したら、SW2 の電源を切っても消えないように保存する。PC1 と PC2(どちらも VLAN 10)が通信できれば完成',
+    ],
+    build(b) {
+      const { sw, sw2, sv } = b.backupTopo();
+      [[sw, 'Fa0/7'], [sw2, 'Fa0/8']].forEach(([d, p]) => {
+        b.vlan(d, 10, 'SALES');
+        b.access(d, 'Fa0/1', 10);
+        b.trunk(d, p);
+      });
+      ['PC1', 'PC2'].forEach((n, i) => {
+        const pc = state.devices.find((d) => d.name === n);
+        Object.assign(pc.ports[0], { ip: `192.168.10.${i + 1}0` });
+        pc.gateway = '';
+      });
+      sw2.ios.enableSecret = 'sample-enable1';
+      b.port(sw2, 'Fa0/1').description = 'PC2';
+      sv.filed.list.push({ name: 'sw2-confg', lines: iosRunningConfig(sw2), from: 'SW2' });
+      sw2.ios.vlanDatGone = true;
+      factoryReset(sw2);
+    },
+    checks: [
+      { label: 'SV に r1-confg があり、R1 の設定が入っている', test: (x) => x.fileHas('SV', 'r1-confg', ['hostname R1', ' ip address 10.0.0.1 255.255.255.0']) },
+      { label: 'SV に sw1-confg があり、SW1 の設定が入っている', test: (x) => x.fileHas('SV', 'sw1-confg', ['hostname SW1', ' ip address 192.168.1.2 255.255.255.0']) },
+      { label: 'SW1 に FTP のユーザー名 backup とパスワードが設定されている', test: (x) => x.dev('SW1').ftpc.user === 'backup' && x.dev('SW1').ftpc.pass === 'sample-pass1' },
+      { label: 'SW2 が、前の設定に戻っている(名前・Fa0/1 の VLAN 10・Fa0/8 のトランク)', test: (x) => x.dev('SW2').name === 'SW2' && x.port('SW2', 'Fa0/1').accessVlan === 10 && x.port('SW2', 'Fa0/8').mode === 'trunk' },
+      { label: 'PC1 から PC2 へ ping が通る', test: (x) => x.ping('PC1', 'PC2') },
+      { label: 'SW2 の設定が保存してある(startup-config)', test: (x) => (x.dev('SW2').ios.startup || []).includes('hostname SW2') },
+    ],
+    hints: [
+      'R1 の特権モード(#)で <code>copy running-config tftp:</code>。サーバーの IP とファイル名を聞かれます。<code>[ ]</code> の中の値でよければ、Enter だけで進みます',
+      'FTP は、先に設定モードで <code>ip ftp username backup</code> と <code>ip ftp password sample-pass1</code>。それから <code>copy running-config ftp:</code>',
+      'SW2 は IP が無いので、まだ SV と話せません。<code>interface vlan 1</code> に IP を付けて <code>no shutdown</code>、<code>ip default-gateway 192.168.1.1</code>',
+      '戻すのは <code>copy tftp: running-config</code>。元のファイル名(<code>sw2-confg</code>)は、自分で打ちます',
+      '最後に <code>copy running-config startup-config</code>(または <code>write memory</code>)。戻した設定は、まだ「今動いている設定」にしか入っていません。戻した SW2 で enable のパスワードを聞かれたら <code>sample-enable1</code>',
+    ],
+    answer: [
+      { dev: 'R1', cli: ['enable', 'copy running-config tftp:', '10.0.0.10', 'r1-confg'] },
+      { dev: 'SW1', cli: ['enable', 'configure terminal', 'ip ftp username backup', 'ip ftp password sample-pass1', 'end', 'copy running-config ftp:', '10.0.0.10', 'sw1-confg'] },
+      { dev: 'SW2', cli: ['enable', 'configure terminal', 'interface vlan 1', 'ip address 192.168.1.3 255.255.255.0', 'no shutdown', 'exit', 'ip default-gateway 192.168.1.1', 'end', 'copy tftp: running-config', '10.0.0.10', 'sw2-confg', 'running-config', 'copy running-config startup-config', 'startup-config', 'show startup-config'] },
+    ],
+  },
+  {
+    id: 'trouble-restore',
+    kind: '故障',
+    level: 3,
+    title: '交換したルーターに設定を戻したのに、通信もバックアップもできない',
+    goal: [
+      'R1 を新しい機械に交換し、SV(<code>10.0.0.10</code>)にあった設定を <code>copy tftp: running-config</code> で戻した。ところが <b>PC1 から SV に届かない</b>。バックアップを取り直そうとしても、うまくいかない',
+      '直して、次の3つができるようにする。① PC1 から SV に ping が通る ② SW1 の設定を TFTP で <code>sw1-confg</code> として SV に保存 ③ R1 の設定を FTP で <code>r1-confg</code> として SV に保存(ユーザー名 <code>backup</code>、パスワード <code>sample-pass1</code>)',
+      '原因は <b>3つ</b>(全部 R1)。R1 の Gi0/0 の ACL 100 は付けたままにする。直した R1 は、電源を切っても消えないように保存する',
+      'ヒントになるコマンド: R1 で <code>show ip interface brief</code>、<code>show access-lists</code>、<code>show running-config | include ftp</code>',
+    ],
+    build(b) {
+      const { sw, sw2, r1 } = b.backupTopo();
+      state.connections = state.connections.filter((c) => c.fromDevice !== sw2.id && c.toDevice !== sw2.id);
+      state.devices = state.devices.filter((d) => d !== sw2 && d.name !== 'PC2');
+      b.acl(r1, '100', 'extended', ['permit icmp any any', 'permit tcp any any']);
+      b.port(r1, 'Gi0/0').aclIn = '100';
+      b.port(r1, 'Gi0/1').shutdown = true;
+      Object.assign(r1.ftpc, { user: 'backup', pass: 'Sample-pass1' });
+      sw.ios.startup = iosRunningConfig(sw);
+    },
+    checks: [
+      { label: 'PC1 から SV へ ping が通る', test: (x) => x.ping('PC1', 'SV') },
+      { label: 'SW1 の設定が、SV に sw1-confg として保存されている(TFTP)', test: (x) => x.fileHas('SV', 'sw1-confg', ['hostname SW1']) && x.fileAsk('SW1', 'tftp', '10.0.0.10').ok },
+      { label: 'R1 の設定が、SV に r1-confg として保存されている(FTP)', test: (x) => x.fileHas('SV', 'r1-confg', ['hostname R1']) && x.fileAsk('R1', 'ftp', '10.0.0.10').ok },
+      { label: 'R1 の Gi0/0 に ACL 100 が付いたまま', test: (x) => x.port('R1', 'Gi0/0').aclIn === '100' },
+      { label: 'R1 の直した設定が保存してある(startup-config)', test: (x) => { const s = x.dev('R1').ios.startup || []; return s.includes('ip ftp password sample-pass1') && !s.includes(' shutdown'); } },
+      { fault: true, label: 'R1 の Gi0/1 が shutdown のままだった(設定ファイルに no shutdown は書かれないので、重ねても up にならない)', test: (x) => !x.port('R1', 'Gi0/1').shutdown },
+      { fault: true, label: 'R1 の ACL 100 が、TFTP(UDP/69)を通していなかった', test: (x) => x.fileAsk('SW1', 'tftp', '10.0.0.10').ok },
+      { fault: true, label: 'R1 の FTP のパスワードが違っていた(Sample-pass1 → sample-pass1)', test: (x) => x.dev('R1').ftpc.pass === 'sample-pass1' },
+    ],
+    hints: [
+      '<code>show ip interface brief</code> の Status を見ます。<code>administratively down</code> は、だれかが shutdown したか、まだ no shutdown していないという意味です',
+      'PC1 から ping が通るようになっても、SW1 の TFTP は <code>Timed out</code>。R1 の Gi0/0 に入る所で、何が許可されている? TFTP は UDP の 69 番です。<code>access-list 100 permit udp any any eq tftp</code>',
+      'FTP の <code>Incorrect Login/Password</code> は、届いているけれど、名前かパスワードが違うという意味。1文字ずつ見くらべます',
+      '最後は R1 で <code>copy running-config startup-config</code>',
+    ],
+    answer: [
+      { dev: 'R1', cli: ['enable', 'show ip interface brief', 'configure terminal', 'interface g0/1', 'no shutdown', 'exit', 'access-list 100 permit udp any any eq tftp', 'ip ftp password sample-pass1', 'end', 'copy running-config ftp:', '10.0.0.10', 'r1-confg', 'copy running-config startup-config', 'startup-config'] },
+      { dev: 'SW1', cli: ['enable', 'copy running-config tftp:', '10.0.0.10', 'sw1-confg'] },
+    ],
+  },
+  {
     id: 'qos-voice',
     kind: '設定',
     level: 3,
@@ -2299,6 +2392,25 @@ function exBuilder(ids) {
       b.link(sv, 'NIC', r1, 'Gi0/1');
       return { sw, r1, sv };
     },
+    // PC1 ─ SW1 ─ R1 ─ SV(TFTP / FTP)、SW1 ═ SW2 ─ PC2
+    backupTopo() {
+      const r1 = b.router('R1', 540, 120);
+      const sw = b.sw('SW1', 540, 280);
+      const sw2 = b.sw('SW2', 800, 330);
+      const sv = b.server('SV', 790, 130, '10.0.0.10', '255.255.255.0', '10.0.0.1');
+      b.ip(r1, 'Gi0/0', '192.168.1.1', '255.255.255.0');
+      b.ip(r1, 'Gi0/1', '10.0.0.1', '255.255.255.0');
+      b.mgmt(sw, '192.168.1.2');
+      b.mgmt(sw2, '192.168.1.3');
+      [sw, sw2].forEach((d) => { d.ios.defaultGateway = '192.168.1.1'; });
+      b.link(r1, 'Gi0/1', sv, 'NIC');
+      b.link(sw, 'Fa0/8', r1, 'Gi0/0');
+      b.link(b.pc('PC1', 460, 430, '192.168.1.10', '255.255.255.0', '192.168.1.1'), 'NIC', sw, 'Fa0/1');
+      b.link(sw, 'Fa0/7', sw2, 'Fa0/8');
+      b.link(b.pc('PC2', 790, 460, '192.168.1.20', '255.255.255.0', '192.168.1.1'), 'NIC', sw2, 'Fa0/1');
+      Object.assign(sv.filed, { tftp: true, ftp: true, users: [{ name: 'backup', pass: 'sample-pass1' }] });
+      return { r1, sw, sw2, sv };
+    },
     // 東京(PC1・PC2)─ R1 ═10 Mbps═ R2 ─ 大阪(PC3)。PC1 は音声とビデオ、PC2 はファイルを流し続ける
     qosTopo() {
       const sw = b.sw('SW1', 540, 280);
@@ -2584,6 +2696,9 @@ function exContext(ids) {
       const l = dev(name).logging;
       return l.on && l.trap !== null && l.hosts.includes(ip) && N.syslogProbe(...all(), dev(name), ip).ok;
     },
+    // 設定のバックアップ: ファイルにこの行が全部あるか / 今つなげるか
+    fileHas: (name, file, lines) => { const f = N.fileOf(dev(name), file); return Boolean(f) && lines.every((l) => f.lines.includes(l)); },
+    fileAsk: (name, proto, ip) => N.fileAsk(...all(), dev(name), { proto, ip, op: 'put', name: 'x', ...dev(name).ftpc }),
     // QoS: その PC が流している通信の結果 / ポリシーの中のクラス
     flow: (name, kind) => N.qosRun(...all()).flows.find((f) => f.hostId === dev(name).id && f.row.kind === kind) || { ok: false },
     policyClass: (name, policy, cls) => (((dev(name).qos.policies.find((p) => p.name === policy) || {}).classes || []).find((c) => c.name === cls)) || {},

@@ -9,7 +9,7 @@
  */
 
 const IOS_QUICK = {
-  l3switch: ['enable', 'configure terminal', 'show ip interface brief', 'show ip route', 'show vlan brief', 'show interfaces trunk', 'show interfaces status', 'show ip ospf neighbor', 'show ip dhcp binding', 'show standby brief', 'show spanning-tree', 'show logging', 'show ntp status', 'show snmp', 'show running-config', 'end'],
+  l3switch: ['enable', 'configure terminal', 'show ip interface brief', 'show ip route', 'show vlan brief', 'show interfaces trunk', 'show interfaces status', 'show ip ospf neighbor', 'show ip dhcp binding', 'show standby brief', 'show spanning-tree', 'show logging', 'show ntp status', 'show snmp', 'show running-config', 'copy running-config startup-config', 'end'],
   router: ['enable', 'configure terminal', 'show ip interface brief', 'show ip route', 'show ip ospf neighbor', 'show access-lists', 'show ip nat translations', 'show ip dhcp binding', 'show standby brief', 'show ipv6 interface brief', 'show ipv6 route', 'show logging', 'show ntp status', 'show snmp', 'show running-config', 'end'],
   switch: ['enable', 'configure terminal', 'show vlan brief', 'show interfaces trunk', 'show spanning-tree', 'show etherchannel summary', 'show mac address-table', 'show ip dhcp snooping', 'show ip verify source', 'show ip arp inspection', 'show logging', 'show ntp status', 'show snmp', 'show running-config', 'end'],
 };
@@ -165,6 +165,9 @@ function fakeMd5Crypt(text) {
   return `$1$${out.slice(0, 4)}$${out.slice(4)}`;
 }
 
+// enable secret は、入れた文字か、設定ファイルから戻したハッシュ($1$…)で持つ
+const enableHash = (text) => (/^\$1\$/.test(text) ? text : fakeMd5Crypt(text));
+
 function iosPortById(device, id) {
   return device.ports.find((p) => p.id === id);
 }
@@ -212,6 +215,7 @@ function iosStatus(device, port) {
 
 // 設定を変えたら画面と保存に反映
 function iosApplied() {
+  if (quietApply) return;
   refreshDhcp();
   renderDevices();
   renderCables();
@@ -351,8 +355,8 @@ function iosExecTree(device, priv) {
       disable: { h: 'ユーザーEXECモード(>)に戻る', run: iosDisable },
       configure: { h: '設定モードに入る (configure terminal)', run: iosConfigure, k: { terminal: { h: 'このコンソールから設定する', run: iosConfigure } } },
       write: { h: '設定を保存する (write memory)', run: iosWrite, k: { memory: { h: 'startup-config に保存する', run: iosWrite } } },
-      copy: { h: '設定をコピーする', k: { 'running-config': { h: '今動いている設定', k: { 'startup-config': { h: '保存先(起動時の設定)', run: iosCopyRunStart } } } } },
     });
+    iosBackupExecKeys(k, device); // js/backup-ui.js
     if (device.type === 'switch') {
       k.test = {
         h: '動作を試す',
@@ -539,6 +543,7 @@ function iosConfigTree(device) {
   iosLoginConfigKeys(k, device); // js/login-ui.js
   iosSnmpConfigKeys(k); // js/snmp-ui.js
   iosQosConfigKeys(k, device); // js/qos-ui.js
+  iosBackupConfigKeys(k); // js/backup-ui.js
   return { k };
 }
 
@@ -1061,7 +1066,7 @@ async function runIosCommand(device, raw) {
   // enable のパスワード入力中(入力した文字は表示しない)
   if (st.pending === 'enable') {
     cs.lines.push({ text: 'Password: ', cls: 'c-prompt' });
-    if (raw.trim() === device.ios.enableSecret) {
+    if (fakeMd5Crypt(raw.trim()) === enableHash(device.ios.enableSecret)) {
       st.pending = null;
       st.mode = 'priv';
     } else if (++st.tries >= 3) {
@@ -1204,11 +1209,6 @@ async function iosWrite(c) {
   c.device.ios.startup = iosRunningConfig(c.device);
   autoSave();
   await printLines(c.device, [{ text: 'Building configuration...' }, { text: '[OK]', delay: 600 }]);
-}
-
-async function iosCopyRunStart(c) {
-  await iosOut(c.device, 'Destination filename [startup-config]? ');
-  await iosWrite(c);
 }
 
 function iosParseTarget(c) {
@@ -1700,11 +1700,12 @@ function iosRouteConfigLines(device) {
 function iosRunningConfig(device) {
   const N = window.NetLogic;
   const L = ['!', 'version 15.2', ...iosStampLines(device), '!', `hostname ${device.name}`, '!', ...iosTimelogHeadLines(device), ...iosLoginHeadLines(device)];
-  if (device.ios.enableSecret) L.push(`enable secret 5 ${fakeMd5Crypt(device.ios.enableSecret)}`, '!');
+  if (device.ios.enableSecret) L.push(`enable secret 5 ${enableHash(device.ios.enableSecret)}`, '!');
   if (!device.ios.domainLookup) L.push('no ip domain-lookup', '!');
   const l3 = N.isL3Switch(device);
   if (device.type === 'switch') L.push(...iosDot1xGlobalLines(device), ...iosSnoopGlobalLines(device), ...iosIpsgGlobalLines(device), ...iosDaiGlobalLines(device));
   if (l3 && device.ipRouting) L.push('ip routing', '!');
+  L.push(...iosBackupLines(device)); // js/backup-ui.js
   L.push(...iosQosGlobalLines(device)); // js/qos-ui.js
   if (device.type === 'router' || l3) L.push(...iosDhcpConfigLines(device));
   if (device.type === 'router' && device.v6.routing) L.push('ipv6 unicast-routing', '!');
@@ -1928,6 +1929,10 @@ async function cfgDomainLookup(c, on) {
 
 async function cfgEnableSecret(c) {
   let words = c.rest;
+  if (words[0] === '5' && words.length > 1 && !/^\$1\$/.test(words[1])) {
+    await iosOut(c.device, 'ERROR: The secret you entered is not a valid encrypted secret.', 'To enter an UNENCRYPTED secret, do not specify type 5 encryption.');
+    return;
+  }
   if (words.length > 1 && (words[0] === '0' || words[0] === '5')) words = words.slice(1);
   if (!words.length) {
     await iosOut(c.device, '% Incomplete command.');

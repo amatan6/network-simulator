@@ -161,6 +161,7 @@ function renderConsole(device) {
 }
 
 function paintConsole(device) {
+  if (quietApply) return;
   paintWindow(consoleWindow(device));
 }
 
@@ -357,6 +358,7 @@ function sleep(ms) {
 
 // 停止(Ctrl+C)されたら早めに抜ける sleep
 async function waitOrStop(cs, ms) {
+  if (quietApply) return false;
   const end = Date.now() + ms;
   while (Date.now() < end) {
     if (cs.stop) return true;

@@ -1301,3 +1301,13 @@ body[data-mode="delete"] .port-dot:hover {
 .tf-sim { margin-left: 4px; padding: 2px 8px; border: 1px solid #bfdbfe; border-radius: 5px; background: #eff6ff; color: #1d4ed8; font-size: 11px; cursor: pointer; }
 .qos-table { width: 100%; font-size: 12px; }
 .qos-table select { width: 100%; margin: 0; padding: 3px; font-size: 12px; }
+
+/* 設定のバックアップ・ファイルサーバー */
+.bk-btns { display: flex; flex-wrap: wrap; gap: 6px; margin: 6px 0; }
+.bk-row { display: flex; gap: 6px; }
+#config-content .bk-row select { width: 84px; flex: none; }
+#config-content .bk-row input { flex: 1; min-width: 0; width: auto; }
+.file-card { margin: 6px 0; border: 1px solid #d1d5db; border-radius: 6px; background: #f9fafb; font-size: 12px; }
+.file-card summary { display: flex; align-items: center; gap: 6px; padding: 6px 8px; cursor: pointer; }
+.file-card summary span { flex: 1; color: #6b7280; }
+.file-card pre { max-height: 260px; margin: 0; padding: 8px; overflow: auto; border-top: 1px solid #d1d5db; background: #111827; color: #e5e7eb; font-size: 11px; line-height: 1.5; }

@@ -190,7 +190,10 @@ function vlanColor(vlan) {
   return `hsl(${(vlan * 67) % 360}, 70%, 42%)`;
 }
 
+let quietApply = false; // 設定ファイルを読み込んでいる間(js/backup-ui.js)。ログ・描画・保存をしない
+
 function log(msg) {
+  if (quietApply) return;
   const line = document.createElement('div');
   line.className = 'log-line';
   const t = new Date().toLocaleTimeString('ja-JP', { hour12: false });
@@ -1143,6 +1146,7 @@ function renderConfigPanel() {
     html += renderTimelog(device); // js/timelog-ui.js
     html += renderSnmp(device); // js/snmp-ui.js
     html += renderQos(device); // js/qos-ui.js
+    html += renderBackup(device); // js/backup-ui.js
     html += renderLogin(device); // js/login-ui.js
     html += renderConsole(device);
   } else if (device.type === 'switch') {
@@ -1169,6 +1173,7 @@ function renderConfigPanel() {
     html += renderTimelog(device); // js/timelog-ui.js
     html += renderSnmp(device); // js/snmp-ui.js
     html += renderQos(device); // js/qos-ui.js
+    html += renderBackup(device); // js/backup-ui.js
     html += renderLogin(device); // js/login-ui.js
     html += renderStpSummary(device);
     html += renderEcBalance(device);
@@ -1334,6 +1339,7 @@ function renderHostConfig(device) {
   html += renderDot1xHost(device); // js/dot1x-ui.js
   html += renderTimelogServer(device); // js/timelog-ui.js
   html += renderSnmpServer(device); // js/snmp-ui.js
+  html += renderFileServer(device); // js/backup-ui.js
   html += renderTraffic(device); // js/qos-ui.js
   html += renderArpSpoof(device); // js/arp-ui.js
   html += renderConsole(device);
@@ -1976,6 +1982,7 @@ function bindVlanEvents(device) {
   bindTimelog(device, redraw); // js/timelog-ui.js
   bindSnmp(device, redraw); // js/snmp-ui.js
   bindQos(device, () => { redraw(); renderCables(); }); // js/qos-ui.js
+  bindBackup(device, redraw); // js/backup-ui.js
   bindLogin(device, redraw); // js/login-ui.js
 
   const refresh = () => {
@@ -2177,6 +2184,7 @@ function bindConfigEvents(device) {
     bindTimelogServer(device);
     bindSnmpServer(device); // js/snmp-ui.js
     bindTraffic(device); // js/qos-ui.js
+    bindFileServer(device); // js/backup-ui.js
     bindConsole(device);
   } else if (window.NetLogic.isAirDevice(device)) {
     bindAirEvents(device);
@@ -2189,6 +2197,7 @@ function bindConfigEvents(device) {
     bindTimelog(device, () => afterConfigChange(true)); // js/timelog-ui.js
     bindSnmp(device, () => afterConfigChange(true)); // js/snmp-ui.js
     bindQos(device, () => afterConfigChange(true)); // js/qos-ui.js
+    bindBackup(device, () => afterConfigChange(true)); // js/backup-ui.js
     bindLogin(device, () => afterConfigChange(true)); // js/login-ui.js
     configContentEl.querySelectorAll('.cfg-port-shut').forEach((cb) => {
       cb.addEventListener('change', () => {
@@ -2317,6 +2326,7 @@ function bindConfigEvents(device) {
 const STORAGE_KEY = 'netsim-topology-v1';
 
 function autoSave() {
+  if (quietApply) return;
   try {
     localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
   } catch (e) {
