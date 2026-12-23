@@ -7,11 +7,11 @@
  * イベント: {
  *   step          同じ番号のものは同時に動く(ブロードキャスト)
  *   from, to      { id, key }。drop(捨てた・止まった)のときは from = to
- *   type          ARP | ICMP | TCP | DNS | DHCP
+ *   type          ARP | ICMP | TCP | DNS | DHCP | NDP | ICMPv6
  *   info          一覧に出す短い説明
  *   note          受け取った機器が何をしたか
  *   frame         { src, dst, srcName, dstName, tag, medium }。衛星区間などは null
- *   ip            { src, dst, ttl, proto }
+ *   ip            { src, dst, ttl, proto, v6 }
  *   l4            [[項目, 値], ...]
  *   flow          同じ流れ(前のイベントと見比べるため)の名前
  *   drop          止まった理由があるとき true
@@ -154,7 +154,9 @@ function simBuilder(net, opts) {
     else simIfaces(d).forEach((i) => macOwner.set(simMac(d, i.portId), `${d.name} ${simPortName(net, portKey(d.id, i.portId))}`));
   });
   hsrpVips(net).forEach((v) => macOwner.set(v.mac, `${simDev(net, portKey(v.deviceId, v.portId)).name} の仮想 MAC(HSRP グループ ${v.hsrp})`));
-  const nameOf = (mac) => (mac === SIM_BCAST ? '全員(ブロードキャスト)' : macOwner.get(mac) || '');
+  net.devices.forEach((d) => ifaces6(net, d).forEach((i) => { if (!macOwner.has(i.mac)) macOwner.set(i.mac, isHost(d) ? d.name : `${d.name} ${simPortName(net, portKey(d.id, i.portId))}`); }));
+  const mcastNames = { '33:33:00:00:00:01': '全ノード(ff02::1)', '33:33:00:00:00:02': '全ルーター(ff02::2)' };
+  const nameOf = (mac) => (mac === SIM_BCAST ? '全員(ブロードキャスト)' : macOwner.get(mac) || mcastNames[mac] || (mac.startsWith('33:33:') ? '要請ノードマルチキャスト' : ''));
 
   const mkFrame = (src, dst, tag, key) => ({
     src,
@@ -212,12 +214,32 @@ function simBuilder(net, opts) {
 
   /**
    * ARP で next hop の MAC を調べる。seg があれば返事が来る経路、無ければ誰も答えない
+   * v6: IPv6 のときは { me: 送信元アドレス }。ARP の代わりに NDP(NS / NA)を使う
    */
-  const arp = (dev, outIf, nh, seg, dstMac) => {
-    if (!opts.arp || arpKnown.has(`${dev.id}|${nh}`)) return true;
+  const arpKey = (devId, ip, portId, v6) => `${devId}|${ip}${v6 ? `|${portId}` : ''}`;
+  const arpWords = (nh, v6, me, srcMac) => {
+    if (!v6) {
+      return {
+        type: 'ARP', dstMac: SIM_BCAST, ip: null, info: `${nh} の MAC を教えて(全員へ)`, reply: '', table: 'ARP テーブル',
+        l4: [['種類', 'ARP Request(1)'], ['送信元', `${me} / ${srcMac}`], ['探しているIP', nh], ['宛先MAC', '00:00:00:00:00:00(まだ分からない)']],
+        cast: '宛先が全員(ブロードキャスト)なので', kind: 'ARP Reply(2)',
+      };
+    }
+    const group = solicited6(parse6(nh));
+    return {
+      type: 'NDP', dstMac: mcastMac6(parse6(group)), ip: { src: me, dst: group, ttl: 255, proto: 'ICMPv6(58)', v6: true },
+      info: `NS: ${nh} の MAC を教えて`, reply: 'NA: ', table: '近隣キャッシュ',
+      l4: [['種類', '近隣要請 NS(ICMPv6 タイプ 135)'], ['送信元', `${me} / ${srcMac}`], ['宛先', `${group}(要請ノードマルチキャスト)`], ['探しているアドレス', nh]],
+      cast: '宛先がマルチキャストなので', kind: '近隣広告 NA(ICMPv6 タイプ 136)',
+    };
+  };
+  const arp = (dev, outIf, nh, seg, dstMac, v6) => {
+    if (!opts.arp || arpKnown.has(arpKey(dev.id, nh, outIf.portId, v6))) return true;
     const startKey = portKey(dev.id, outIf.portId);
     const srcMac = simMac(dev, outIf.portId);
-    const l4 = [['種類', 'ARP Request(1)'], ['送信元', `${outIf.realIp || outIf.ip} / ${srcMac}`], ['探しているIP', nh], ['宛先MAC', '00:00:00:00:00:00(まだ分からない)']];
+    const me = v6 ? v6.me : outIf.realIp || outIf.ip;
+    const w = arpWords(nh, v6, me, srcMac);
+    const backIp = v6 ? { src: nh, dst: me, ttl: 255, proto: 'ICMPv6(58)', v6: true } : null;
     const targetKey = seg ? seg[seg.length - 1].to : null;
     const targetDevId = targetKey ? deviceIdFromPortKey(targetKey) : null;
     let lost = null; // 本人には届いたのに、返事が途中のポートセキュリティで捨てられるとき
@@ -226,7 +248,7 @@ function simBuilder(net, opts) {
       layer.forEach((tx) => {
         const to = simDev(net, tx.to);
         let note;
-        const owner = !seg && tx.state === 'end' && simIfacesV(net, to).find((i) => i.ip === nh && portKey(to.id, i.portId) === tx.to);
+        const owner = !seg && tx.state === 'end' && (v6 ? ifaces6(net, to) : simIfacesV(net, to)).find((i) => (v6 ? has6(i, parse6(nh)) : i.ip === nh) && portKey(to.id, i.portId) === tx.to);
         if (owner) {
           const chain = [];
           for (let t = tx; t; t = t.prev) chain.push(t);
@@ -239,13 +261,14 @@ function simBuilder(net, opts) {
         }
         const hit = (to.id === targetDevId && tx.to === targetKey) || Boolean(owner && lost);
         if (tx.state === 'drop') note = `捨てる: ${tx.why}`;
-        else if (hit) note = `「${nh} は自分${simVip(net, nh) ? '(HSRP の Active)。仮想 MAC で答える' : ''}」。${outIf.realIp || outIf.ip} の MAC も覚えて、返事をする`;
-        else if (tx.state === 'relay') note = `宛先が全員(ブロードキャスト)なので、VLAN ${tx.vlan} のほかのポート全部に流す`;
+        else if (hit) note = `「${nh} は自分${simVip(net, nh) ? '(HSRP の Active)。仮想 MAC で答える' : ''}」。${me} の MAC も覚えて、返事をする`;
+        else if (tx.state === 'relay') note = `${w.cast}、VLAN ${tx.vlan} のほかのポート全部に流す`;
+        else if (v6) note = '自分が聞いているマルチキャストではないので、NIC の段階で捨てる(ARP と違って、関係ない機器の CPU を使わない)';
         else note = simHsrpPeer(net, to, nh) ? `${nh} は HSRP の仮想 IP。自分は Active ではないので答えない` : `${nh} は自分ではないので捨てる`;
         add({
-          fromKey: tx.from, toKey: tx.to, type: 'ARP', flow: `arp-${dev.id}-${nh}`,
-          info: `${nh} の MAC を教えて(全員へ)`, note,
-          frame: mkFrame(srcMac, SIM_BCAST, tx.tag, tx.from), ip: null, l4,
+          fromKey: tx.from, toKey: tx.to, type: w.type, flow: `arp-${dev.id}-${nh}`,
+          info: w.info, note,
+          frame: mkFrame(srcMac, w.dstMac, tx.tag, tx.from), ip: w.ip, l4: w.l4,
           discard: tx.state === 'drop' || (tx.state === 'end' && !hit),
         });
       });
@@ -255,10 +278,10 @@ function simBuilder(net, opts) {
         nextStep();
         const last = i === all.length - 1;
         add({
-          fromKey: tx.to, toKey: tx.from, type: 'ARP', flow: `arpr-${dev.id}-${nh}`, info: `${nh} は ${lost.mac}`,
+          fromKey: tx.to, toKey: tx.from, type: w.type, flow: `arpr-${dev.id}-${nh}`, info: `${w.reply}${nh} は ${lost.mac}`,
           note: last ? `捨てる: ${simPsecWhy(getPort(net, tx.from).port)}` : `MAC アドレステーブルを見て ${simPortName(net, all[i + 1].to)} だけに出す`,
-          frame: mkFrame(lost.mac, srcMac, tx.tag, tx.to), ip: null, discard: last,
-          l4: [['種類', 'ARP Reply(2)'], ['送信元', `${nh} / ${lost.mac}`], ['宛先', `${outIf.realIp || outIf.ip} / ${srcMac}`]],
+          frame: mkFrame(lost.mac, srcMac, tx.tag, tx.to), ip: backIp, discard: last,
+          l4: [['種類', w.kind], ['送信元', `${nh} / ${lost.mac}`], ['宛先', `${me} / ${srcMac}`]],
         });
       });
     }
@@ -269,15 +292,15 @@ function simBuilder(net, opts) {
       nextStep();
       const last = i === back.length - 1;
       add({
-        fromKey: tx.to, toKey: tx.from, type: 'ARP', flow: `arpr-${dev.id}-${nh}`,
-        info: `${nh} は ${dstMac}`,
-        note: last ? `${nh} = ${dstMac} を ARP テーブルに覚える。これで本来のパケットを送れる` : `MAC アドレステーブルを見て ${simPortName(net, back[i + 1].to)} だけに出す`,
-        frame: mkFrame(dstMac, srcMac, tx.tag, tx.to), ip: null,
-        l4: [['種類', 'ARP Reply(2)'], ['送信元', `${nh} / ${dstMac}`], ['宛先', `${outIf.realIp || outIf.ip} / ${srcMac}`]],
+        fromKey: tx.to, toKey: tx.from, type: w.type, flow: `arpr-${dev.id}-${nh}`,
+        info: `${w.reply}${nh} は ${dstMac}`,
+        note: last ? `${nh} = ${dstMac} を${v6 ? '' : ' '}${w.table}に覚える。これで本来のパケットを送れる` : `MAC アドレステーブルを見て ${simPortName(net, back[i + 1].to)} だけに出す`,
+        frame: mkFrame(dstMac, srcMac, tx.tag, tx.to), ip: backIp,
+        l4: [['種類', w.kind], ['送信元', `${nh} / ${dstMac}`], ['宛先', `${me} / ${srcMac}`]],
       });
     });
-    arpKnown.add(`${dev.id}|${nh}`);
-    if (targetDevId) arpKnown.add(`${targetDevId}|${outIf.realIp || outIf.ip}`);
+    arpKnown.add(arpKey(dev.id, nh, outIf.portId, v6));
+    if (targetDevId) arpKnown.add(arpKey(targetDevId, me, portIdFromPortKey(targetKey), v6));
     return true;
   };
 
@@ -320,6 +343,9 @@ function simBuilder(net, opts) {
     let hopped = false; // 送信元の機器を出たか
     let i = 0;
     let lastKey = path[0];
+    // IPv6 は、使うインターフェースと次の宛先がすべて記録(trace)に入っている
+    const egress = ph.v6 ? (d) => outs.get(d.id) || null : egressOf;
+    const v6Of = (outIf) => (ph.v6 ? { me: has6(outIf, parse6(pkt.src)) ? pkt.src : outIf.ll } : null);
 
     // 中継する機器の動き。pre: ルートを探す前(宛先の NAT) / post: 探した後(TTL・送信元の NAT)
     const passL3 = (dev, eg) => {
@@ -327,7 +353,7 @@ function simBuilder(net, opts) {
       const post = [];
       if (hopped && dev.type !== 'satellite') {
         ttl -= 1;
-        if (dev.type !== 'internet') post.push(`TTL を1減らして ${ttl}`);
+        if (dev.type !== 'internet') post.push(`${ph.v6 ? 'Hop Limit' : 'TTL'} を1減らして ${ttl}`);
       }
       const before = { ...pkt };
       const rw = ph.rewrite && ph.rewrite[dev.id];
@@ -353,7 +379,7 @@ function simBuilder(net, opts) {
       const endDev = simDev(net, endKey);
 
       const space = dev.type === 'satellite' || dev.type === 'internet' || endDev.type === 'satellite' || endDev.type === 'internet';
-      const eg = space ? null : egressOf(dev, seg[0].from, endKey, pkt, outs);
+      const eg = space ? null : egress(dev, seg[0].from, endKey, pkt, outs);
       const { pre, post } = passL3(dev, eg);
       // 受け取ったルーターの動きを、直前のイベント(ルーターに着いたところ)に書き足す
       const prev = hopped && events.length ? events[events.length - 1] : null;
@@ -381,7 +407,7 @@ function simBuilder(net, opts) {
         srcMac = simMac(dev, outIf.portId);
         const vip = eg && simVip(net, eg.nh);
         dstMac = vip && vip.deviceId === endDev.id ? vip.mac : simMac(endDev, portIdFromPortKey(endKey));
-        if (eg) arp(dev, outIf, eg.nh, seg, dstMac);
+        if (eg) arp(dev, outIf, eg.nh, seg, dstMac, v6Of(outIf));
       }
 
       seg.forEach((tx, k) => {
@@ -395,7 +421,7 @@ function simBuilder(net, opts) {
           fromKey: tx.from, toKey: tx.to, type: ph.type, flow: ph.flow, info: typeof ph.info === 'function' ? ph.info(pkt) : ph.info, note,
           frame: srcMac ? mkFrame(srcMac, dstMac, tx.tag, tx.from) : null,
           link: srcMac ? '' : '衛星回線',
-          ip: { src: pkt.src, dst: pkt.dst, ttl, proto: ph.proto },
+          ip: { src: pkt.src, dst: pkt.dst, ttl, proto: ph.proto, v6: ph.v6 },
           l4: ph.l4 || [],
           sat: !srcMac,
         });
@@ -414,24 +440,24 @@ function simBuilder(net, opts) {
     if (!at) return false;
     let gaveArp = false;
     if (!ph.noArpFail && !['satellite', 'internet'].includes(at.type) && !(hopped && isHost(at))) {
-      const eg = outs.get(at.id) || (isHost(at) || at.type === 'switch' ? egressOf(at, null, null, pkt, outs) : null);
-      const usable = eg && eg.outIf && isValidIp(eg.nh) && sameSubnet(eg.outIf.ip, eg.outIf.mask, eg.nh)
+      const eg = outs.get(at.id) || (!ph.v6 && (isHost(at) || at.type === 'switch') ? egressOf(at, null, null, pkt, outs) : null);
+      const usable = ph.v6 ? Boolean(eg) : eg && eg.outIf && isValidIp(eg.nh) && sameSubnet(eg.outIf.ip, eg.outIf.mask, eg.nh)
         && !(isHost(at) && hostSetupProblem(net, at));
       const prev = hopped && events.length ? events[events.length - 1] : null;
       if (usable && eg.how && prev && prev.to.id === at.id) {
         prev.note = `自分宛ての MAC なので IP を見る。宛先 ${pkt.dst} → ${eg.how}(${eg.outIf.ifName || simPortName(net, portKey(at.id, eg.outIf.portId))} から出そうとする)`;
       }
-      if (usable && opts.arp && !arpKnown.has(`${at.id}|${eg.nh}`)) {
-        arp(at, eg.outIf, eg.nh, null, null);
+      if (usable && opts.arp && !arpKnown.has(arpKey(at.id, eg.nh, eg.outIf.portId, ph.v6))) {
+        arp(at, eg.outIf, eg.nh, null, null, v6Of(eg.outIf));
         gaveArp = eg.nh;
       }
     }
     nextStep();
     const k = lastKey && deviceIdFromPortKey(lastKey) === at.id ? lastKey : portKey(at.id, at.ports[0].id);
     add({
-      fromKey: k, toKey: k, type: ph.type, flow: ph.flow, info: gaveArp ? `ARP の返事が来ない(${gaveArp})` : 'ここで止まった',
+      fromKey: k, toKey: k, type: ph.type, flow: ph.flow, info: gaveArp ? `${ph.v6 ? 'NDP' : 'ARP'} の返事が来ない(${gaveArp})` : 'ここで止まった',
       note: gaveArp ? `${gaveArp} の MAC が分からないので送れない。${why}` : why,
-      frame: null, ip: { src: pkt.src, dst: pkt.dst, ttl, proto: ph.proto }, l4: ph.l4 || [], drop: true,
+      frame: null, ip: { src: pkt.src, dst: pkt.dst, ttl, proto: ph.proto, v6: ph.v6 }, l4: ph.l4 || [], drop: true,
     });
     return false;
   };
@@ -690,7 +716,7 @@ function simDhcp(net, b, o) {
 function simulatePackets(devices, connections, jobs, opts) {
   const net = makeNet(devices, connections);
   const b = simBuilder(net, { arp: true, ...opts });
-  const run = { icmp: simIcmp, tcp: simTcp, dns: simDns, dhcp: simDhcp };
+  const run = { icmp: simIcmp, tcp: simTcp, dns: simDns, dhcp: simDhcp, icmp6: simIcmp6, slaac: simSlaac };
   let last = { success: false, message: '' };
   for (const job of jobs) {
     last = run[job.type](net, b, job);

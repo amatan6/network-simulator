@@ -173,6 +173,7 @@ function normalizeDevice(device) {
     if (typeof device.openPorts !== 'string') device.openPorts = device.type === 'server' ? '80,443' : '';
     device.dhcpReleased = Boolean(device.dhcpReleased);
   }
+  normalizeV6(device); // js/ipv6.js
   if (device.type === 'ws3') {
     const d = defaultWs3();
     const w = device.ws3 || {};
@@ -585,6 +586,7 @@ function countPsecTraffic(devices, jobs) {
   const macs = new Set();
   jobs.forEach((j) => devices.filter(isHost).forEach((d) => {
     if (d.id === j.srcId || d.id === j.dstId || (j.dstIp && d.ports[0].ip === j.dstIp)) macs.add(d.mac);
+    else if (j.type === 'icmp6' && has6(v6HostInfo(...j.net, d.id).iface, parse6(j.dstIp))) macs.add(d.mac);
   }));
   devices.filter((d) => d.type === 'switch').forEach((sw) => sw.ports.forEach((p) => {
     if (!p.psec || !p.psec.enabled || p.psec.violation !== 'restrict') return;

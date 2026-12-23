@@ -393,6 +393,13 @@ function onDeviceClickForPing(deviceId) {
   if (pendingPingDevice && !isHostDevice(device)) {
     const src = getDevice(pendingPingDevice);
     const ip = pingTargetIp(src, device);
+    const ip6 = v6PingTarget(src, device);
+    if (ip6) {
+      pendingPingDevice = null;
+      render();
+      runPing6(src.id, ip6);
+      return;
+    }
     if (!ip) {
       log(`${device.name}: 宛先に選べるのはPC・サーバー・ルーター・WS3・インターネット・管理IPのあるスイッチです(IPアドレスが必要)`);
       return;
@@ -423,6 +430,11 @@ function onDeviceClickForPing(deviceId) {
 
 function runPing(srcId, dstId) {
   refreshDhcp();
+  const ip6 = v6PingTarget(getDevice(srcId), getDevice(dstId));
+  if (ip6) {
+    runPing6(srcId, ip6);
+    return;
+  }
   const result = window.NetLogic.pingCheck(state.devices, state.connections, srcId, dstId);
   // シミュレーションモードでは、最後まで見てから結果をログに出す
   if (simStart([{ type: 'icmp', srcId, dstId }], () => showPingResult(result))) return;
@@ -593,7 +605,8 @@ function deviceSubLabel(device) {
     const v = (device.svis || []).find((x) => !x.shutdown && window.NetLogic.isValidIp(x.ip));
     return v ? v.ip : '';
   }
-  return device.ports[0] ? device.ports[0].ip : '';
+  const ip = device.ports[0] ? device.ports[0].ip : '';
+  return ip || window.NetLogic.v6Main(state.devices, state.connections, device.id); // IPv4 が無ければ IPv6
 }
 
 function deviceBadge(device) {
@@ -649,7 +662,7 @@ function renderDevices() {
     el.innerHTML = `
       <div class="device-icon">${deviceIcon(device.type, device.type === 'router' ? 36 : 30)}</div>
       <div class="device-label">${escapeHtml(device.name)}</div>
-      ${sub ? `<div class="device-ip">${escapeHtml(sub)}</div>` : ''}
+      ${sub ? `<div class="device-ip${sub.includes('::') ? ' v6" title="' + escapeHtml(sub) : ''}">${escapeHtml(sub)}</div>` : ''}
       ${deviceBadge(device)}
     `;
 
@@ -944,6 +957,7 @@ function renderConfigPanel() {
     html += renderOspfSummary(device);
     html += renderAclNatSummary(device);
     html += renderHsrpSummary(device);
+    html += renderV6Router(device);
     html += renderDhcpSummary(device);
     html += renderConsole(device);
   } else if (device.type === 'switch') {
@@ -1020,6 +1034,8 @@ const PATH_CHECKS = {
   ssid: (v) => (!v ? 'SSIDを入力してください' : v.length > 32 ? 'SSIDは32文字以内で入力してください' : ''),
   wpa2pass: (v) => (v.length < 8 || v.length > 63 ? 'WPA2のパスワードは8〜63文字で入力してください' : ''),
   rtt: (v) => (v < 1 || v > 5000 ? 'RTTは 1〜5000 ms で入力してください' : ''),
+  v6: (v) => (v !== '' && !window.NetLogic.canon6(v) ? 'IPv6 アドレスの形式が正しくありません(例: 2001:db8:1::10。/64 は下の欄に書きます)' : ''),
+  v6len: (v) => (v < 1 || v > 128 || !Number.isInteger(v) ? 'プレフィックス長は 1〜128 で入力してください(ふつうは 64)' : ''),
   port: (v) => (v < 0 || v > 65535 || !Number.isInteger(v) ? 'ポート番号は 1〜65535 で入力してください' : ''),
 };
 
@@ -1103,6 +1119,7 @@ function renderHostConfig(device) {
     html += `<label>デフォルトゲートウェイ${pathInput(device, 'gateway', '192.168.1.1', { ip: true })}</label>`;
     html += `<label>DNSサーバー${pathInput(device, 'dns', '例: 192.168.0.1 (WS3) や 8.8.8.8', { ip: true })}</label>`;
   }
+  html += renderV6Host(device);
   html += `<p class="cfg-note">MACアドレス: ${escapeHtml(device.mac)}</p>`;
   html += `<label>待ち受けポート(TCP)${pathInput(device, 'openPorts', '例: 80,443 (空欄=なし)')}</label>`;
   html += '<p class="cfg-note">他の機器から Test-NetConnection -Port で確かめるときの、開いているポートです。</p>';

@@ -22,11 +22,13 @@ const QUICK_COMMANDS = [
 const HELP_LINES = [
   '使えるコマンド (大文字・小文字はどちらでもOK)',
   '',
-  '  ping <IP|名前> [-n 回数] [-t]           疎通確認。-t は止めるまで続ける(Ctrl+C か ■停止)',
+  '  ping <IP|名前> [-n 回数] [-t]           疎通確認(IPv6 も可)。-t は止めるまで続ける(Ctrl+C か ■停止)',
   '  tracert <IP|名前>                       経由するルーターを順に表示',
   '  nslookup <名前> [DNSサーバー]           名前解決',
   '  ipconfig [/all | /release | /renew]     IPアドレスの確認・DHCPの解放/再取得',
   '  arp -a                                  IPアドレスとMACアドレスの対応表',
+  '  ipconfig /renew6                        IPv6 アドレスの自動設定をやり直す(ルーターの RA をもらう)',
+  '  netsh interface ipv6 show neighbors     IPv6 の近隣キャッシュ(ARP テーブルにあたる)',
   '  route print                             PCのルーティングテーブル',
   '  netsh wlan show interfaces              Wi-Fiの接続状態(SSID・チャネル・認証)',
   '  netsh wlan show networks [mode=bssid]   見えているWi-Fiの一覧',
@@ -293,6 +295,7 @@ function pingLineDelay(text) {
   if (m) return Math.min(1500, Math.max(300, Number(m[1])));
   if (text.includes('時間 <1ms')) return 300;
   if (text.includes('タイムアウト') || text.includes('転送に失敗')) return 900;
+  if (text.includes('到達できません')) return 700;
   return 0;
 }
 
@@ -336,6 +339,10 @@ function adapterName(device) {
 
 // 通信した相手を覚えておく(arp -a に出すため)
 function markContact(device, ip) {
+  if (isV6Text(ip)) {
+    v6MarkContact(device, ip);
+    return;
+  }
   const cs = getConsole(device);
   const p = device.ports[0];
   if (window.NetLogic.sameSubnet(p.ip, p.mask, ip)) cs.seen.add(ip);
@@ -343,7 +350,13 @@ function markContact(device, ip) {
 }
 
 // 名前ならDNSで引く。{ ok, ip, label, message }
-function resolveTarget(device, target) {
+function resolveTarget(device, target, allowV6) {
+  if (isV6Text(target)) {
+    const ip = window.NetLogic.canon6(target.split('%')[0]);
+    if (allowV6) return { ok: true, ip, label: ip, byName: false, v6: true };
+    log('💡 このコマンドの IPv6 は、このシミュレーターでは未対応です(ping と tracert は使えます)');
+    return { ok: false, message: 'IPv6 は未対応です' };
+  }
   if (window.NetLogic.isValidIp(target)) return { ok: true, ip: target, label: target, byName: false };
   const r = window.NetLogic.nslookup(state.devices, state.connections, device.id, target);
   if (!r.success) {
@@ -382,9 +395,12 @@ function ipconfigLines(device, all) {
     lines.push(`   DHCP 有効 . . . . . . . . . . . . . .: ${device.ipMode === 'dhcp' ? 'はい' : 'いいえ'}`);
   }
   const auto = device.ipMode === 'dhcp' && !(device.dhcpInfo && device.dhcpInfo.ok) && !device.dhcpReleased;
+  const v6 = v6ConfigLines(device);
+  lines.push(...v6.addr);
   lines.push(`   ${auto ? '自動構成 IPv4 アドレス. . . . . . . .' : 'IPv4 アドレス . . . . . . . . . . . .'}: ${p.ip || ''}`);
   lines.push(`   サブネット マスク . . . . . . . . . .: ${p.mask || ''}`);
-  lines.push(`   デフォルト ゲートウェイ . . . . . . .: ${device.gateway || ''}`);
+  const gws = [...v6.gw, device.gateway].filter(Boolean);
+  lines.push(`   デフォルト ゲートウェイ . . . . . . .: ${gws[0] || ''}`, ...gws.slice(1).map((g) => `${' '.repeat(42)}${g}`));
   if (all) {
     if (device.ipMode === 'dhcp' && device.dhcpInfo && device.dhcpInfo.ok) {
       lines.push(`   DHCP サーバー . . . . . . . . . . . .: ${device.dhcpInfo.serverIp || device.gateway}`);
@@ -404,6 +420,10 @@ function refreshAfterDhcpChange() {
 async function cmdIpconfig(device, args) {
   const opt = (args[0] || '').toLowerCase();
   refreshDhcp();
+  if (opt === '/renew6') {
+    await cmdRenew6(device);
+    return;
+  }
   if (opt === '/release' || opt === '/renew') {
     if (device.ipMode !== 'dhcp') {
       await say(device, '', `アダプター ${adapterName(device)} で操作を実行中にエラーが発生しました: このアダプターでは DHCP が有効になっていません。`);
@@ -453,7 +473,7 @@ async function cmdPing(device, args) {
     return;
   }
   refreshDhcp();
-  const t = resolveTarget(device, target);
+  const t = resolveTarget(device, target, true);
   if (!t.ok) {
     await printLines(device, [{ text: `ping 要求ではホスト ${target} が見つかりませんでした。ホスト名を確認してもう一度実行してください。`, delay: 800 }]);
     return;
@@ -468,8 +488,8 @@ async function cmdPing(device, args) {
   for (let i = 0; forever || i < count; i++) {
     if (cs.stop) break;
     refreshDhcp();
-    const r = window.NetLogic.pingIp(state.devices, state.connections, device.id, t.ip, 1);
-    if (i === 0) simStart([...(t.byName ? [{ type: 'dns', srcId: device.id, name: target }] : []), { type: 'icmp', srcId: device.id, dstIp: t.ip }]);
+    const r = t.v6 ? window.NetLogic.ping6(state.devices, state.connections, device.id, t.ip) : window.NetLogic.pingIp(state.devices, state.connections, device.id, t.ip, 1);
+    if (i === 0) simStart([...(t.byName ? [{ type: 'dns', srcId: device.id, name: target }] : []), { type: t.v6 ? 'icmp6' : 'icmp', srcId: device.id, dstIp: t.ip }]);
     if (prevOk !== r.success) showPingResult(r); // 結果が変わったときだけログに出す
     else animatePing(r.devicePath, r.success);
     prevOk = r.success;
@@ -501,13 +521,13 @@ async function cmdTracert(device, args) {
     return;
   }
   refreshDhcp();
-  const t = resolveTarget(device, target);
+  const t = resolveTarget(device, target, true);
   if (!t.ok) {
     await printLines(device, [{ text: `ターゲット システム名 ${target} を解決できません。`, delay: 800 }]);
     return;
   }
   markContact(device, t.ip);
-  const tr = window.NetLogic.traceRoute(state.devices, state.connections, device.id, t.ip);
+  const tr = window.NetLogic[t.v6 ? 'traceRoute6' : 'traceRoute'](state.devices, state.connections, device.id, t.ip);
   await say(device, '', `${t.label} へのルートをトレースしています`, '経由するホップ数は最大 30 です:', '');
   if (tr.problem) {
     log(`❌ tracert: ${tr.message}`);
@@ -617,8 +637,9 @@ async function cmdRoute(device, args) {
   }
   lines.push(sep);
   if (!valid || !N.isValidIp(device.gateway)) {
-    lines.push('', '※ デフォルトゲートウェイが無いので、別のセグメントへは送れません(0.0.0.0 のルートがありません)');
+    lines.push('', '※ IPv4 のデフォルトゲートウェイが無いので、別のセグメントへは送れません(0.0.0.0 のルートがありません)');
   }
+  lines.push(...v6RouteLines(device));
   await say(device, ...lines);
 }
 
@@ -628,8 +649,12 @@ function wifiAuthLabel(ws3) {
 
 async function cmdNetsh(device, args) {
   const a = args.map((x) => x.toLowerCase());
+  if (['interface', 'int'].includes(a[0]) && a[1] === 'ipv6' && a[2] === 'show' && /^neighbo/.test(a[3] || '')) {
+    await cmdV6Neighbors(device);
+    return;
+  }
   if (a[0] !== 'wlan' || a[1] !== 'show' || !['interfaces', 'interface', 'networks', 'network'].includes(a[2])) {
-    await say(device, '使い方: netsh wlan show interfaces  /  netsh wlan show networks [mode=bssid]');
+    await say(device, '使い方: netsh wlan show interfaces  /  netsh wlan show networks [mode=bssid]  /  netsh interface ipv6 show neighbors');
     return;
   }
   const N = window.NetLogic;

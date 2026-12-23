@@ -984,6 +984,109 @@ const EXERCISES = [
     ],
   },
   {
+    id: 'ipv6-basic',
+    kind: '設定',
+    level: 2,
+    title: 'IPv6 の基本(アドレスと自動設定)',
+    goal: [
+      'R1 で IPv6 の転送を有効にする',
+      'R1 の Gi0/0 に <code>2001:db8:1::1/64</code>、Gi0/1 に <code>2001:db8:2::1/64</code> を付ける',
+      'R1 の Gi0/0 と Gi0/1 のリンクローカルアドレスを、どちらも <code>fe80::1</code> にする',
+      'PC1 は自動設定(SLAAC)のまま。R1 の設定ができると、アドレスとゲートウェイが自動で入る',
+      'SV は手動で、アドレス <code>2001:db8:2::10</code>、プレフィックス長 <code>64</code>、デフォルトゲートウェイ <code>fe80::1</code>',
+      'PC1 から SV に <code>ping 2001:db8:2::10</code> が通ることを確かめる',
+    ],
+    build(b) {
+      const sw = b.sw('SW1', 600, 300);
+      const r1 = b.router('R1', 780, 150);
+      b.link(r1, 'Gi0/0', sw, 'Fa0/8');
+      b.link(b.pc('PC1', 520, 460), 'NIC', sw, 'Fa0/1');
+      b.link(b.server('SV', 1000, 320, '', '', '', '80'), 'NIC', r1, 'Gi0/1');
+    },
+    checks: [
+      { label: 'R1 で IPv6 の転送が有効', test: (x) => x.dev('R1').v6.routing === true },
+      { label: 'R1 Gi0/0 が 2001:db8:1::1/64', test: (x) => x.v6Has('R1', 'Gi0/0', '2001:db8:1::1', 64) },
+      { label: 'R1 Gi0/1 が 2001:db8:2::1/64', test: (x) => x.v6Has('R1', 'Gi0/1', '2001:db8:2::1', 64) },
+      { label: 'Gi0/0・Gi0/1 のリンクローカルが fe80::1', test: (x) => x.v6If('R1', 'Gi0/0').ll === 'fe80::1' && x.v6If('R1', 'Gi0/1').ll === 'fe80::1' },
+      { label: 'PC1 が自動設定で 2001:db8:1::/64 のアドレスを持っている', test: (x) => x.dev('PC1').v6.mode === 'auto' && x.v6Info('PC1').iface.addrs.some((a) => a.ip.startsWith('2001:db8:1:')) },
+      { label: 'SV が 2001:db8:2::10/64、ゲートウェイ fe80::1', test: (x) => { const i = x.v6Info('SV'); return x.dev('SV').v6.mode === 'static' && i.iface.addrs.some((a) => a.ip === '2001:db8:2::10' && a.len === 64) && i.gateway === 'fe80::1'; } },
+      { label: 'PC1 → SV に IPv6 の ping が通る', test: (x) => x.ping6('PC1', '2001:db8:2::10') },
+    ],
+    hints: [
+      'IPv6 の転送は、最初は止まっています。グローバル設定で <code>ipv6 unicast-routing</code>。これが無いと、PC に配る RA(ルーター広告)も出ません',
+      '<code>interface g0/0</code> → <code>ipv6 address 2001:db8:1::1/64</code> → <code>ipv6 address fe80::1 link-local</code>。リンクローカルは、同じリンクの中だけのアドレスなので、別のインターフェースで同じ値を使えます',
+      'PC1 のコマンドプロンプトで <code>ipconfig</code> を打つと、自動で付いたアドレスを見られます。SV は設定パネルの「IPv6」を「手動で設定」にします',
+    ],
+    answer: [
+      { dev: 'R1', cli: ['enable', 'configure terminal', 'ipv6 unicast-routing', 'interface g0/0', 'ipv6 address 2001:db8:1::1/64', 'ipv6 address fe80::1 link-local', 'interface g0/1', 'ipv6 address 2001:db8:2::1/64', 'ipv6 address fe80::1 link-local', 'end', 'show ipv6 interface brief'] },
+      { dev: 'SV', gui: '設定パネルの IPv6 を「手動で設定」にして、2001:db8:2::10、64、ゲートウェイ fe80::1', apply: (d) => { d.v6 = { mode: 'static', ip: '2001:db8:2::10', len: 64, gateway: 'fe80::1' }; } },
+    ],
+  },
+  {
+    id: 'ipv6-static',
+    kind: '設定',
+    level: 2,
+    title: 'IPv6 の静的ルート',
+    goal: [
+      'R1・R2 の IPv6 アドレスと、<code>ipv6 unicast-routing</code> は設定済み。R1 と R2 の間は <code>2001:db8:12::/64</code>',
+      'R1 に、SV のネットワーク <code>2001:db8:2::/64</code> への静的ルートを書く。ネクストホップは R2 のグローバルアドレス <code>2001:db8:12::2</code>',
+      'R2 に、デフォルトルート <code>::/0</code> を書く。ネクストホップは R1 の<b>リンクローカルアドレス</b> <code>fe80::1</code>(出口は Gi0/1)',
+      'PC1 から SV(<code>2001:db8:2::10</code>)に ping が通ることを確かめる',
+    ],
+    build(b) {
+      const { r1, r2 } = b.v6Topo('fe80::2');
+      r1.v6.routing = true;
+      r2.v6.routing = true;
+    },
+    checks: [
+      { label: 'R1 に 2001:db8:2::/64 への静的ルート(→ 2001:db8:12::2)', test: (x) => (x.v6Route('R1', '2001:db8:2::', 64) || {}).nextHop === '2001:db8:12::2' },
+      { label: 'R2 に ::/0 のデフォルトルート(→ Gi0/1 の fe80::1)', test: (x) => { const e = x.v6Route('R2', '::', 0); return Boolean(e) && e.nextHop === 'fe80::1' && e.iface.ifName === 'Gi0/1'; } },
+      { label: 'PC1 → SV に IPv6 の ping が通る', test: (x) => x.ping6('PC1', '2001:db8:2::10') },
+    ],
+    hints: [
+      '書き方は IPv4 とほぼ同じで、マスクの代わりに /長さ を付けます: <code>ipv6 route 2001:db8:2::/64 2001:db8:12::2</code>',
+      'リンクローカルをネクストホップにするときは、出口のインターフェースも書きます: <code>ipv6 route ::/0 g0/1 fe80::1</code>。どのリンクにも fe80:: があるので、出口が無いと決められません',
+      '<code>show ipv6 route</code> で S の行が出ているか確認します',
+    ],
+    answer: [
+      { dev: 'R1', cli: ['enable', 'configure terminal', 'ipv6 route 2001:db8:2::/64 2001:db8:12::2', 'end', 'show ipv6 route'] },
+      { dev: 'R2', cli: ['enable', 'configure terminal', 'ipv6 route ::/0 g0/1 fe80::1', 'end', 'show ipv6 route'] },
+    ],
+  },
+  {
+    id: 'trouble-ipv6',
+    kind: '故障',
+    level: 3,
+    title: 'IPv6 で PC1 から SV に通信できない',
+    goal: [
+      'PC1 から SV(<code>2001:db8:2::10</code>)に ping が通らない。原因を<b>3つ</b>見つけて直す',
+      'アドレスの割り当て: PC1 側 <code>2001:db8:1::/64</code>、R1–R2 間 <code>2001:db8:12::/64</code>、SV 側 <code>2001:db8:2::/64</code>。インターフェースのアドレスは正しい',
+      'ヒントになるコマンド: <code>show ipv6 route</code>、<code>show ipv6 interface g0/0</code>、PC の <code>tracert</code>、<code>ipconfig</code>',
+    ],
+    build(b) {
+      const { r1, r2 } = b.v6Topo('2001:db8:2::254');
+      r1.v6.routing = true;
+      r1.v6.routes.push({ prefix: '2001:db8:2::', len: 64, nextHop: '2001:db8:21::2', ifName: '', dist: 1 });
+      r2.v6.routes.push({ prefix: '2001:db8:1::', len: 64, nextHop: '2001:db8:12::1', ifName: '', dist: 1 });
+    },
+    checks: [
+      { label: 'PC1 → SV に IPv6 の ping が通る', test: (x) => x.ping6('PC1', '2001:db8:2::10') },
+      { fault: true, label: 'R1 の静的ルートのネクストホップが間違い(2001:db8:21::2 → 2001:db8:12::2)', test: (x) => { const e = x.v6Route('R1', '2001:db8:2::', 64); return Boolean(e) && ['2001:db8:12::2', 'fe80::2'].includes(e.nextHop); } },
+      { fault: true, label: 'R2 に ipv6 unicast-routing が無く、転送していなかった', test: (x) => x.dev('R2').v6.routing === true },
+      { fault: true, label: 'SV のデフォルトゲートウェイが、存在しない 2001:db8:2::254 だった', test: (x) => ['2001:db8:2::1', 'fe80::2'].includes(x.v6Info('SV').gateway) },
+    ],
+    hints: [
+      'まず R1 で <code>show ipv6 route</code>。静的ルート(S)がテーブルに載っていなければ、ネクストホップのアドレスを見直します。間違ったルートは <code>no ipv6 route …</code> で消します',
+      '次に R2。アドレスもルートもあるのに通さないときは、<code>show running-config</code> の先頭のほうに <code>ipv6 unicast-routing</code> があるか見ます',
+      '最後に SV。行きは届いても、返事を出すゲートウェイが間違っていると戻れません。R2 の Gi0/0 のアドレス(<code>2001:db8:2::1</code> か <code>fe80::2</code>)にします',
+    ],
+    answer: [
+      { dev: 'R1', cli: ['enable', 'configure terminal', 'no ipv6 route 2001:db8:2::/64 2001:db8:21::2', 'ipv6 route 2001:db8:2::/64 2001:db8:12::2', 'end', 'show ipv6 route'] },
+      { dev: 'R2', cli: ['enable', 'configure terminal', 'ipv6 unicast-routing', 'end'] },
+      { dev: 'SV', gui: '設定パネルの IPv6 で、デフォルトゲートウェイを 2001:db8:2::1', apply: (d) => { d.v6.gateway = '2001:db8:2::1'; } },
+    ],
+  },
+  {
     id: 'ws3-firewall',
     kind: '業務',
     level: 2,
@@ -1217,6 +1320,32 @@ function exBuilder(ids) {
       const N = window.NetLogic;
       port(r, pname).hsrp = { version: 1, groups: [Object.assign(N.newHsrpGroup(group), { vip }, cfg)] };
     },
+    // ルーターのポートに IPv6 を付ける。addrs: ['2001:db8:1::1/64']、ll: リンクローカル
+    v6(r, pname, addrs, ll) {
+      port(r, pname).v6 = Object.assign(window.NetLogic.newV6If(), {
+        addrs: addrs.map((t) => ({ ip: t.split('/')[0], len: Number(t.split('/')[1]), eui: false })), linkLocal: ll || '',
+      });
+    },
+    v6Host(d, ip, gateway) {
+      d.v6 = { mode: 'static', ip, len: 64, gateway };
+    },
+    // PC1(自動設定)─ SW1 ─ R1 ─(2001:db8:12::/64)─ R2 ─ SV(2001:db8:2::10)。アドレスは設定済み
+    v6Topo(gw) {
+      const sw = b.sw('SW1', 540, 300);
+      const r1 = b.router('R1', 680, 150);
+      const r2 = b.router('R2', 960, 150);
+      b.link(r1, 'Gi0/0', sw, 'Fa0/8');
+      b.link(r1, 'Gi0/1', r2, 'Gi0/1');
+      b.v6(r1, 'Gi0/0', ['2001:db8:1::1/64'], 'fe80::1');
+      b.v6(r1, 'Gi0/1', ['2001:db8:12::1/64'], 'fe80::1');
+      b.v6(r2, 'Gi0/1', ['2001:db8:12::2/64'], 'fe80::2');
+      b.v6(r2, 'Gi0/0', ['2001:db8:2::1/64'], 'fe80::2');
+      b.link(b.pc('PC1', 460, 460), 'NIC', sw, 'Fa0/1');
+      const sv = b.server('SV', 1060, 330, '', '', '', '80');
+      b.v6Host(sv, '2001:db8:2::10', gw);
+      b.link(sv, 'NIC', r2, 'Gi0/0');
+      return { r1, r2 };
+    },
     ospf(r, cfg) {
       r.ospf = Object.assign({ pid: 1, routerId: '', networks: [], passive: [], defaultOriginate: false }, cfg);
     },
@@ -1287,6 +1416,11 @@ function exContext(ids) {
       N.updateHsrp(s.devices, s.connections);
       return N.pingCheck(s.devices, s.connections, dev(a).id, dev(c).id).success;
     },
+    ping6: (a, ip) => N.ping6(...all(), dev(a).id, ip).success,
+    v6If: (r, ifName) => N.v6Interfaces(...all(), dev(r).id).find((i) => i.ifName === ifName) || { ll: '', addrs: [] },
+    v6Has: (r, ifName, ip, len) => x.v6If(r, ifName).addrs.some((a) => a.ip === ip && a.len === len),
+    v6Info: (name) => N.v6HostInfo(...all(), dev(name).id),
+    v6Route: (r, prefix, len) => N.v6Routes(...all(), dev(r).id).list.find((e) => e.code === 'S' && N.fmt6(e.prefix) === prefix && e.len === len) || null,
     svi: (sw, vlan, ip, mask) => dev(sw).svis.some((v) => v.vlan === vlan && v.ip === ip && v.mask === mask && !v.shutdown),
     acl: (r, name) => N.findAcl(dev(r), name),
     aclPermits: (r, name, pkt) => Boolean(N.findAcl(dev(r), name)) && N.aclEvaluate(dev(r), name, pkt).permit,

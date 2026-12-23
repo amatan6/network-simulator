@@ -9,7 +9,7 @@
  */
 
 const IOS_QUICK = {
-  router: ['enable', 'configure terminal', 'show ip interface brief', 'show ip route', 'show ip ospf neighbor', 'show access-lists', 'show ip nat translations', 'show ip dhcp binding', 'show standby brief', 'show running-config', 'end'],
+  router: ['enable', 'configure terminal', 'show ip interface brief', 'show ip route', 'show ip ospf neighbor', 'show access-lists', 'show ip nat translations', 'show ip dhcp binding', 'show standby brief', 'show ipv6 interface brief', 'show ipv6 route', 'show running-config', 'end'],
   switch: ['enable', 'configure terminal', 'show vlan brief', 'show interfaces trunk', 'show spanning-tree', 'show etherchannel summary', 'show mac address-table', 'show running-config', 'end'],
 };
 
@@ -48,7 +48,7 @@ function iosState(device) {
 
 function iosPrompt(device) {
   const st = iosState(device);
-  if (st.pending) return 'Password: ';
+  if (st.pending) return st.pending.text || 'Password: ';
   return device.name + IOS_MODE_SUFFIX[st.mode];
 }
 
@@ -250,6 +250,7 @@ function iosShowTree(device, priv) {
     };
   } else {
     k.ip.k.route = { h: 'ルーティングテーブル', run: showIpRoute };
+    k.ipv6 = iosV6ShowKey();
     k.standby = { h: 'HSRP の状態', arg: '[インターフェース名]', run: showStandby, k: { brief: { h: '一覧', run: showStandbyBrief } } };
     k.ip.k.ospf = {
       h: 'OSPFの情報',
@@ -425,6 +426,8 @@ function iosConfigTree(device) {
         'excluded-address': { h: '除外をやめる', arg: '<開始IP> [終了IP]', run: cfgNoDhcpExcluded },
       },
     };
+    k.ipv6 = iosV6ConfigKey(false);
+    k.no.k.ipv6 = iosV6ConfigKey(true);
     k.service = { h: 'サービスの設定', k: { dhcp: { h: 'DHCP サーバー/リレーを動かす(既定でON)', run: (c) => cfgServiceDhcp(c, true) } } };
     k.no.k.service = { h: 'サービスを止める', k: { dhcp: { h: 'DHCP サーバー/リレーを止める', run: (c) => cfgServiceDhcp(c, false) } } };
     k.ip.k.nat = {
@@ -570,6 +573,8 @@ function iosInterfaceTree(device, mode) {
         'helper-address': { h: 'DHCP リレーをやめる', arg: '[IPアドレス]', run: ifNoHelper },
       },
     };
+    k.ipv6 = iosV6IfKey(false);
+    k.no.k.ipv6 = iosV6IfKey(true);
     k.standby = {
       h: 'HSRP(ゲートウェイの二重化)',
       arg: '<グループ番号> ip <仮想IP> | priority <0-255> | preempt | track <IF> [減らす値]',
@@ -850,6 +855,24 @@ async function runIosCommand(device, raw) {
     return;
   }
 
+  // コマンドの途中で聞かれたことへの答え(Output Interface: など)
+  if (st.pending && st.pending.run) {
+    const ask = st.pending;
+    st.pending = null;
+    cs.lines.push({ text: ask.text + raw.trim(), cls: 'c-prompt' });
+    cs.busy = true;
+    cs.stop = false;
+    try {
+      await ask.run(raw.trim());
+    } finally {
+      cs.busy = false;
+      cs.stop = false;
+      paintConsole(device);
+      focusConsole(device);
+    }
+    return;
+  }
+
   const line = raw.replace(/\s+$/, '');
   const prompt = iosPrompt(device);
   if (line.endsWith('?')) {
@@ -978,6 +1001,7 @@ async function iosNameError(c, target) {
 
 async function iosPing(c) {
   const { device, cs, st } = c;
+  if (await iosV6Reach(c, iosPing6)) return;
   const t = iosParseTarget(c);
   if (t.error === 'incomplete') {
     await iosOut(device, '% Incomplete command.  (例: ping 192.168.1.1)');
@@ -1026,6 +1050,7 @@ async function iosPing(c) {
 
 async function iosTraceroute(c) {
   const { device, cs } = c;
+  if (await iosV6Reach(c, iosTrace6)) return;
   const t = iosParseTarget(c);
   if (t.error === 'incomplete') {
     await iosOut(device, '% Incomplete command.  (例: traceroute 192.168.1.1)');
@@ -1382,6 +1407,7 @@ function iosRunningConfig(device) {
   if (device.ios.enableSecret) L.push(`enable secret 5 ${fakeMd5Crypt(device.ios.enableSecret)}`, '!');
   if (!device.ios.domainLookup) L.push('no ip domain-lookup', '!');
   if (device.type === 'router') L.push(...iosDhcpConfigLines(device));
+  if (device.type === 'router' && device.v6.routing) L.push('ipv6 unicast-routing', '!');
   if (device.type === 'router') {
     device.ports.forEach((p) => {
       L.push(`interface ${fullIfName(p.name)}`);
@@ -1389,14 +1415,14 @@ function iosRunningConfig(device) {
       L.push(N.isValidIp(p.ip) && N.isValidIp(p.mask) ? ` ip address ${p.ip} ${p.mask}` : ' no ip address');
       L.push(...iosIfAclNatLines(p));
       if (p.shutdown) L.push(' shutdown');
-      L.push(' duplex auto', ' speed auto', '!');
+      L.push(' duplex auto', ' speed auto', ...iosV6IfLines(p), '!');
       device.subinterfaces.filter((s) => s.parentPort === p.id)
         .sort((a, b) => N.subifNum(a) - N.subifNum(b))
         .forEach((s) => {
           L.push(`interface ${fullIfName(p.name)}.${N.subifNum(s)}`);
           if (Number.isInteger(s.vlan)) L.push(` encapsulation dot1Q ${s.vlan}`);
           L.push(N.isValidIp(s.ip) && N.isValidIp(s.mask) ? ` ip address ${s.ip} ${s.mask}` : ' no ip address');
-          L.push(...iosIfAclNatLines(s));
+          L.push(...iosIfAclNatLines(s), ...iosV6IfLines(s));
           L.push('!');
         });
     });
@@ -1414,6 +1440,7 @@ function iosRunningConfig(device) {
     L.push('ip classless');
     (device.staticRoutes || []).filter((r) => [r.network, r.mask, r.nextHop].every(N.isValidIp))
       .forEach((r) => L.push(`ip route ${r.network} ${r.mask} ${r.nextHop}`));
+    L.push(...iosV6RouteLines(device));
     L.push('!');
     L.push(...iosAclConfigLines(device));
   } else {

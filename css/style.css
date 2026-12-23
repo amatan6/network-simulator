@@ -246,6 +246,7 @@ body[data-mode="delete"] .cable-line:hover {
 .dev-svg { display: block; }
 .device-label { font-size: 11px; margin-top: 2px; font-weight: 600; }
 .device-ip { font-size: 10px; color: #4b5563; }
+.device-ip.v6 { font-size: 9px; max-width: 100%; padding: 0 2px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 .device-pc { border-color: var(--color-pc); }
 .device-server { border-color: var(--color-server); }

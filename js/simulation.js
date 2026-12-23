@@ -4,7 +4,7 @@
  * app.js / console.js / ios.js からは simStart(jobs) を呼ぶ(モードが OFF なら何もしない)
  */
 
-const SIM_COLORS = { ARP: '#0891b2', ICMP: '#7c3aed', TCP: '#2563eb', DNS: '#be185d', DHCP: '#15803d' };
+const SIM_COLORS = { ARP: '#0891b2', ICMP: '#7c3aed', TCP: '#2563eb', DNS: '#be185d', DHCP: '#15803d', NDP: '#0891b2', ICMPv6: '#7c3aed' };
 const SIM_SPEEDS = { slow: 1800, normal: 1000, fast: 450 };
 
 const sim = {
@@ -53,6 +53,8 @@ function simJobTitle(job) {
     tcp: () => `${from.name} → ${to} の TCP/${job.port} に接続`,
     dns: () => `${from.name} が ${job.name} を名前解決`,
     dhcp: () => `${from.name} が DHCP でアドレスを取得`,
+    icmp6: () => `${from.name} → ${to} に ping(IPv6)`,
+    slaac: () => `${from.name} が IPv6 アドレスを自動設定(SLAAC)`,
   }[job.type]();
 }
 
@@ -62,7 +64,7 @@ function simJobTitle(job) {
  */
 function simStart(jobs, onDone) {
   // ping などの通信のたびに呼ばれるので、restrict のポートの違反の数もここで増やす
-  if (window.NetLogic.countPsecTraffic(state.devices, jobs)) {
+  if (window.NetLogic.countPsecTraffic(state.devices, jobs.map((j) => ({ ...j, net: [state.devices, state.connections] })))) {
     const d = getDevice(selectedDeviceId);
     if (d && d.type === 'switch' && !document.getElementById('config-content').contains(document.activeElement)) renderConfigPanel();
   }
@@ -214,14 +216,15 @@ function simRenderDetail() {
   const mac = (m, n) => `${m}${n ? `  ${n}` : ''}`;
   const tag = (x) => (x.tag == null ? 'なし' : `VLAN ${x.tag}`);
   let html = '';
-  if (e.l4.length) html += sec(e.type === 'ARP' ? 'ARP の中身' : e.type === 'ICMP' ? 'ICMP' : 'トランスポート層から上(L4〜L7)', e.l4.map(([k, v]) => [k, v]));
+  if (e.l4.length) html += sec(e.type === 'ARP' ? 'ARP の中身' : e.type === 'NDP' ? 'NDP(ICMPv6)の中身' : e.type.startsWith('ICMP') ? e.type : 'トランスポート層から上(L4〜L7)', e.l4.map(([k, v]) => [k, v]));
   if (e.ip) {
     const pi = p && p.ip;
-    html += sec('ネットワーク層(L3): IP', [
-      ['送信元 IP', e.ip.src, pi ? pi.src : undefined],
-      ['宛先 IP', e.ip.dst, pi ? pi.dst : undefined],
-      ['TTL', e.ip.ttl, pi ? pi.ttl : undefined],
-      ['プロトコル', e.ip.proto],
+    const v = e.ip.v6 ? 'IPv6' : 'IP';
+    html += sec(`ネットワーク層(L3): ${v}`, [
+      [`送信元 ${v}`, e.ip.src, pi ? pi.src : undefined],
+      [`宛先 ${v}`, e.ip.dst, pi ? pi.dst : undefined],
+      [e.ip.v6 ? 'Hop Limit(TTL にあたる)' : 'TTL', e.ip.ttl, pi ? pi.ttl : undefined],
+      [e.ip.v6 ? 'Next Header' : 'プロトコル', e.ip.proto],
     ]);
   }
   if (f) {
