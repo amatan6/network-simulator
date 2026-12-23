@@ -546,12 +546,14 @@ function simBuilder(net, opts) {
     if (!at) return false;
     let gaveArp = false;
     // 転送しないスイッチ(L2、または ip routing が OFF の L3)に、よそ宛てのパケットが届いた: ARP はせずに捨てる
-    const noForward = !cut && hopped && at.type === 'switch' && !canRoute(at);
+    // 自分宛てのパケットは届いている(その先の、コミュニティ名やパスワードなどで断られた)
+    const mine = !cut && hopped && at.type === 'switch' && !ph.v6 && l3Interfaces(at).some((x) => x.ip === pkt.dst);
+    const noForward = !cut && !mine && hopped && at.type === 'switch' && !canRoute(at);
     if (noForward) {
       const prev = events[events.length - 1];
       if (prev && prev.to.id === at.id && prev.frame) prev.note = `自分宛ての MAC なので IP を見る。宛先 ${pkt.dst} は自分の IP ではないが、ルーティングをしないので転送できない`;
     }
-    if (!cut && !noForward && !ph.noArpFail && !['satellite', 'internet'].includes(at.type) && !(hopped && isHost(at))) {
+    if (!cut && !mine && !noForward && !ph.noArpFail && !['satellite', 'internet'].includes(at.type) && !(hopped && isHost(at))) {
       const eg = outs.get(at.id) || (!ph.v6 && (isHost(at) || (at.type === 'switch' && !canRoute(at))) ? egressOf(at, null, null, pkt, outs) : null);
       const usable = ph.v6 ? Boolean(eg) : eg && eg.outIf && isValidIp(eg.nh) && sameSubnet(eg.outIf.ip, eg.outIf.mask, eg.nh)
         && !(isHost(at) && hostSetupProblem(net, at));
@@ -863,11 +865,14 @@ function simDhcp(net, b, o) {
 function simulatePackets(devices, connections, jobs, opts) {
   const net = makeNet(devices, connections);
   const b = simBuilder(net, { arp: true, ...opts });
-  const run = { icmp: simIcmp, tcp: simTcp, dns: simDns, dhcp: simDhcp, icmp6: simIcmp6, slaac: simSlaac, dot1x: simDot1x, ntp: simNtp, syslog: simSyslog };
+  const run = { icmp: simIcmp, tcp: simTcp, dns: simDns, dhcp: simDhcp, icmp6: simIcmp6, slaac: simSlaac, dot1x: simDot1x, ntp: simNtp, syslog: simSyslog, snmp: simSnmp };
   let last = { success: false, message: '' };
+  let failed = null;
   for (const job of jobs) {
     last = run[job.type](net, b, job);
-    if (!last.success) break;
+    if (!last.success && !failed) failed = last;
+    if (!last.success && !job.keep) break; // keep: 続きに関係のない別々の通信なので、失敗しても次を見せる
   }
+  if (failed) last = failed;
   return { events: b.events, steps: b.events.length ? b.events[b.events.length - 1].step : 0, success: last.success, message: last.message };
 }

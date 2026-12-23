@@ -1124,6 +1124,7 @@ function renderConfigPanel() {
     html += renderV6Router(device);
     html += renderDhcpSummary(device);
     html += renderTimelog(device); // js/timelog-ui.js
+    html += renderSnmp(device); // js/snmp-ui.js
     html += renderLogin(device); // js/login-ui.js
     html += renderConsole(device);
   } else if (device.type === 'switch') {
@@ -1148,6 +1149,7 @@ function renderConfigPanel() {
     html += renderIpsg(device); // js/ipsg-ui.js
     html += renderDai(device); // js/arp-ui.js
     html += renderTimelog(device); // js/timelog-ui.js
+    html += renderSnmp(device); // js/snmp-ui.js
     html += renderLogin(device); // js/login-ui.js
     html += renderStpSummary(device);
     html += renderEcBalance(device);
@@ -1312,6 +1314,7 @@ function renderHostConfig(device) {
   html += '<p class="cfg-note">他の機器から Test-NetConnection -Port で確かめるときの、開いているポートです。</p>';
   html += renderDot1xHost(device); // js/dot1x-ui.js
   html += renderTimelogServer(device); // js/timelog-ui.js
+  html += renderSnmpServer(device); // js/snmp-ui.js
   html += renderArpSpoof(device); // js/arp-ui.js
   html += renderConsole(device);
   return html;
@@ -1951,6 +1954,7 @@ function bindVlanEvents(device) {
   bindIpsg(device, redraw);
   bindDai(device, redraw);
   bindTimelog(device, redraw); // js/timelog-ui.js
+  bindSnmp(device, redraw); // js/snmp-ui.js
   bindLogin(device, redraw); // js/login-ui.js
 
   const refresh = () => {
@@ -2150,6 +2154,7 @@ function bindConfigEvents(device) {
   if (device.type === 'pc' || device.type === 'server') {
     bindDot1xHost(device);
     bindTimelogServer(device);
+    bindSnmpServer(device); // js/snmp-ui.js
     bindConsole(device);
   } else if (window.NetLogic.isAirDevice(device)) {
     bindAirEvents(device);
@@ -2160,6 +2165,7 @@ function bindConfigEvents(device) {
   } else if (device.type === 'router') {
     bindConsole(device);
     bindTimelog(device, () => afterConfigChange(true)); // js/timelog-ui.js
+    bindSnmp(device, () => afterConfigChange(true)); // js/snmp-ui.js
     bindLogin(device, () => afterConfigChange(true)); // js/login-ui.js
     configContentEl.querySelectorAll('.cfg-port-shut').forEach((cb) => {
       cb.addEventListener('change', () => {

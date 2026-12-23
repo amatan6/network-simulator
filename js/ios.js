@@ -9,9 +9,9 @@
  */
 
 const IOS_QUICK = {
-  l3switch: ['enable', 'configure terminal', 'show ip interface brief', 'show ip route', 'show vlan brief', 'show interfaces trunk', 'show interfaces status', 'show ip ospf neighbor', 'show ip dhcp binding', 'show standby brief', 'show spanning-tree', 'show logging', 'show ntp status', 'show running-config', 'end'],
-  router: ['enable', 'configure terminal', 'show ip interface brief', 'show ip route', 'show ip ospf neighbor', 'show access-lists', 'show ip nat translations', 'show ip dhcp binding', 'show standby brief', 'show ipv6 interface brief', 'show ipv6 route', 'show logging', 'show ntp status', 'show running-config', 'end'],
-  switch: ['enable', 'configure terminal', 'show vlan brief', 'show interfaces trunk', 'show spanning-tree', 'show etherchannel summary', 'show mac address-table', 'show ip dhcp snooping', 'show ip verify source', 'show ip arp inspection', 'show logging', 'show ntp status', 'show running-config', 'end'],
+  l3switch: ['enable', 'configure terminal', 'show ip interface brief', 'show ip route', 'show vlan brief', 'show interfaces trunk', 'show interfaces status', 'show ip ospf neighbor', 'show ip dhcp binding', 'show standby brief', 'show spanning-tree', 'show logging', 'show ntp status', 'show snmp', 'show running-config', 'end'],
+  router: ['enable', 'configure terminal', 'show ip interface brief', 'show ip route', 'show ip ospf neighbor', 'show access-lists', 'show ip nat translations', 'show ip dhcp binding', 'show standby brief', 'show ipv6 interface brief', 'show ipv6 route', 'show logging', 'show ntp status', 'show snmp', 'show running-config', 'end'],
+  switch: ['enable', 'configure terminal', 'show vlan brief', 'show interfaces trunk', 'show spanning-tree', 'show etherchannel summary', 'show mac address-table', 'show ip dhcp snooping', 'show ip verify source', 'show ip arp inspection', 'show logging', 'show ntp status', 'show snmp', 'show running-config', 'end'],
 };
 
 const IOS_MODE_SUFFIX = {
@@ -325,6 +325,7 @@ function iosShowTree(device, priv) {
   if (sw) iosIpsgShowKeys(k); // js/ipsg-ui.js
   iosTimelogShowKeys(k); // js/timelog-ui.js
   iosLoginShowKeys(k, device, priv); // js/login-ui.js
+  iosSnmpShowKeys(k); // js/snmp-ui.js
   if (priv) {
     k['running-config'] = { h: '今動いている設定', run: showRunningConfig };
     k['startup-config'] = { h: '保存済みの設定(起動時に読み込む)', run: showStartupConfig };
@@ -532,6 +533,7 @@ function iosConfigTree(device) {
   }
   iosTimelogConfigKeys(k); // js/timelog-ui.js
   iosLoginConfigKeys(k, device); // js/login-ui.js
+  iosSnmpConfigKeys(k); // js/snmp-ui.js
   return { k };
 }
 
@@ -1101,6 +1103,7 @@ async function runIosCommand(device, raw) {
   paintConsole(device);
   const simBefore = sim.jobs;
   syslogSimJob = null;
+  snmpSimJob = null;
   const ospfBefore = iosOspfSnapshot(device);
   const ecBefore = device.type === 'switch' ? iosEcSnapshot() : null;
   try {
@@ -1755,6 +1758,7 @@ function iosRunningConfig(device) {
     if (m.sourcePorts.length || m.destinationPort) L.push('!');
     L.push(...iosRadiusLines(device));
   }
+  L.push(...iosSnmpLines(device)); // js/snmp-ui.js
   L.push(...iosTimelogTailLines(device)); // js/timelog-ui.js
   L.push(...iosLineLines(device), 'end'); // js/login-ui.js
   return L;
@@ -2633,7 +2637,7 @@ async function aclAddEntry(c, acl, action, words, offset, seq) {
   }
   if (acl.type === 'standard' && action !== 'remark' && !acl.placeHint) {
     acl.placeHint = true;
-    log('💡 標準ACLは送信元しか見ないので、宛先の近く(宛先側のルーターの出口)に付けるのが基本です。拡張ACLは送信元の近くに付けます');
+    log('💡 インターフェースに付けるなら: 標準ACLは送信元しか見ないので、宛先の近く(宛先側のルーターの出口)に付けるのが基本です。拡張ACLは送信元の近くに付けます');
   }
   return null;
 }

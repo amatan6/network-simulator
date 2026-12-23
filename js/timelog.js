@@ -108,11 +108,30 @@ function logStampText(device, seqNo) {
 
 // ---- UDP で相手に届くか(NTP・Syslog・RADIUS で共通)----
 
+// PC・サーバーから UDP を送って、返事をもらう(routerPing と同じ形で返す)
+function hostUdp(devices, connections, src, ip, kind) {
+  const net = makeNet(devices, connections);
+  const from = hostIface(src);
+  const problem = hostSetupProblem(net, src);
+  if (problem) return { success: false, message: problem, srcIp: from.ip };
+  if (from.ip === ip) return { success: true, self: true, srcIp: ip };
+  const target = resolveDestination(net, ip);
+  if (!target || !target.dev) return { success: false, message: `${ip} を持つ機器がこのトポロジー内にありません`, srcIp: from.ip };
+  const { forward, reply } = exchange(net, from, target.iface, target.dev, kind, () => oneWay(net, src, target.iface));
+  if (!forward.success) return { success: false, message: forward.message, srcIp: from.ip, portPath: forward.portPath };
+  return {
+    success: reply.success, message: reply.success ? '' : `${target.dev.name} までは届きましたが、応答が戻れません: ${reply.message}`,
+    srcIp: from.ip, portPath: forward.portPath, replyPortPath: reply.portPath,
+  };
+}
+
 /**
  * @returns { arrived, back(返事も戻るか), dev(届いた機器), seen(相手から見た自分のアドレス), why, self, srcIp, path, backPath, goTrace, backTrace }
  */
 function udpProbe(devices, connections, fromId, ip, port, srcPort) {
-  const { result: r, trace } = simRun(() => routerPing(devices, connections, fromId, ip, { proto: 'udp', port, srcPort }));
+  const src = findDevice(devices, fromId);
+  const kind = { proto: 'udp', port, srcPort };
+  const { result: r, trace } = simRun(() => (isHost(src) ? hostUdp(devices, connections, src, ip, kind) : routerPing(devices, connections, fromId, ip, kind)));
   const cut = trace.findIndex((t) => t.start === 'reply');
   const start = trace.find((t) => t.start === 'forward');
   return {

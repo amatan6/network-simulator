@@ -58,6 +58,7 @@ function iosMsg(device, ...lines) {
     paintWindow(getDevice(s.hostId) || device);
   });
   if (sent.length && cfg.hosts.length) syslogSend(device, sent);
+  snmpTrapMsgs(device, lines); // js/snmp-ui.js
 }
 
 function syslogSend(device, list) {
@@ -82,11 +83,12 @@ function syslogSend(device, list) {
   });
 }
 
-// コマンドが終わったとき: シミュレーションが ON で、ほかの流れを見せていなければ、送ったログの流れを見せる
+// コマンドが終わったとき: シミュレーションが ON で、ほかの流れを見せていなければ、送ったログ・トラップの流れを見せる
 function syslogSimAfter(device, jobsBefore) {
-  const job = syslogSimJob;
+  const jobs = [syslogSimJob, snmpSimJob].filter((j) => j && j.srcId === device.id).map((j) => ({ ...j, keep: true }));
   syslogSimJob = null;
-  if (job && job.srcId === device.id && sim.on && sim.jobs === jobsBefore) simStart([job]);
+  snmpSimJob = null; // js/snmp-ui.js
+  if (jobs.length && sim.on && sim.jobs === jobsBefore) simStart(jobs);
 }
 
 // ---- 構成が変わったとき(refreshDhcp から呼ばれる)----

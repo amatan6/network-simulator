@@ -37,6 +37,7 @@ const HELP_LINES = [
   '  Test-NetConnection <IP|名前> -Port <番号>   TCPのポートにつながるか(tnc でもOK)',
   '  ssh <ユーザー名>@<IP>                   ルーター/スイッチに SSH で入る(暗号化される。exit で戻る)',
   '  telnet <IP>                             ルーター/スイッチに telnet で入る(中身がそのまま流れる)',
+  '  snmpwalk -v 2c -c <コミュニティ名> <IP> [項目]   機器の状態を SNMP で聞く(1つだけなら snmpget、書き換えは snmpset)',
   '  getmac / hostname / ver / cls / exit',
 ];
 
@@ -123,14 +124,16 @@ function consoleLineClass(t) {
   if (/^%[A-Z0-9]+-\d-/.test(t)) return 'c-sys';
   if (/^%|^ *\^$|Success rate is 0 percent|^Bad mask|^Translating "/.test(t)) return 'c-err';
   if (/Success rate is [1-9]|^\[OK\]$/.test(t)) return 'c-ok';
-  if (/タイムアウト|失敗|エラー|見つかりません|見つけられません|認識されていません|解決できません|拒否|failed|: False|警告|切断されました|refused|timed out|denied|Host key verification|versions differ|接続されていません|Non-existent|使用していません/.test(t)) return 'c-err';
+  if (/タイムアウト|失敗|エラー|見つかりません|見つけられません|認識されていません|解決できません|拒否|failed|: False|警告|切断されました|refused|timed out|denied|Host key verification|versions differ|接続されていません|Non-existent|使用していません|^Timeout: |^Error in packet|No Such /.test(t)) return 'c-err';
   if (/からの応答|: True|トレースを完了|権限のない回答|接続されました|^名前:|^Address:/.test(t)) return 'c-ok';
   return '';
 }
 
 function quickHtml(device) {
   const list = isIosDevice(device) ? IOS_QUICK[device.layer3 ? 'l3switch' : device.type] : AIR_QUICK[device.type] || QUICK_COMMANDS;
-  return list.map((c) => `<button class="cmd-quick-btn" data-cmd="${escapeHtml(c)}">${escapeHtml(c)}</button>`).join('');
+  const { snmpd } = device;
+  const more = snmpd && snmpd.enabled && snmpd.targets.length ? [`snmpwalk -v 2c -c ${snmpd.community} ${snmpd.targets[0]} system`] : [];
+  return [...more, ...list].map((c) => `<button class="cmd-quick-btn" data-cmd="${escapeHtml(c)}">${escapeHtml(c)}</button>`).join('');
 }
 
 function consoleBodyHtml(device, docked) {
@@ -952,6 +955,11 @@ async function runCommand(device, raw) {
       case 'ssh':
       case 'telnet':
         await cmdRemote(device, cmd.toLowerCase(), args); // js/login-ui.js
+        break;
+      case 'snmpget':
+      case 'snmpwalk':
+      case 'snmpset':
+        await cmdSnmp(device, cmd.toLowerCase(), args); // js/snmp-ui.js
         break;
       case 'getmac':
         await cmdGetmac(device);

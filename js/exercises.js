@@ -1717,6 +1717,82 @@ const EXERCISES = [
     ],
   },
   {
+    id: 'snmp-monitor',
+    kind: '設定',
+    level: 2,
+    title: '監視サーバーから機器の状態を集める(SNMP)',
+    goal: [
+      '監視サーバー SV(<code>10.0.0.10</code>)から、R1(<code>192.168.1.1</code>)と SW1(<code>192.168.1.2</code>)の状態を SNMP で見られるようにする。IP アドレスと経路は設定済み',
+      '<b>聞かれたら答える</b>: コミュニティ名は <code>sample-ro</code>、読むだけ(RO)。答える相手は、標準 ACL <code>10</code> で SV だけにする(R1 も SW1 も)',
+      '<b>置き場所</b>: R1 は <code>Tokyo-3F</code>、SW1 は <code>Tokyo-2F</code> と書いておく',
+      '<b>機器から知らせる(トラップ)</b>: ポートが落ちた・上がったとき、R1 と SW1 から SV へ、バージョン 2c で知らせる',
+      '終わったら SV の画面で2台の状態を見て、SW1 の <code>Fa0/3</code> を <code>shutdown</code> して、トラップが届くのを見る',
+    ],
+    build(b) {
+      const { sv } = b.logTopo();
+      Object.assign(sv.snmpd, { enabled: true, community: 'sample-ro', targets: ['192.168.1.1', '192.168.1.2'] });
+    },
+    checks: [
+      { label: 'SV から、R1 と SW1 の状態を SNMP で聞ける(sample-ro)', test: (x) => x.snmp('SV', '192.168.1.1', 'sample-ro').ok && x.snmp('SV', '192.168.1.2', 'sample-ro').ok },
+      { label: 'sample-ro は読むだけ(RO)で、書き換えはできない', test: (x) => ['192.168.1.1', '192.168.1.2'].every((ip) => x.snmp('SV', ip, 'sample-ro').mode === 'ro') },
+      { label: 'PC1 からは、正しいコミュニティ名でも聞けない(ACL 10)', test: (x) => ['R1', 'SW1'].every((n) => x.dev(n).snmp.communities.length) && !x.snmp('PC1', '192.168.1.1', 'sample-ro').ok && !x.snmp('PC1', '192.168.1.2', 'sample-ro').ok },
+      { label: '置き場所(location)が R1 は Tokyo-3F、SW1 は Tokyo-2F', test: (x) => x.dev('R1').snmp.location === 'Tokyo-3F' && x.dev('SW1').snmp.location === 'Tokyo-2F' },
+      { label: 'ポートの up / down のトラップが、R1 と SW1 から SV に届く(バージョン 2c)', test: (x) => ['R1', 'SW1'].every((n) => x.trapTo(n, '10.0.0.10', ['linkdown', 'linkup'], '2c')) },
+    ],
+    hints: [
+      '先に ACL を作ります。<code>access-list 10 permit host 10.0.0.10</code>',
+      'グローバル設定モードで <code>snmp-server community sample-ro ro 10</code>。最後の <code>10</code> が、答えてよい相手の ACL です',
+      '置き場所は <code>snmp-server location &lt;文字&gt;</code>',
+      'トラップは2つ必要です。送り先の <code>snmp-server host 10.0.0.10 version 2c sample-ro</code> と、出すことを決める <code>snmp-server enable traps</code>',
+      '確かめるには、SV のコマンドで <code>snmpwalk -v 2c -c sample-ro 192.168.1.2 system</code>',
+    ],
+    answer: [
+      ...['R1', 'SW1'].map((dev) => ({ dev, cli: ['enable', 'configure terminal', 'access-list 10 permit host 10.0.0.10', 'snmp-server community sample-ro ro 10', `snmp-server location Tokyo-${dev === 'R1' ? 3 : 2}F`, 'snmp-server host 10.0.0.10 version 2c sample-ro', 'snmp-server enable traps snmp linkdown linkup', 'end', 'show snmp community'] })),
+      { dev: 'SV', cli: ['snmpwalk -v 2c -c sample-ro 192.168.1.2 system', 'snmpwalk -v 2c -c sample-ro 192.168.1.1 ifOperStatus'] },
+      { dev: 'SW1', cli: ['configure terminal', 'interface f0/3', 'shutdown', 'no shutdown', 'end', 'show snmp'] },
+    ],
+  },
+  {
+    id: 'trouble-snmp',
+    kind: '故障',
+    level: 3,
+    title: '監視サーバーから機器が見えず、障害の知らせも来ない',
+    goal: [
+      '監視サーバー SV(<code>10.0.0.10</code>)で R1(<code>192.168.1.1</code>)と SW1(<code>192.168.1.2</code>)を SNMP で監視したい。ping は通るのに、<b>2台とも「応答なし」</b>で、SW1 のポートを抜いても<b>トラップが来ない</b>',
+      '原因は <b>3つ</b>(R1 に1つ、SW1 に2つ)。コミュニティ名は <code>sample-ro</code>(読むだけ)。答える相手を ACL 10 で絞っているのは残す',
+      'ヒントになるコマンド: R1 と SW1 で <code>show snmp</code>、<code>show snmp community</code>、<code>show access-lists</code>、SV で <code>snmpget -v 2c -c sample-ro 192.168.1.1 sysName.0</code>',
+    ],
+    build(b) {
+      const { sw, r1, sv } = b.logTopo();
+      Object.assign(sv.snmpd, { enabled: true, community: 'sample-ro', targets: ['192.168.1.1', '192.168.1.2'] });
+      b.acl(r1, '10', 'standard', ['permit 192.168.1.0 0.0.0.255']);
+      b.acl(sw, '10', 'standard', ['permit host 10.0.0.10']);
+      const host = { ip: '10.0.0.10', version: '2c', community: 'sample-ro' };
+      Object.assign(r1.snmp, { communities: [{ name: 'sample-ro', mode: 'ro', acl: '10' }], location: 'Tokyo-3F', hosts: [{ ...host }], traps: ['linkdown', 'linkup'] });
+      Object.assign(sw.snmp, { communities: [{ name: 'Sample-ro', mode: 'ro', acl: '10' }], location: 'Tokyo-2F', hosts: [{ ...host }] });
+    },
+    checks: [
+      { label: 'SV から R1 と SW1 の状態を聞ける(sample-ro、読むだけ)', test: (x) => ['192.168.1.1', '192.168.1.2'].every((ip) => x.snmp('SV', ip, 'sample-ro').ok && x.snmp('SV', ip, 'sample-ro').mode === 'ro') },
+      { label: 'SW1 のポートの up / down のトラップが SV に届く', test: (x) => x.trapTo('SW1', '10.0.0.10', ['linkdown', 'linkup']) },
+      { label: '答える相手は ACL 10 で絞ったまま(R1 も SW1 も)', test: (x) => ['R1', 'SW1'].every((n) => x.dev(n).snmp.communities.every((c) => c.acl === '10') && x.dev(n).acls.some((a) => a.name === '10')) && !x.snmp('PC2', '192.168.1.2', 'sample-ro').ok },
+      { fault: true, label: 'R1 の ACL 10 が、SV(10.0.0.10)を許可していなかった', test: (x) => x.snmp('SV', '192.168.1.1', 'sample-ro').ok },
+      { fault: true, label: 'SW1 のコミュニティ名が違っていた(Sample-ro → sample-ro。大文字と小文字は別のもの)', test: (x) => x.dev('SW1').snmp.communities.some((c) => c.name === 'sample-ro') },
+      { fault: true, label: 'SW1 に snmp-server enable traps が無かった', test: (x) => ['linkdown', 'linkup'].every((k) => x.dev('SW1').snmp.traps.includes(k)) },
+    ],
+    hints: [
+      'SNMP は、コミュニティ名が違っても ACL で断られても、返事をしません。SV からはどちらも「Timeout」に見えるので、機器の側で調べます',
+      'R1 の <code>show snmp</code> の <code>Unknown community name</code> は 0 のまま。名前は合っています。では <code>show access-lists</code> の ACL 10 は、だれを許可している?',
+      'SW1 で SV から聞いてみると <code>Unknown community name</code> が増えます。<code>show snmp community</code> の名前を、1文字ずつ見くらべます',
+      'トラップは、送り先(<code>snmp-server host</code>)だけでは出ません。<code>show snmp</code> の <code>SNMP logging</code> が <code>disabled</code> なら、出す設定(<code>snmp-server enable traps</code>)がありません',
+    ],
+    answer: [
+      { dev: 'SV', cli: ['snmpget -v 2c -c sample-ro 192.168.1.1 sysName.0', 'snmpget -v 2c -c sample-ro 192.168.1.2 sysName.0'] },
+      { dev: 'R1', cli: ['enable', 'show snmp', 'show access-lists', 'configure terminal', 'access-list 10 permit host 10.0.0.10', 'end'] },
+      { dev: 'SW1', cli: ['enable', 'show snmp', 'show snmp community', 'configure terminal', 'no snmp-server community Sample-ro', 'snmp-server community sample-ro ro 10', 'snmp-server enable traps snmp linkdown linkup', 'end'] },
+      { dev: 'SV', cli: ['snmpget -v 2c -c sample-ro 192.168.1.1 sysName.0', 'snmpget -v 2c -c sample-ro 192.168.1.2 sysName.0'] },
+    ],
+  },
+  {
     id: 'ssh-login',
     kind: '設定',
     level: 2,
@@ -2406,6 +2482,13 @@ function exContext(ids) {
     logTo(name, ip) {
       const l = dev(name).logging;
       return l.on && l.trap !== null && l.hosts.includes(ip) && N.syslogProbe(...all(), dev(name), ip).ok;
+    },
+    // SNMP: a から ip の機器に聞けるか / トラップがサーバーに届くか
+    snmp: (a, ip, community) => N.snmpAsk(...all(), dev(a).id, ip, community),
+    trapTo(name, ip, kinds, version) {
+      const s = dev(name).snmp;
+      const h = s.hosts.find((y) => y.ip === ip);
+      return Boolean(h) && (!version || h.version === version) && kinds.every((k) => s.traps.includes(k)) && N.snmpTrapProbe(...all(), dev(name), ip).ok;
     },
     udpArrives: (name, ip, p) => N.udpProbe(...all(), dev(name).id, ip, p).arrived,
     linked: (name, pname) => N.portStatus(...all(), dev(name).id, port(name, pname).id) === 'up',
