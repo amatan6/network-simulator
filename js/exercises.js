@@ -1326,6 +1326,99 @@ const EXERCISES = [
     ],
   },
   {
+    id: 'dot1x',
+    kind: '設定',
+    level: 3,
+    title: '802.1X(つないだ人を確かめてから通す)',
+    goal: [
+      '社員の PC1 は、ユーザー名とパスワードを確かめてから通す。来客の PC2(802.1X を使えない)は、社内とは別の VLAN 99 にだけ入れる',
+      'RADIUS サーバー <code>SV</code>(192.168.1.100)は設定済み: UDP <code>1812</code> で待ち受け、SW1(192.168.1.2)の共有キーは <code>sample-key1</code>。PC1 の 802.1X も設定済み',
+      'SW1: AAA を有効にして、802.1X の確認を RADIUS にまかせる。RADIUS サーバーは名前 <code>RAD1</code> で登録',
+      'SW1 の Fa0/1・Fa0/2: 認証できたら開けるポートにする。Fa0/2 は、答えない機器をゲスト VLAN <code>99</code>(作成済み)に入れる',
+      '確認は <code>show authentication sessions</code>。シミュレーションを ON にして PC1 で <code>netsh lan reconnect</code> を打つと、やりとりを1段ずつ見られる',
+    ],
+    build(b) {
+      const sw = b.sw('SW1', 590, 180);
+      b.mgmt(sw, '192.168.1.2');
+      b.vlan(sw, 99, 'GUEST');
+      b.access(sw, 'Fa0/7', 99);
+      const pc1 = b.pc('PC1', 420, 400, '192.168.1.11', '255.255.255.0');
+      b.supplicant(pc1, 'staff1', 'sample-pass1');
+      const sv = b.server('SV', 810, 400, '192.168.1.100', '255.255.255.0', '', '80');
+      b.radius(sv, [['192.168.1.2', 'sample-key1']], [['staff1', 'sample-pass1']]);
+      b.link(pc1, 'NIC', sw, 'Fa0/1');
+      b.link(b.pc('PC2', 550, 400, '192.168.99.12', '255.255.255.0'), 'NIC', sw, 'Fa0/2');
+      b.link(b.server('GUEST-SV', 680, 400, '192.168.99.100', '255.255.255.0', '', '80'), 'NIC', sw, 'Fa0/7');
+      b.link(sv, 'NIC', sw, 'Fa0/8');
+    },
+    checks: [
+      { label: 'SW1 で 802.1X が動いている(dot1x system-auth-control)', test: (x) => x.dev('SW1').dot1x.enabled },
+      { label: 'SW1 が RADIUS サーバーに確認できる(staff1 が通る)', test: (x) => x.radius('SW1', 'staff1', 'sample-pass1') },
+      { label: 'Fa0/1・Fa0/2 が、認証できたら開けるポート(auto)', test: (x) => x.dot1x('SW1', 'Fa0/1') && x.dot1x('SW1', 'Fa0/2') },
+      { label: 'PC1 が staff1 として認証されて、SV と通信できる', test: (x) => x.dot1xBy('SW1', 'Fa0/1') === 'server' && x.ping('PC1', 'SV') },
+      { label: 'パスワードが違う人は、Fa0/1 につないでも通れない', test: (x) => x.dot1xBy('SW1', 'Fa0/1') === 'server' && !x.pingIf((d) => { d('PC1').dot1x.password = 'wrong'; }, 'PC1', 'SV') },
+      { label: 'PC2 はゲスト VLAN 99 に入って、GUEST-SV と通信できる', test: (x) => x.dot1xBy('SW1', 'Fa0/2') === 'guest' && x.ping('PC2', 'GUEST-SV') },
+    ],
+    hints: [
+      '順番は、AAA(<code>aaa new-model</code>)→ RADIUS サーバー → ポート → 最後に <code>dot1x system-auth-control</code>。最後のを忘れると、認証なしで全部通ります',
+      '<code>radius server RAD1</code> に入って <code>address ipv4 192.168.1.100 auth-port 1812 acct-port 1813</code> と <code>key sample-key1</code>。auth-port を書かないと 1645 番に送ってしまい、返事が来ません',
+      'ポートは <code>switchport mode access</code> → <code>authentication port-control auto</code> → <code>dot1x pae authenticator</code>。ゲスト VLAN は <code>authentication event no-response action authorize vlan 99</code>',
+      'SV をつないだ Fa0/8 には 802.1X を入れません。確認役までの道が閉じて、だれも認証できなくなります',
+    ],
+    answer: [
+      { dev: 'SW1', cli: [
+        'enable', 'configure terminal', 'aaa new-model', 'aaa authentication dot1x default group radius',
+        'radius server RAD1', 'address ipv4 192.168.1.100 auth-port 1812 acct-port 1813', 'key sample-key1', 'exit',
+        'interface f0/1', 'switchport mode access', 'authentication port-control auto', 'dot1x pae authenticator',
+        'interface f0/2', 'switchport mode access', 'authentication event no-response action authorize vlan 99', 'authentication port-control auto', 'dot1x pae authenticator', 'exit',
+        'dot1x system-auth-control', 'end', 'show authentication sessions',
+      ] },
+    ],
+  },
+  {
+    id: 'trouble-dot1x',
+    kind: '故障',
+    level: 3,
+    title: '802.1X を入れたら、社員の PC がつながらない',
+    goal: [
+      'SW1 に 802.1X を入れたら、PC1(staff1)も PC2(staff2)もつながらなくなった。<b>802.1X は有効なまま</b>、2台とも SV と通信できるようにする',
+      'RADIUS サーバー <code>SV</code> の登録は正しい(変えない)。共有キーは <code>sample-key1</code>、ユーザーは staff1 / <code>sample-pass1</code> と staff2 / <code>sample-pass2</code>',
+      'ヒントになるコマンド: <code>show authentication sessions</code>、<code>test aaa group radius staff1 sample-pass1 new-code</code>、<code>show running-config</code>',
+    ],
+    build(b) {
+      const sw = b.sw('SW1', 590, 180);
+      b.mgmt(sw, '192.168.1.2');
+      Object.assign(sw.dot1x, { aaa: true, method: true, enabled: true, servers: [{ name: 'RAD1', ip: '192.168.1.100', authPort: 1812, acctPort: 1813, key: 'sample-key2' }] });
+      ['Fa0/1', 'Fa0/2'].forEach((p) => Object.assign(b.port(sw, p), { modeSet: true, dot1x: Object.assign(window.NetLogic.newDot1xPort(), { control: 'auto', pae: true }) }));
+      const pc1 = b.pc('PC1', 420, 400, '192.168.1.11', '255.255.255.0');
+      const pc2 = b.pc('PC2', 590, 400, '192.168.1.12', '255.255.255.0');
+      b.supplicant(pc1, 'staff1', 'sample-pass1');
+      b.supplicant(pc2, 'staff2', 'sample-pass1');
+      const sv = b.server('SV', 770, 400, '192.168.1.100', '255.255.255.0', '', '80');
+      b.radius(sv, [['192.168.1.2', 'sample-key1']], [['staff1', 'sample-pass1'], ['staff2', 'sample-pass2']]);
+      b.link(pc1, 'NIC', sw, 'Fa0/1');
+      b.link(pc2, 'NIC', sw, 'Fa0/2');
+      b.link(sv, 'NIC', sw, 'Fa0/8');
+    },
+    checks: [
+      { label: 'PC1 → SV に ping が通る', test: (x) => x.ping('PC1', 'SV') },
+      { label: 'PC2 → SV に ping が通る', test: (x) => x.ping('PC2', 'SV') },
+      { label: 'Fa0/1・Fa0/2 の 802.1X は有効なまま', test: (x) => x.dev('SW1').dot1x.enabled && x.dot1x('SW1', 'Fa0/1') && x.dot1x('SW1', 'Fa0/2') },
+      { label: 'SV の RADIUS の登録は変えていない', test: (x) => x.radiusConf('SV') === '192.168.1.2/sample-key1 staff1/sample-pass1 staff2/sample-pass2' },
+      { fault: true, label: 'SW1 の共有キーが SV と違っていた', test: (x) => x.dev('SW1').dot1x.servers.some((s) => s.ip === '192.168.1.100' && s.key === 'sample-key1') },
+      { fault: true, label: 'PC2 のパスワードが違っていた', test: (x) => x.dev('PC2').dot1x.user === 'staff2' && x.dev('PC2').dot1x.password === 'sample-pass2' },
+    ],
+    hints: [
+      '失敗には2種類あります。「RADIUS から返事が無い」ならスイッチとサーバーの間、「断られた(User rejected)」なら PC の名前かパスワードの問題です',
+      '<code>test aaa group radius staff1 sample-pass1 new-code</code> が <code>No authoritative response</code> なら、返事が来ていません。ping は通るのに返事が無いときは、共有キー・ポート番号・サーバー側のクライアント登録を見くらべます',
+      '<code>radius server RAD1</code> → <code>key sample-key1</code> で直すと、PC1 は通ります。PC2 はまだ断られるので、PC2 の設定パネルの「802.1X 認証」でパスワードを直します',
+    ],
+    answer: [
+      { dev: 'SW1', cli: ['enable', 'test aaa group radius staff1 sample-pass1 new-code', 'configure terminal', 'radius server RAD1', 'key sample-key1', 'end', 'show authentication sessions'] },
+      { dev: 'PC2', gui: '設定パネルの「802.1X 認証」でパスワードを sample-pass2 に直す', apply: (d) => { d.dot1x.password = 'sample-pass2'; } },
+    ],
+  },
+  {
     id: 'wlan-basic',
     kind: '設定',
     level: 2,
@@ -1506,6 +1599,17 @@ function exBuilder(ids) {
     },
     sw: (name, x, y) => b.add('switch', x, y, name),
     l3sw: (name, x, y) => b.add('l3switch', x, y, name),
+    // スイッチの管理用 IP(Vlan1)
+    mgmt(sw, ip) {
+      Object.assign(sw.svis.find((v) => v.vlan === 1), { ip, mask: '255.255.255.0', shutdown: false });
+    },
+    // 802.1X: PC の名前とパスワード / RADIUS サーバーの登録([[スイッチの IP, 共有キー]], [[ユーザー, パスワード, VLAN]])
+    supplicant: (d, user, password) => Object.assign(d.dot1x, { enabled: true, user, password }),
+    radius: (d, clients, users) => Object.assign(d.radius, {
+      enabled: true,
+      clients: clients.map(([ip, key]) => ({ ip, key })),
+      users: users.map(([name, password, vlan = null]) => ({ name, password, vlan })),
+    }),
     // SVI(interface vlan)に IP を付ける
     svi(sw, vlan, ip, mask) {
       sw.svis.push({ vlan, ip, mask, shutdown: false });
@@ -1845,6 +1949,20 @@ function exContext(ids) {
       const s = port(sw, pname).psec;
       return Boolean(s && s.enabled && s.max === max && s.violation === violation);
     },
+    // 802.1X のポートか(auto + 認証する側の役)/ 何で開いているか(閉じていれば空)/ RADIUS に聞いて通るか
+    dot1x(sw, pname) {
+      const d = port(sw, pname).dot1x;
+      return Boolean(d && d.control === 'auto' && d.pae);
+    },
+    dot1xBy(sw, pname) {
+      const s = (N.dot1xPorts(...all(), dev(sw).id).find((p) => p.port.name === pname) || {}).st;
+      return s && !s.blocked ? s.by : '';
+    },
+    radius(sw, user, password) {
+      const { answer } = N.radiusAsk(...all(), dev(sw), user, password);
+      return Boolean(answer && answer.accept);
+    },
+    radiusConf: (name) => [...dev(name).radius.clients.map((c) => `${c.ip}/${c.key}`), ...dev(name).radius.users.map((u) => `${u.name}/${u.password}`)].join(' '),
     secureMac: (sw, pname, mac, type) => ((port(sw, pname).psec || {}).macs || []).some((m) => m.mac === mac && m.type === type),
     allowed(sw, pname) {
       const s = N.parseVlanList(port(sw, pname).allowedVlans);

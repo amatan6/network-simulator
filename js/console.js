@@ -32,6 +32,7 @@ const HELP_LINES = [
   '  route print                             PCのルーティングテーブル',
   '  netsh wlan show interfaces              Wi-Fiの接続状態(SSID・チャネル・認証)',
   '  netsh wlan show networks [mode=bssid]   見えているWi-Fiの一覧',
+  '  netsh lan show interfaces               有線の 802.1X 認証の結果(netsh lan reconnect で認証をやり直す)',
   '  Test-NetConnection <IP|名前> -Port <番号>   TCPのポートにつながるか(tnc でもOK)',
   '  getmac / hostname / ver / cls / exit',
 ];
@@ -661,8 +662,12 @@ async function cmdNetsh(device, args) {
     await cmdV6Neighbors(device);
     return;
   }
+  if (a[0] === 'lan') {
+    await cmdNetshLan(device, a);
+    return;
+  }
   if (a[0] !== 'wlan' || a[1] !== 'show' || !['interfaces', 'interface', 'networks', 'network'].includes(a[2])) {
-    await say(device, '使い方: netsh wlan show interfaces  /  netsh wlan show networks [mode=bssid]  /  netsh interface ipv6 show neighbors');
+    await say(device, '使い方: netsh wlan show interfaces  /  netsh wlan show networks [mode=bssid]  /  netsh lan show interfaces  /  netsh lan reconnect  /  netsh interface ipv6 show neighbors');
     return;
   }
   const N = window.NetLogic;

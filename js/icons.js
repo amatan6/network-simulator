@@ -145,6 +145,8 @@ const UI_ICON_PATHS = {
   ports: '<rect x="3" y="7" width="18" height="10" rx="1.5"/><path d="M6.5 14 V12 M10 14 V12 M14 14 V12 M17.5 14 V12"/>',
   wifi: '<path d="M3 9.5 A13 13 0 0 1 21 9.5 M6.2 13 A8.5 8.5 0 0 1 17.8 13 M9.3 16.3 A4 4 0 0 1 14.7 16.3"/><circle cx="12" cy="19.3" r="1" fill="currentColor"/>',
   satlink: '<path d="M4 20 L10 14 M7 20 A3 3 0 0 0 4 17"/><path d="M14 4 L20 10 L16 14 L10 8 Z M12 12 L9 15"/>',
+  lock: '<rect x="5" y="11" width="14" height="10" rx="1.5"/><path d="M8 11 V7.5 A4 4 0 0 1 16 7.5 V11 M12 15 V17.5"/>',
+  unlock: '<rect x="5" y="11" width="14" height="10" rx="1.5"/><path d="M8 11 V7.5 A4 4 0 0 1 15.6 6 M12 15 V17.5"/>',
   envelope: '<rect x="3" y="5" width="18" height="14" rx="1.5"/><path d="M3.5 6.5 L12 13 L20.5 6.5"/>',
   steps: '<rect x="2.5" y="8" width="11" height="8" rx="1"/><path d="M3 9 L8 12.5 L13 9 M16.5 8 L20.5 12 L16.5 16"/>',
   terminal: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 9 L10 12 L7 15 M12 15 H17"/>',

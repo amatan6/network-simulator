@@ -7,7 +7,7 @@
  * イベント: {
  *   step          同じ番号のものは同時に動く(ブロードキャスト)
  *   from, to      { id, key }。drop(捨てた・止まった)のときは from = to
- *   type          ARP | ICMP | TCP | DNS | DHCP | NDP | ICMPv6
+ *   type          ARP | ICMP | TCP | DNS | DHCP | NDP | ICMPv6 | EAPOL | RADIUS
  *   info          一覧に出す短い説明
  *   note          受け取った機器が何をしたか
  *   frame         { src, dst, srcName, dstName, tag, medium }。衛星区間などは null
@@ -139,7 +139,7 @@ function simFlood(net, startKey, startTag, frame) {
       }
       const blk = l2PortBlocked(net, dev, port.id, vlan);
       if (blk) {
-        const why = { blocked: 'STP でブロック中のポート', suspended: 'EtherChannel の設定違いで止まっているポート', storm: 'ループでストームが起きている' }[blk] || blk;
+        const why = { blocked: 'STP でブロック中のポート', suspended: 'EtherChannel の設定違いで止まっているポート', storm: 'ループでストームが起きている', dot1x: `802.1X の認証が済んでいないポート(${port.name})。EAPOL 以外は通さない` }[blk] || blk;
         cur.push({ ...tx, state: 'drop', vlan, why });
         return;
       }
@@ -206,7 +206,7 @@ function simBuilder(net, opts) {
   });
   hsrpVips(net).forEach((v) => macOwner.set(v.mac, `${simDev(net, portKey(v.deviceId, v.portId)).name} の仮想 MAC(HSRP グループ ${v.hsrp})`));
   net.devices.forEach((d) => ifaces6(net, d).forEach((i) => { if (!macOwner.has(i.mac)) macOwner.set(i.mac, isHost(d) ? d.name : `${d.name} ${simPortName(net, portKey(d.id, i.portId))}`); }));
-  const mcastNames = { '33:33:00:00:00:01': '全ノード(ff02::1)', '33:33:00:00:00:02': '全ルーター(ff02::2)' };
+  const mcastNames = { '01:80:c2:00:00:03': 'PAE グループ(EAPOL 専用)', '33:33:00:00:00:01': '全ノード(ff02::1)', '33:33:00:00:00:02': '全ルーター(ff02::2)' };
   const nameOf = (mac) => (mac === SIM_BCAST ? '全員(ブロードキャスト)' : macOwner.get(mac) || mcastNames[mac] || (mac.startsWith('33:33:') ? '要請ノードマルチキャスト' : ''));
 
   const mkFrame = (src, dst, tag, key) => ({
@@ -791,7 +791,7 @@ function simDhcp(net, b, o) {
 function simulatePackets(devices, connections, jobs, opts) {
   const net = makeNet(devices, connections);
   const b = simBuilder(net, { arp: true, ...opts });
-  const run = { icmp: simIcmp, tcp: simTcp, dns: simDns, dhcp: simDhcp, icmp6: simIcmp6, slaac: simSlaac };
+  const run = { icmp: simIcmp, tcp: simTcp, dns: simDns, dhcp: simDhcp, icmp6: simIcmp6, slaac: simSlaac, dot1x: simDot1x };
   let last = { success: false, message: '' };
   for (const job of jobs) {
     last = run[job.type](net, b, job);

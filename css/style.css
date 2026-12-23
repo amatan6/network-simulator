@@ -1247,3 +1247,21 @@ body[data-mode="delete"] .port-dot:hover {
 .hsrp-badge.mixed { background: #1d4ed8; }
 .hsrp-active { color: #15803d; }
 .hsrp-standby { color: #b45309; }
+
+/* ---- 802.1X 認証 ---- */
+.vlan-badge.dot1x-ng { background: #b91c1c; }
+.port-dot.dot1x-open { box-shadow: 0 0 0 2px #fff, 0 0 0 4px #15803d; }
+.port-dot.dot1x-closed { background: #f59e0b; border-color: #b45309; box-shadow: 0 0 0 2px #fff, 0 0 0 4px #b91c1c; }
+.psec-body .dx-state { margin: 0; line-height: 1.5; overflow-wrap: anywhere; }
+.dx-state.ok { color: #15803d; }
+.dx-state.ng { color: #b91c1c; }
+.radius-table { width: 100%; table-layout: fixed; margin-bottom: 4px; }
+.radius-table th:last-child, .radius-table td:last-child { width: 26px; }
+.radius-table.users th:nth-child(3) { width: 56px; }
+.radius-table.servers th:first-child { width: 42px; }
+.radius-table.servers th:nth-child(3) { width: 48px; }
+.radius-table.servers td:first-child { overflow-wrap: anywhere; }
+.radius-table.servers th, .radius-table.servers td { padding-left: 2px; padding-right: 2px; }
+#config-content .radius-table.servers input { padding-left: 4px; padding-right: 2px; font-size: 12px; }
+.radius-table + .add-btn { margin-bottom: 8px; }
+#config-content .radius-table input { width: 100%; min-width: 0; margin: 0; }

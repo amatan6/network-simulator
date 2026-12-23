@@ -179,6 +179,7 @@ function normalizeDevice(device) {
     device.dhcpReleased = Boolean(device.dhcpReleased);
   }
   normalizeAir(device); // js/wlan.js(AP・WLC)
+  normalizeDot1x(device); // js/dot1x.js
   normalizeV6(device); // js/ipv6.js
   if (device.type === 'ws3') {
     const d = defaultWs3();
@@ -224,7 +225,7 @@ function switchIngress(sw, port, tag) {
     if (!trunkAllows(port, vlan)) return undefined;
   } else {
     if (tag != null) return undefined; // アクセスポートはタグ付きフレームを受け付けない
-    vlan = port.accessVlan || 1;
+    vlan = accessVlanOf(port); // 802.1X の結果で変わることがある(js/dot1x.js)
   }
   return switchHasVlan(sw, vlan) ? vlan : undefined;
 }
@@ -236,7 +237,7 @@ function switchEgress(port, vlan) {
     if (!trunkAllows(port, vlan)) return undefined;
     return vlan === (port.nativeVlan || 1) ? null : vlan;
   }
-  return (port.accessVlan || 1) === vlan ? null : undefined;
+  return accessVlanOf(port) === vlan ? null : undefined;
 }
 
 // ---- 基本ヘルパー ----
@@ -344,6 +345,7 @@ function liveCables(deviceMap, connections) {
 }
 
 function makeNet(devices, connections) {
+  dot1xUpdate(devices, connections); // 802.1X で開いているポートを先に決める(js/dot1x.js)
   const deviceMap = new Map(devices.map((d) => [d.id, d]));
   const assoc = new Map();
   devices.forEach((d) => {
@@ -617,7 +619,7 @@ function macsBehind(net, sw, port) {
   const key = portKey(sw.id, port.id);
   if (!net.cables.get(key)) return [];
   const rows = [];
-  const vlans = port.mode === 'trunk' ? sw.vlans.map((v) => v.id).filter((v) => trunkAllows(port, v)) : [port.accessVlan];
+  const vlans = port.mode === 'trunk' ? sw.vlans.map((v) => v.id).filter((v) => trunkAllows(port, v)) : [accessVlanOf(port)];
   vlans.forEach((vlan) => {
     if (!switchHasVlan(sw, vlan)) return;
     const tag = switchEgress(port, vlan);
@@ -778,8 +780,10 @@ function describeAttachment(net, deviceId, portId) {
   if (port.mode === 'trunk') {
     return `${dev.name} ${port.name} [trunk 許可:${port.allowedVlans} native:${port.nativeVlan}]`;
   }
-  const exists = switchHasVlan(dev, port.accessVlan);
-  return `${dev.name} ${port.name} [access VLAN ${port.accessVlan}${exists ? '' : ' ※VLAN未作成'}]`;
+  const vlan = accessVlanOf(port);
+  const exists = switchHasVlan(dev, vlan);
+  const note = dot1xVlanNote(port);
+  return `${dev.name} ${port.name} [access VLAN ${vlan}${exists ? '' : ' ※VLAN未作成'}${note ? `(${note})` : ''}]`;
 }
 
 // 機器が接続しているスイッチポート(無ければ null)
@@ -794,7 +798,7 @@ function attachedSwitchPort(devices, connections, deviceId, portId) {
 
 // スイッチ間リンクやルーター接続の設定の食い違いを列挙する(CDPの警告に相当)
 function linkIssues(net) {
-  const issues = [];
+  const issues = dot1xIssues(net);
   etherChannels(net).groups.forEach((groups, swId) => groups.forEach((g) => g.members.forEach((m) => {
     if (m.flag === 'I' || m.flag === 's') issues.push(`EtherChannel: ${net.deviceMap.get(swId).name} ${m.port.name} は ${m.flag === 's' ? 'suspended' : '束ねられていない'}(${m.why})`);
   })));
@@ -874,7 +878,7 @@ function diagnoseL2(net, from, to) {
     return `${from.label} から ${to.label} まで物理的な経路(ケーブル/Wi-Fi)がありません`
       + (errs.length ? `。err-disabled で止まっているポート: ${errs.join(', ')}` : '');
   }
-  const guard = psecDiagnosis(net, [from, to]);
+  const guard = dot1xReason(net, fromKey) || dot1xReason(net, toKey) || psecDiagnosis(net, [from, to]);
   if (guard) return guard;
   const issues = linkIssues(net);
   return `物理的にはつながっていますが、L2(VLAN・STP・EtherChannel)の設定により通信できません`
@@ -1229,7 +1233,7 @@ function stpLogicalPorts(net, sw, vlan) {
   sw.ports.forEach((p, i) => {
     const f = ec.flagOf.get(`${sw.id}|${p.id}`);
     if (f && (f.flag === 'P' || f.flag === 's')) return;
-    if (!net.cables.get(portKey(sw.id, p.id))) return;
+    if (!net.cables.get(portKey(sw.id, p.id)) || dot1xBlocked(p)) return; // 認証前のポートは BPDU も通さない
     if (switchEgress(p, vlan) === undefined) return;
     const c = stpPortCfg(p);
     list.push({ id: p.id, name: p.name, cfg: p, sc: c, num: i + 1, members: [p], cost: c.cost || stpDefaultCost(p.name) });
@@ -1430,6 +1434,7 @@ function stpVlan(net, vlan) {
 
 // このポートでフレームを止めるか(理由を返す。通すなら null)
 function l2PortBlocked(net, sw, portId, vlan) {
+  if (sw.dot1x && sw.dot1x.enabled && dot1xBlocked(sw.ports.find((p) => p.id === portId))) return 'dot1x';
   const f = etherChannels(net).flagOf.get(`${sw.id}|${portId}`);
   if (f && f.flag === 's') return 'suspended';
   const s = stpVlan(net, vlan);
@@ -1522,7 +1527,7 @@ function switchPortViews(devices, connections) {
   net.devices.filter((d) => d.type === 'switch').forEach((sw) => {
     sw.ports.forEach((p) => {
       const blk = [];
-      const vlans = p.mode === 'trunk' ? sw.vlans.map((v) => v.id).filter((v) => trunkAllows(p, v)) : [p.accessVlan];
+      const vlans = p.mode === 'trunk' ? sw.vlans.map((v) => v.id).filter((v) => trunkAllows(p, v)) : [accessVlanOf(p)];
       vlans.forEach((vlan) => {
         if (!switchHasVlan(sw, vlan)) return;
         const lp = stpVlan(net, vlan).ports.get(`${sw.id}|${p.id}`);
@@ -1949,7 +1954,7 @@ function applyDhcp(devices, connections) {
           }
           host.dhcpInfo = { ok: false, message: `${rr.server.name} のプール ${pool.name}(${pool.network}/${maskLength(pool.mask)})に配れるアドレスが残っていません(excluded-address と使用中のアドレスを除く)` };
         } else {
-          host.dhcpInfo = { ok: false, message: psecDiagnosis(net, [{ deviceId: host.id, portId: port.id, label: host.name }]) || rr.message || (a
+          host.dhcpInfo = { ok: false, message: dot1xReason(net, startKey) || psecDiagnosis(net, [{ deviceId: host.id, portId: port.id, label: host.name }]) || rr.message || (a
             ? `Wi-Fi は ${a.ap.name} につながりましたが、${wlanVlanText(a.vlan)} に DHCP サーバーが見つかりません${airIssues(net).map((x) => `。${x}`).join('')}`
             : 'DHCP サーバー(WS3 の LAN か、DHCP プールを設定したルーター)にケーブルでつながっていません') };
         }
@@ -3580,8 +3585,8 @@ function l3Reply(net, dDev, toIf) {
 function sviStatus(devices, connections, sw, svi) {
   if (svi.shutdown) return 'admin';
   if (!switchHasVlan(sw, svi.vlan)) return 'down';
-  const active = sw.ports.some((p) => !p.routed && portStatus(devices, connections, sw.id, p.id) === 'up'
-    && (p.mode === 'trunk' ? trunkAllows(p, svi.vlan) : (p.accessVlan || 1) === svi.vlan));
+  const active = sw.ports.some((p) => !p.routed && !dot1xBlocked(p) && portStatus(devices, connections, sw.id, p.id) === 'up'
+    && (p.mode === 'trunk' ? trunkAllows(p, svi.vlan) : accessVlanOf(p) === svi.vlan));
   return active ? 'up' : 'updown';
 }
 
@@ -3589,7 +3594,7 @@ function sviStatus(devices, connections, sw, svi) {
  * ルーター/スイッチからの ping / traceroute
  * @returns { success, self, noRoute, message, srcIp, hops: [{ ip, name, dst }], devicePath, portPath, replyPortPath }
  */
-function routerPing(devices, connections, routerId, dstIp) {
+function routerPing(devices, connections, routerId, dstIp, kind = { proto: 'icmp' }) {
   const router = findDevice(devices, routerId);
   const net = makeNet(devices, connections);
   const start = [portKey(router.id, router.ports[0].id)];
@@ -3611,7 +3616,7 @@ function routerPing(devices, connections, routerId, dstIp) {
   const dDev = target.dev;
   if (sw) srcIf = switchSrcIf(router, dstIp);
   const fromIf = srcIf || { deviceId: router.id, portId: router.ports[0].id, tag: null, ip: '0.0.0.0', mask: '0.0.0.0' };
-  const ex = exchange(net, fromIf, dIf, dDev, { proto: 'icmp' }, () => (sw ? switchOneWay(net, router, dIf) : routeFromRouter(net, router, dIf, new Set([router.id]), 0)));
+  const ex = exchange(net, fromIf, dIf, dDev, kind, () => (sw ? switchOneWay(net, router, dIf) : routeFromRouter(net, router, dIf, new Set([router.id]), 0)));
   const forward = ex.forward;
   if (sw) srcIf = forward.srcIf || srcIf;
   const hops = (forward.hops || []).filter((h) => h.deviceId !== dDev.id)

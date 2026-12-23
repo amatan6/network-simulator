@@ -4,7 +4,7 @@
  * app.js / console.js / ios.js からは simStart(jobs) を呼ぶ(モードが OFF なら何もしない)
  */
 
-const SIM_COLORS = { ARP: '#0891b2', ICMP: '#7c3aed', TCP: '#2563eb', DNS: '#be185d', DHCP: '#15803d', NDP: '#0891b2', ICMPv6: '#7c3aed' };
+const SIM_COLORS = { ARP: '#0891b2', ICMP: '#7c3aed', TCP: '#2563eb', DNS: '#be185d', DHCP: '#15803d', NDP: '#0891b2', ICMPv6: '#7c3aed', EAPOL: '#b45309', RADIUS: '#9333ea' };
 const SIM_SPEEDS = { slow: 1800, normal: 1000, fast: 450 };
 
 const sim = {
@@ -54,6 +54,7 @@ function simJobTitle(job) {
     dns: () => `${from.name} が ${job.name} を名前解決`,
     dhcp: () => `${from.name} が DHCP でアドレスを取得`,
     icmp6: () => `${from.name} → ${to} に ping(IPv6)`,
+    dot1x: () => `${from.name} が 802.1X で認証`,
     slaac: () => `${from.name} が IPv6 アドレスを自動設定(SLAAC)`,
   }[job.type]();
 }
@@ -152,7 +153,7 @@ function simRenderList() {
     const cls = [i === sim.selected ? 'selected' : '', e.step === sim.step ? 'now' : '', e.drop ? 'drop' : '', e.discard ? 'discard' : ''].filter(Boolean).join(' ');
     const from = getDevice(e.from.id);
     const to = getDevice(e.to.id);
-    const where = e.drop ? escapeHtml(to ? to.name : '') : `${escapeHtml(from ? from.name : '')} → ${escapeHtml(to ? to.name : '')}`;
+    const where = e.drop || e.from.id === e.to.id ? escapeHtml(to ? to.name : '') : `${escapeHtml(from ? from.name : '')} → ${escapeHtml(to ? to.name : '')}`;
     return `<tr class="${cls}" data-i="${i}" tabindex="0"><td class="sim-no">${e.step}</td><td>${where}</td><td><span class="sim-type" style="background:${SIM_COLORS[e.type]}">${e.type}</span></td><td>${escapeHtml(e.info)}</td></tr>`;
   };
   // 途中で止まったときの理由は、右の詳細に出る(同じ文を2回出さない)
@@ -246,7 +247,7 @@ function simRenderDetail() {
   const to = getDevice(e.to.id);
   const head = e.drop
     ? `${escapeHtml(to ? to.name : '')} で止まりました`
-    : `${escapeHtml(from ? from.name : '')} ${escapeHtml(e.from.port)} → ${escapeHtml(to ? to.name : '')} ${escapeHtml(e.to.port)}`;
+    : e.from.key === e.to.key ? `${escapeHtml(to ? to.name : '')} ${escapeHtml(e.to.port)} の判断` : `${escapeHtml(from ? from.name : '')} ${escapeHtml(e.from.port)} → ${escapeHtml(to ? to.name : '')} ${escapeHtml(e.to.port)}`;
   box.innerHTML = `<h3>${head}</h3>
     ${e.note ? `<p class="sim-note${e.drop ? ' ng' : ''}"><b>${escapeHtml(to ? to.name : '')}:</b> ${escapeHtml(e.note)}</p>` : ''}
     <table class="sim-pdu"><tbody>${html}</tbody></table>`;

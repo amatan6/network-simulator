@@ -619,6 +619,7 @@ function refreshDhcp() {
   notifyErrDisable(tripped);
   if (tripped.length) notifyHsrp(window.NetLogic.updateHsrp(state.devices, state.connections));
   window.NetLogic.applyDhcp(state.devices, state.connections);
+  notifyDot1x(); // js/dot1x-ui.js
 }
 
 // 機器アイコンの下に出す1行
@@ -637,6 +638,14 @@ function deviceSubLabel(device) {
   return ip || window.NetLogic.v6Main(state.devices, state.connections, device.id); // IPv4 が無ければ IPv6
 }
 
+// アクセスポートの先の機器に付ける印。802.1X を使っているポートは、錠の絵も付ける
+function accessBadge(port) {
+  const st = window.NetLogic.dot1xState(port);
+  if (st && st.blocked) return `<div class="vlan-badge dot1x-ng" title="${escapeHtml(st.text)}">${uiIcon('lock', 10)}未認証</div>`;
+  const vlan = window.NetLogic.accessVlanOf(port);
+  return `<div class="vlan-badge" style="background:${vlanColor(vlan)}"${st ? ` title="${escapeHtml(st.text)}"` : ''}>${st ? uiIcon('unlock', 10) : ''}VLAN ${vlan}</div>`;
+}
+
 function deviceBadge(device) {
   if (window.NetLogic.isAirDevice(device)) return airBadge(device);
   if (isHostDevice(device)) {
@@ -652,7 +661,7 @@ function deviceBadge(device) {
     if (att) {
       return att.port.mode === 'trunk'
         ? '<div class="vlan-badge trunk-badge">trunk</div>'
-        : `<div class="vlan-badge" style="background:${vlanColor(att.port.accessVlan)}">VLAN ${att.port.accessVlan}</div>`;
+        : accessBadge(att.port);
     }
   }
   if (device.type === 'router' || device.layer3) {
@@ -720,8 +729,9 @@ function renderDevices() {
           dot.classList.add('trunk-port');
           vlanInfo = ` [trunk 許可:${port.allowedVlans} native:${port.nativeVlan}]`;
         } else {
-          if (port.accessVlan !== 1) dot.style.outline = `3px solid ${vlanColor(port.accessVlan)}`;
-          vlanInfo = ` [access VLAN ${port.accessVlan}]`;
+          const vlan = window.NetLogic.accessVlanOf(port);
+          if (vlan !== 1) dot.style.outline = `3px solid ${vlanColor(vlan)}`;
+          vlanInfo = ` [access VLAN ${vlan}]`;
         }
       }
       if (device.type === 'router') {
@@ -737,6 +747,11 @@ function renderDevices() {
         dot.classList.add('psec');
         if (port.psec.blocked.length) dot.classList.add('psec-viol');
         extra += ` [ポートセキュリティ: MAC ${port.psec.macs.length}/${port.psec.max}、違反時 ${port.psec.violation}${port.psec.blocked.length ? '、違反中' : ''}]`;
+      }
+      const dx = device.type === 'switch' && window.NetLogic.dot1xState(port);
+      if (dx && dx.status !== 'down') {
+        dot.classList.add(dx.blocked ? 'dot1x-closed' : 'dot1x-open');
+        extra += ` [802.1X: ${dx.text}]`;
       }
       dot.title = `${port.name}${port.ip ? ` : ${port.ip}` : ''}${vlanInfo} ${linkText}${extra}`;
       dot.addEventListener('click', (e) => {
@@ -1113,6 +1128,7 @@ function renderConfigPanel() {
       html += renderPortSecurity(device);
       html += renderSvis(device);
     }
+    html += renderDot1xSwitch(device); // js/dot1x-ui.js
     html += renderStpSummary(device);
     html += renderEcBalance(device);
 
@@ -1186,6 +1202,7 @@ const PATH_CHECKS = {
   v6len: (v) => (v < 1 || v > 128 || !Number.isInteger(v) ? 'プレフィックス長は 1〜128 で入力してください(ふつうは 64)' : ''),
   vlanid: (v) => (v < 1 || v > 4094 || !Number.isInteger(v) ? 'VLAN 番号は 1〜4094 で入力してください' : ''),
   ifname: (v) => (!/^[\w-]{1,32}$/.test(v) || v.toLowerCase() === 'management' ? 'インターフェース名は、半角の英数字・_・- で入力してください(management は使えません)' : ''),
+  radiusport: (v) => (v < 1 || v > 65535 || !Number.isInteger(v) ? 'ポート番号は 1〜65535 で入力してください(ふつうは 1812)' : ''),
   port: (v) => (v < 0 || v > 65535 || !Number.isInteger(v) ? 'ポート番号は 1〜65535 で入力してください' : ''),
 };
 
@@ -1272,6 +1289,7 @@ function renderHostConfig(device) {
   html += `<p class="cfg-note">MACアドレス: ${escapeHtml(device.mac)}</p>`;
   html += `<label>待ち受けポート(TCP)${pathInput(device, 'openPorts', '例: 80,443 (空欄=なし)')}</label>`;
   html += '<p class="cfg-note">他の機器から Test-NetConnection -Port で確かめるときの、開いているポートです。</p>';
+  html += renderDot1xHost(device); // js/dot1x-ui.js
   html += renderConsole(device);
   return html;
 }
@@ -1897,12 +1915,14 @@ function validateIpField(inputEl) {
 
 function bindVlanEvents(device) {
   // 先に renderDevices で学習・違反の判定をしてから、パネルに出す
-  bindPortSecurity(device, () => {
+  const redraw = () => {
     renderDevices();
     renderCables();
     renderConfigPanel();
     autoSave();
-  });
+  };
+  bindPortSecurity(device, redraw);
+  bindDot1xSwitch(device, redraw);
 
   const refresh = () => {
     renderConfigPanel();
@@ -1978,6 +1998,11 @@ function bindVlanEvents(device) {
       const toL3 = e.target.value === 'routed';
       if (toL3 !== Boolean(port.routed) && poKindConflict(device, port, toL3)) {
         log(`⚠ ${port.name} は Port-channel${port.channel.group}(${toL3 ? 'L2' : 'L3'})のメンバーです。下の Po${port.channel.group} のモードで、束ごと切り替えます`);
+        renderConfigPanel();
+        return;
+      }
+      if (e.target.value === 'trunk' && dot1xInUse(port)) {
+        log(`⚠ ${port.name} は 802.1X を使っているので、トランクにできません(先に 802.1X のチェックを外します)`);
         renderConfigPanel();
         return;
       }
@@ -2094,6 +2119,7 @@ function bindConfigEvents(device) {
   bindPathInputs(device);
 
   if (device.type === 'pc' || device.type === 'server') {
+    bindDot1xHost(device);
     bindConsole(device);
   } else if (window.NetLogic.isAirDevice(device)) {
     bindAirEvents(device);
