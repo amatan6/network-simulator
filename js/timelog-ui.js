@@ -12,7 +12,7 @@ const SYSLOG_BOX_MAX = 200;
 let syslogSimJob = null; // 今打ったコマンドで送ったログ(シミュレーション用)
 
 function logRun(device) {
-  if (!logRuns.has(device)) logRuns.set(device, { buffer: [], count: { console: 0, buffer: 0, trap: 0 }, seq: 0, hosts: new Map() });
+  if (!logRuns.has(device)) logRuns.set(device, { buffer: [], count: { console: 0, monitor: 0, buffer: 0, trap: 0 }, seq: 0, hosts: new Map() });
   return logRuns.get(device);
 }
 
@@ -25,6 +25,7 @@ function iosMsg(device, ...lines) {
   const run = logRun(device);
   const shown = [];
   const sent = [];
+  const texts = [];
   lines.forEach((line) => {
     const m = /^%[A-Z0-9_]+-(\d)-[A-Z0-9_]+: /.exec(line);
     if (!m) {
@@ -34,6 +35,7 @@ function iosMsg(device, ...lines) {
     const sev = Number(m[1]);
     run.seq += 1;
     const text = logStampText(device, run.seq) + line;
+    texts.push(text);
     if (cfg.console !== null && sev <= cfg.console) {
       shown.push(text);
       run.count.console += 1;
@@ -47,9 +49,14 @@ function iosMsg(device, ...lines) {
     if (cfg.trap !== null && sev <= cfg.trap) sent.push({ sev, text });
   });
   if (shown.some((l) => l !== '')) {
-    getConsole(device).lines.push(...shown);
-    paintConsole(device);
+    ownConsole(device).lines.push(...shown); // リモートの画面には出ない(terminal monitor を打った画面だけに出る)
+    paintWindow(device);
   }
+  if (cfg.on && texts.length) vtySessions(device).filter((s) => s.monitor).forEach((s) => {
+    s.cs.lines.push(...texts);
+    run.count.monitor += texts.length;
+    paintWindow(getDevice(s.hostId) || device);
+  });
   if (sent.length && cfg.hosts.length) syslogSend(device, sent);
 }
 
@@ -351,7 +358,7 @@ function iosStampLines(device) {
     if (!r) return `no service timestamps ${what} datetime msec`;
     return `service timestamps ${what} ${r.kind}${r.msec ? ' msec' : ''}${r.local ? ' localtime' : ''}${r.zone ? ' show-timezone' : ''}${r.year ? ' year' : ''}`;
   };
-  return [line('log', device.logging.stamp), line('debug', device.logging.debugStamp), 'no service password-encryption', ...(device.logging.seq ? ['service sequence-numbers'] : [])];
+  return [line('log', device.logging.stamp), line('debug', device.logging.debugStamp), device.login.encrypt ? 'service password-encryption' : 'no service password-encryption', ...(device.logging.seq ? ['service sequence-numbers'] : [])];
 }
 
 // hostname のすぐ後に出る分
@@ -457,7 +464,7 @@ async function showLogging(c) {
     `Syslog logging: ${logging.on ? 'enabled' : 'disabled'} (0 messages dropped, 0 messages rate-limited, 0 flushes, 0 overruns, xml disabled, filtering disabled)`,
     '',
     row('Console', logging.console, run.count.console),
-    row('Monitor', 7, 0),
+    row('Monitor', 7, run.count.monitor),
     row('Buffer', logging.buffered, run.count.buffer),
     '    Count and timestamp logging messages: disabled',
     '',

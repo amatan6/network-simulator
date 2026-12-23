@@ -1122,6 +1122,7 @@ function renderConfigPanel() {
     html += renderV6Router(device);
     html += renderDhcpSummary(device);
     html += renderTimelog(device); // js/timelog-ui.js
+    html += renderLogin(device); // js/login-ui.js
     html += renderConsole(device);
   } else if (device.type === 'switch') {
     ensureMirror(device);
@@ -1144,6 +1145,7 @@ function renderConfigPanel() {
     html += renderSnoop(device); // js/snoop-ui.js
     html += renderDai(device); // js/arp-ui.js
     html += renderTimelog(device); // js/timelog-ui.js
+    html += renderLogin(device); // js/login-ui.js
     html += renderStpSummary(device);
     html += renderEcBalance(device);
 
@@ -1945,6 +1947,7 @@ function bindVlanEvents(device) {
   bindSnoop(device, redraw);
   bindDai(device, redraw);
   bindTimelog(device, redraw); // js/timelog-ui.js
+  bindLogin(device, redraw); // js/login-ui.js
 
   const refresh = () => {
     renderConfigPanel();
@@ -2153,6 +2156,7 @@ function bindConfigEvents(device) {
   } else if (device.type === 'router') {
     bindConsole(device);
     bindTimelog(device, () => afterConfigChange(true)); // js/timelog-ui.js
+    bindLogin(device, () => afterConfigChange(true)); // js/login-ui.js
     configContentEl.querySelectorAll('.cfg-port-shut').forEach((cb) => {
       cb.addEventListener('change', () => {
         const port = device.ports.find((p) => p.id === cb.dataset.port);

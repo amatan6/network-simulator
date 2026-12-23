@@ -1641,6 +1641,74 @@ const EXERCISES = [
     ],
   },
   {
+    id: 'ssh-login',
+    kind: '設定',
+    level: 2,
+    title: 'ルーターに SSH で入れるようにする(telnet は止める)',
+    goal: [
+      'IP アドレスは設定済み。PC1(管理者の PC)から R1(<code>192.168.1.1</code>)に、SSH で入って設定できるようにする',
+      '<b>ユーザー</b>: 名前 <code>admin</code>、パスワード <code>sample-pass1</code>。暗号化して保存する方(<code>secret</code>)で、権限は最高(<code>privilege 15</code>)',
+      '<b>SSH</b>: ドメイン名 <code>example.local</code>、RSA の鍵は 2048 ビット、使うのはバージョン 2 だけ',
+      '<b>リモートの入口</b>(<code>line vty 0 4</code>): ユーザー名とパスワードで確かめる。telnet は受け付けない',
+      '終わったら PC1 の画面で <code>ssh admin@192.168.1.1</code> と打って、入れるか試す。<code>telnet 192.168.1.1</code> は断られるはず',
+    ],
+    build(b) {
+      b.sshTopo();
+    },
+    checks: [
+      { label: 'R1 に admin が secret で登録されていて、権限レベルが 15', test: (x) => x.dev('R1').login.users.some((u) => u.name === 'admin' && u.kind === 'secret' && u.priv === 15) },
+      { label: 'R1 の RSA の鍵が 2048 ビットで、名前が R1.example.local', test: (x) => { const k = x.dev('R1').login.rsa; return k.bits === 2048 && /\.example\.local$/.test(k.name); } },
+      { label: 'SSH はバージョン 2 だけ', test: (x) => x.sshVer('R1') === '2.0' },
+      { label: 'PC1 から R1 に、SSH(admin / sample-pass1)で入れる', test: (x) => x.login('PC1', '192.168.1.1', 'ssh', 'admin', 'sample-pass1').ok },
+      { label: 'R1 は telnet を断る', test: (x) => x.dev('R1').login.vty.slice(0, 5).every((v) => !v.telnet && v.ssh && v.login === 'local') },
+    ],
+    hints: [
+      '鍵の名前は「機器の名前.ドメイン名」になるので、先に <code>ip domain-name example.local</code>。そのあと <code>crypto key generate rsa</code> で、長さを聞かれたら <code>2048</code>',
+      'ユーザーは <code>username admin privilege 15 secret sample-pass1</code>。<code>password</code> だと、設定を見た人に読まれます',
+      '入口は <code>line vty 0 4</code> に入って <code>login local</code> と <code>transport input ssh</code>。<code>login</code> だけだと回線のパスワードを聞く設定で、SSH では使えません',
+      '<code>show ip ssh</code> で動いているか、PC1 から入った後に <code>show users</code> で、だれが入っているかを確かめます',
+    ],
+    answer: [
+      { dev: 'R1', cli: ['enable', 'configure terminal', 'ip domain-name example.local', 'username admin privilege 15 secret sample-pass1', 'crypto key generate rsa modulus 2048', 'ip ssh version 2', 'line vty 0 4', 'login local', 'transport input ssh', 'end', 'show ip ssh'] },
+      { dev: 'PC1', cli: ['ssh admin@192.168.1.1', 'yes', 'sample-pass1', 'show users', 'exit'] },
+    ],
+  },
+  {
+    id: 'trouble-ssh',
+    kind: '故障',
+    level: 3,
+    title: '管理者の PC から R1 に SSH で入れない',
+    goal: [
+      'R1 は「管理者の PC1(<code>192.168.1.10</code>)だけが、SSH で入れる」ように設定したはずなのに、PC1 からも入れない。ping は通る',
+      '原因は <b>2つ</b>(どちらも R1 の設定)。PC1 から <code>ssh admin@192.168.1.1</code>(パスワード <code>sample-pass1</code>)で入れるようにする',
+      '<b>PC2 からは入れないまま</b>、telnet も止めたままにする。R1 の画面(コンソール)は、直接開ける',
+      'ヒントになるコマンド: R1 で <code>show ip ssh</code>、<code>show access-lists</code>、<code>show running-config | section line vty</code>',
+    ],
+    build(b) {
+      const { r1 } = b.sshTopo();
+      b.sshOn(r1, 'admin', 'sample-pass1');
+      b.acl(r1, '10', 'standard', ['permit host 192.168.1.1']);
+      r1.login.vty.forEach((v) => Object.assign(v, { login: 'line', password: 'sample-pass1', telnet: false, acl: '10' }));
+    },
+    checks: [
+      { label: 'PC1 から R1 に、SSH(admin / sample-pass1)で入れる', test: (x) => x.login('PC1', '192.168.1.1', 'ssh', 'admin', 'sample-pass1').ok },
+      { label: 'PC2 からの SSH は、R1 が断る', test: (x) => x.login('PC2', '192.168.1.1', 'ssh', 'admin', 'sample-pass1').stage === 'tcp' && x.pingIp('PC2', '192.168.1.1') },
+      { label: 'R1 は telnet を断る', test: (x) => x.dev('R1').login.vty.every((v) => !v.telnet) },
+      { fault: true, label: 'ACL 10 が、PC1 ではなく R1 自身のアドレスを許可していた', test: (x) => x.dev('R1').login.vty.slice(0, 5).every((v) => v.acl) && x.login('PC1', '192.168.1.1', 'ssh', 'admin', 'sample-pass1').stage !== 'tcp' },
+      { fault: true, label: 'vty が login のままで、username のユーザーを見ていなかった(login local にする)', test: (x) => x.dev('R1').login.vty.slice(0, 5).every((v) => v.login === 'local') },
+    ],
+    hints: [
+      'PC1 で SSH すると「Connection refused」。届いてはいるけれど、R1 が断っています。鍵が無い? 方法が違う? それとも送信元で断っている?',
+      '<code>show access-lists</code> の ACL 10 を見ます。<code>access-class</code> の ACL は「入ってくる側(送信元)」のアドレスで決めます',
+      'つながるようになっても、正しいパスワードで「Permission denied」。vty が <code>login</code> だと、回線のパスワードの設定です。SSH はユーザー名で確かめるので…',
+    ],
+    answer: [
+      { dev: 'PC1', cli: ['ssh admin@192.168.1.1'] },
+      { dev: 'R1', cli: ['enable', 'show ip ssh', 'show access-lists', 'configure terminal', 'no access-list 10', 'access-list 10 permit host 192.168.1.10', 'line vty 0 4', 'login local', 'end'] },
+      { dev: 'PC1', cli: ['ssh admin@192.168.1.1', 'yes', 'sample-pass1', 'show users', 'exit'] },
+    ],
+  },
+  {
     id: 'wlan-basic',
     kind: '設定',
     level: 2,
@@ -1968,6 +2036,23 @@ function exBuilder(ids) {
       b.link(b.server('SV', 860, 100, '10.0.0.10', '255.255.255.0', '10.0.0.1', '53,80'), 'NIC', r1, 'Gi0/1');
       return { sw, sw2, r1 };
     },
+    // PC1・PC2 ─ SW1(管理用 192.168.1.2)─ R1
+    sshTopo() {
+      const sw = b.sw('SW1', 560, 270);
+      const r1 = b.router('R1', 720, 120);
+      b.mgmt(sw, '192.168.1.2');
+      sw.ios.defaultGateway = '192.168.1.1';
+      b.ip(r1, 'Gi0/0', '192.168.1.1', '255.255.255.0');
+      b.link(sw, 'Fa0/8', r1, 'Gi0/0');
+      b.link(b.pc('PC1', 480, 420, '192.168.1.10', '255.255.255.0', '192.168.1.1'), 'NIC', sw, 'Fa0/1');
+      b.link(b.pc('PC2', 680, 420, '192.168.1.20', '255.255.255.0', '192.168.1.1'), 'NIC', sw, 'Fa0/3');
+      return { sw, r1 };
+    },
+    // SSH を使えるようにしておく(vty の設定は別に入れる)
+    sshOn(d, user, pass) {
+      Object.assign(d.login, { domain: 'example.local', sshVer: 2, rsa: { bits: 2048, name: `${d.name}.example.local`, id: `${d.id}-2048-${Date.now()}` } });
+      d.login.users.push({ name: user, priv: 15, pass, hash: '', kind: 'secret' });
+    },
     // PC1 ─ SW1(管理用 192.168.1.2)─ R1 ─ SV(10.0.0.10。NTP と Syslog のサービス)
     logTopo() {
       const sw = b.sw('SW1', 520, 270);
@@ -2227,6 +2312,9 @@ function exContext(ids) {
     arpTrusted: (sw) => dev(sw).ports.filter((p) => N.daiTrusted(dev(sw), p)).map((p) => p.name).join(','),
     arpPermit: (sw, ip, mac) => dev(sw).arpAcls.some((a) => a.entries.some((e) => e.action === 'permit' && e.mac === mac && N.wildcardMatch(ip, e.ip, e.wc))),
     spoofing: (name, ip) => dev(name).arpSpoof.enabled && dev(name).arpSpoof.ip === ip,
+    // 動いている SSH のバージョン / telnet・SSH でログインできるか({ ok, priv, stage, why })
+    sshVer: (name) => N.sshVersion(dev(name)),
+    login: (a, ip, proto, user, pass) => N.loginTry(...all(), dev(a).id, ip, proto, user, pass),
     // NTP で合わせている相手(していなければ空)/ ログに日付と時刻が付くか / ログがサーバーに届くか / UDP のその番号が届くか
     ntpRef(name) {
       const s = N.ntpState(dev(name));

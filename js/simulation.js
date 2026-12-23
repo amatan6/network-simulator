@@ -4,7 +4,7 @@
  * app.js / console.js / ios.js からは simStart(jobs) を呼ぶ(モードが OFF なら何もしない)
  */
 
-const SIM_COLORS = { ARP: '#0891b2', ICMP: '#7c3aed', TCP: '#2563eb', DNS: '#be185d', DHCP: '#15803d', NDP: '#0891b2', ICMPv6: '#7c3aed', EAPOL: '#b45309', RADIUS: '#9333ea', NTP: '#0f766e', SYSLOG: '#a16207' };
+const SIM_COLORS = { ARP: '#0891b2', ICMP: '#7c3aed', TCP: '#2563eb', DNS: '#be185d', DHCP: '#15803d', NDP: '#0891b2', ICMPv6: '#7c3aed', EAPOL: '#b45309', RADIUS: '#9333ea', NTP: '#0f766e', SYSLOG: '#a16207', SSH: '#15803d', TELNET: '#b91c1c' };
 const SIM_SPEEDS = { slow: 1800, normal: 1000, fast: 450 };
 
 const sim = {
@@ -50,7 +50,7 @@ function simJobTitle(job) {
   const to = job.dstId ? getDevice(job.dstId).name : job.dstIp;
   return {
     icmp: () => `${from.name} → ${to} に ping`,
-    tcp: () => `${from.name} → ${to} の TCP/${job.port} に接続`,
+    tcp: () => (job.login ? `${from.name} → ${to} に ${job.login.proto === 'ssh' ? 'SSH' : 'telnet'} でログイン` : `${from.name} → ${to} の TCP/${job.port} に接続`),
     dns: () => `${from.name} が ${job.name} を名前解決`,
     dhcp: () => `${from.name} が DHCP でアドレスを取得`,
     icmp6: () => `${from.name} → ${to} に ping(IPv6)`,

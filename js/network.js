@@ -183,6 +183,7 @@ function normalizeDevice(device) {
   normalizeSnoop(device); // js/snoop.js
   normalizeArp(device); // js/arp.js
   normalizeTimelog(device); // js/timelog.js
+  normalizeLogin(device); // js/login.js
   normalizeV6(device); // js/ipv6.js
   if (device.type === 'ws3') {
     const d = defaultWs3();
@@ -2515,7 +2516,7 @@ function exchange(net, srcIf, dIf, dDev, kind, forwardFn) {
   simNote({ start: 'reply', dev: dDev.id }, net);
   const reply = l3Reply(net, dDev, back);
   net.pkt = null;
-  return { forward, reply, notes: net.natNotes };
+  return { forward, reply, notes: net.natNotes, seen: back.ip }; // seen: 相手から見た送信元
 }
 
 // ACL の行の一覧(設定パネル・解答確認用)
@@ -3267,21 +3268,17 @@ function tcpTest(devices, connections, srcDeviceId, dstIp, port) {
         srcIp,
       };
     }
-    let open = new Set();
-    let what = '';
-    if (isHost(dDev)) open = parsePortList(dDev.openPorts);
-    if (dDev.type === 'ws3') {
-      open = new Set([53, 80]);
-      what = '(WS3はDNS中継の53番と、設定画面の80番で待ち受け)';
-    }
-    const ok = open.has(port);
+    const { open: ok, what } = tcpListen(dDev, port, ex.seen); // js/login.js
     const natText = ex.notes.length ? `。NAT: ${ex.notes.join('、')}` : '';
     return {
       success: ok,
       pingOk: ping.success,
       message: ok
         ? `${dDev.name}(${dstIp}) の TCP/${port} に接続できました${what}${natText}`
-        : `${dDev.name}(${dstIp}) は TCP/${port} で待ち受けていません(接続を拒否)${what || (isHost(dDev) ? '。待ち受けポートは機器の設定で変えられます' : '')}`,
+        : `${dDev.name}(${dstIp}) は TCP/${port} で待ち受けていません(接続を拒否)${what}`,
+      reach: true,
+      dev: dDev,
+      seen: ex.seen,
       devicePath: pathToDeviceIds(joinPaths(ex.forward.portPath, ex.reply.portPath)),
       portPath: ex.forward.portPath,
       replyPortPath: ex.reply.portPath,
@@ -3699,6 +3696,8 @@ function routerPing(devices, connections, routerId, dstIp, kind = { proto: 'icmp
   return {
     success: true,
     message: `${router.name}(${srcIf.ip}) → ${dDev.name}(${dstIp}) 疎通成功`,
+    dstId: dDev.id,
+    seen: ex.seen,
     srcIp: srcIf.ip,
     hops,
     devicePath: pathToDeviceIds(joinPaths(forward.portPath, reply.portPath)),

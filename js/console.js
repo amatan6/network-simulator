@@ -17,6 +17,7 @@ const QUICK_COMMANDS = [
   'Test-NetConnection 8.8.8.8 -Port 443',
   'netsh wlan show interfaces',
   'arp -a',
+  'ssh admin@192.168.1.1',
 ];
 
 const HELP_LINES = [
@@ -34,6 +35,8 @@ const HELP_LINES = [
   '  netsh wlan show networks [mode=bssid]   見えているWi-Fiの一覧',
   '  netsh lan show interfaces               有線の 802.1X 認証の結果(netsh lan reconnect で認証をやり直す)',
   '  Test-NetConnection <IP|名前> -Port <番号>   TCPのポートにつながるか(tnc でもOK)',
+  '  ssh <ユーザー名>@<IP>                   ルーター/スイッチに SSH で入る(暗号化される。exit で戻る)',
+  '  telnet <IP>                             ルーター/スイッチに telnet で入る(中身がそのまま流れる)',
   '  getmac / hostname / ver / cls / exit',
 ];
 
@@ -43,12 +46,58 @@ function hasConsole(device) {
   return Boolean(device) && (isHostDevice(device) || isIosDevice(device) || window.NetLogic.isAirDevice(device));
 }
 
+const vtyNow = new Map(); // 機器ID -> 今コマンドを実行しているリモートの画面(cs)。その間 getConsole はこれを返す
+
+// 機器の画面(コンソール)。リモート(telnet / SSH)から実行中は、リモートの画面
+function getConsole(device) {
+  return vtyNow.get(device.id) || ownConsole(device);
+}
+
+// 窓に今出ている画面: リモートに入っていれば、その一番先 { dev, cs }
+function consoleTop(device) {
+  let top = { dev: device, cs: ownConsole(device) };
+  while (top.cs.remote) top = { dev: top.cs.remote.target, cs: top.cs.remote.cs };
+  return top;
+}
+
+// その画面が今の画面だということにして fn を実行する(入力欄の表示・補完など、すぐ終わるもの用)
+function peekConsole(top, fn) {
+  const prev = vtyNow.get(top.dev.id);
+  if (top.cs.session) vtyNow.set(top.dev.id, top.cs);
+  else vtyNow.delete(top.dev.id);
+  try {
+    return fn();
+  } finally {
+    if (prev) vtyNow.set(top.dev.id, prev);
+    else vtyNow.delete(top.dev.id);
+  }
+}
+
+// コマンドの実行用。同じ機器で別の画面のコマンドが動いていたら、終わるのを待つ
+async function onConsole(top, fn) {
+  const { id } = top.dev;
+  while (vtyNow.has(id) || (top.cs.session && ownConsole(top.dev).busy)) await sleep(30);
+  if (!top.cs.session) return fn();
+  vtyNow.set(id, top.cs);
+  try {
+    return await fn();
+  } finally {
+    if (vtyNow.get(id) === top.cs) vtyNow.delete(id);
+  }
+}
+
+// この機器の画面を出している窓の機器(リモートから実行中なら、つないだ側の PC など)
+function consoleWindow(device) {
+  const cs = vtyNow.get(device.id);
+  return cs ? getDevice(cs.session.hostId) || device : device;
+}
+
 function consolePrompt(device) {
   if (window.NetLogic.isAirDevice(device)) return airPrompt(device);
   return isIosDevice(device) ? iosPrompt(device) : 'C:\\>';
 }
 
-function getConsole(device) {
+function ownConsole(device) {
   if (!consoleState[device.id]) {
     consoleState[device.id] = {
       lines: isIosDevice(device)
@@ -74,14 +123,18 @@ function consoleLineClass(t) {
   if (/^%[A-Z0-9]+-\d-/.test(t)) return 'c-sys';
   if (/^%|^ *\^$|Success rate is 0 percent|^Bad mask|^Translating "/.test(t)) return 'c-err';
   if (/Success rate is [1-9]|^\[OK\]$/.test(t)) return 'c-ok';
-  if (/タイムアウト|失敗|エラー|見つかりません|見つけられません|認識されていません|解決できません|拒否|failed|: False|警告|切断されました|接続されていません|Non-existent|使用していません/.test(t)) return 'c-err';
+  if (/タイムアウト|失敗|エラー|見つかりません|見つけられません|認識されていません|解決できません|拒否|failed|: False|警告|切断されました|refused|timed out|denied|Host key verification|versions differ|接続されていません|Non-existent|使用していません/.test(t)) return 'c-err';
   if (/からの応答|: True|トレースを完了|権限のない回答|接続されました|^名前:|^Address:/.test(t)) return 'c-ok';
   return '';
 }
 
+function quickHtml(device) {
+  const list = isIosDevice(device) ? IOS_QUICK[device.layer3 ? 'l3switch' : device.type] : AIR_QUICK[device.type] || QUICK_COMMANDS;
+  return list.map((c) => `<button class="cmd-quick-btn" data-cmd="${escapeHtml(c)}">${escapeHtml(c)}</button>`).join('');
+}
+
 function consoleBodyHtml(device, docked) {
   const ios = isIosDevice(device);
-  const quick = (ios ? IOS_QUICK[device.layer3 ? 'l3switch' : device.type] : AIR_QUICK[device.type] || QUICK_COMMANDS).map((c) => `<button class="cmd-quick-btn" data-cmd="${escapeHtml(c)}">${escapeHtml(c)}</button>`).join('');
   return `<div class="console${docked ? ' docked' : ''}" data-dev="${device.id}">
     <div class="cmd-bar">
       ${docked ? '' : '<button class="cmd-big" title="画面の下に大きく開く">⤢ 大きく開く</button>'}
@@ -90,7 +143,7 @@ function consoleBodyHtml(device, docked) {
     </div>
     <pre class="cmd-out"></pre>
     <div class="cmd-line"><span class="cmd-prompt">${escapeHtml(consolePrompt(device))}</span><input class="cmd-input" autocomplete="off" spellcheck="false" placeholder="${ios ? '? でコマンド一覧 / Tab で補完' : 'help でコマンド一覧'}"></div>
-    <div class="cmd-quick">${quick}</div>
+    <div class="cmd-quick" data-for="${device.id}">${quickHtml(device)}</div>
   </div>`;
 }
 
@@ -105,83 +158,106 @@ function renderConsole(device) {
 }
 
 function paintConsole(device) {
-  const cs = getConsole(device);
-  const html = cs.lines.map((line) => {
+  paintWindow(consoleWindow(device));
+}
+
+function paintWindow(device) {
+  const own = ownConsole(device);
+  const top = consoleTop(device);
+  const [prompt, ask] = peekConsole(top, () => [consolePrompt(top.dev), isIosDevice(top.dev) && iosState(top.dev).pending]);
+  const secret = Boolean(ask) && (ask === 'enable' || Boolean(ask.secret));
+  const html = own.lines.map((line) => {
     const t = typeof line === 'string' ? line : line.text;
     const c = typeof line === 'string' ? consoleLineClass(t) : line.cls;
     return c ? `<span class="${c}">${escapeHtml(t)}</span>` : escapeHtml(t);
   }).join('\n');
-  const prompt = consolePrompt(device);
-  const secret = isIosDevice(device) && Boolean(iosState(device).pending);
   document.querySelectorAll(`.console[data-dev="${device.id}"]`).forEach((el) => {
     const out = el.querySelector('.cmd-out');
     out.innerHTML = html;
     out.scrollTop = out.scrollHeight;
     el.querySelector('.cmd-prompt').textContent = prompt;
     el.querySelector('.cmd-input').type = secret ? 'password' : 'text';
-    el.querySelector('.cmd-stop').disabled = !cs.busy;
-    el.classList.toggle('busy', cs.busy);
+    el.querySelector('.cmd-stop').disabled = !(own.busy || top.cs.busy);
+    el.classList.toggle('busy', own.busy || top.cs.busy);
+    const quick = el.querySelector('.cmd-quick');
+    if (quick.dataset.for !== top.dev.id) { // リモートに入ったら、ボタンも相手の機器のものにする
+      quick.dataset.for = top.dev.id;
+      quick.innerHTML = quickHtml(top.dev);
+    }
   });
 }
 
 function bindConsoleIn(root, device) {
   const el = root.querySelector(`.console[data-dev="${device.id}"]`);
   if (!el) return;
-  const cs = getConsole(device);
   const input = el.querySelector('.cmd-input');
-  const ios = isIosDevice(device);
-  if (ios) {
-    // ? は打った瞬間にヘルプを出す(IOS と同じ。貼り付け・IME 入力でも効くよう input でも拾う)
-    input.addEventListener('input', () => {
-      if (iosState(device).pending || !input.value.endsWith('?')) return;
-      input.value = input.value.slice(0, -1);
-      iosHelpKey(device, input.value);
-    });
-  }
+  // 今出ている画面(リモートに入ると変わるので、そのつど調べる)
+  const now = () => {
+    const top = consoleTop(device);
+    const ios = isIosDevice(top.dev);
+    return { ...top, ios, top, ask: ios && peekConsole(top, () => iosState(top.dev).pending) };
+  };
+  // ? は打った瞬間にヘルプを出す(IOS と同じ。貼り付け・IME 入力でも効くよう input でも拾う)
+  input.addEventListener('input', () => {
+    const t = now();
+    if (!t.ios || t.ask || !input.value.endsWith('?')) return;
+    input.value = input.value.slice(0, -1);
+    const text = input.value;
+    onConsole(t.top, () => iosHelpKey(t.dev, text));
+  });
   input.addEventListener('keydown', (e) => {
-    if (ios && e.key === 'Tab') {
+    const t = now();
+    const { cs } = t;
+    if (t.ios && e.key === 'Tab') {
       e.preventDefault();
-      const v = iosComplete(device, input.value);
+      const v = t.ask ? null : peekConsole(t.top, () => iosComplete(t.dev, input.value));
       if (v) input.value = v;
       return;
     }
-    if (ios && e.ctrlKey && (e.key === 'z' || e.key === 'Z')) {
+    if (t.ios && e.ctrlKey && (e.key === 'z' || e.key === 'Z')) {
       e.preventDefault();
       input.value = '';
-      iosCtrlZ(device);
+      peekConsole(t.top, () => iosCtrlZ(t.dev));
       return;
     }
+    const ctrlC = (e.key === 'c' || e.key === 'C') && e.ctrlKey && input.selectionStart === input.selectionEnd;
     if (e.key === 'Enter') {
       if (cs.busy) return;
       const cmd = input.value;
       input.value = '';
       runCommand(device, cmd);
-    } else if ((e.key === 'c' || e.key === 'C') && e.ctrlKey && cs.busy && input.selectionStart === input.selectionEnd) {
+    } else if (ctrlC && cs.busy) {
       cs.stop = true;
       e.preventDefault();
-    } else if (e.key === 'ArrowUp' && cs.history.length) {
+    } else if (ctrlC && t.ask && cs.session) { // ログインの途中でやめる
+      input.value = '';
+      closeRemote(cs.session, 'exit');
+      e.preventDefault();
+    } else if (e.key === 'ArrowUp' && cs.history.length && !t.ask) {
       cs.histIdx = Math.max(0, cs.histIdx - 1);
       input.value = cs.history[cs.histIdx];
       e.preventDefault();
-    } else if (e.key === 'ArrowDown' && cs.history.length) {
+    } else if (e.key === 'ArrowDown' && cs.history.length && !t.ask) {
       cs.histIdx = Math.min(cs.history.length, cs.histIdx + 1);
       input.value = cs.history[cs.histIdx] || '';
       e.preventDefault();
     }
   });
-  el.querySelectorAll('.cmd-quick-btn').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      if (!cs.busy) runCommand(device, ios ? iosQuickCommand(device, btn.dataset.cmd) : btn.dataset.cmd);
-    });
+  el.querySelector('.cmd-quick').addEventListener('click', (e) => {
+    const btn = e.target.closest('.cmd-quick-btn');
+    const t = now();
+    if (!btn || t.cs.busy || t.ask) return;
+    const { cmd } = btn.dataset;
+    runCommand(device, t.ios ? peekConsole(t.top, () => iosQuickCommand(t.dev, cmd)) : cmd);
   });
-  el.querySelector('.cmd-stop').addEventListener('click', () => { cs.stop = true; });
+  el.querySelector('.cmd-stop').addEventListener('click', () => { now().cs.stop = true; });
   el.querySelector('.cmd-clear').addEventListener('click', () => {
-    cs.lines = [];
-    paintConsole(device);
+    ownConsole(device).lines.length = 0; // リモートの画面と同じ入れ物なので、入れ替えずに空にする
+    paintWindow(device);
   });
   const big = el.querySelector('.cmd-big');
   if (big) big.addEventListener('click', () => openDock(device));
-  paintConsole(device);
+  paintWindow(device);
 }
 
 // app.js の bindConfigEvents から呼ばれる
@@ -192,12 +268,13 @@ function bindConsole(device) {
 }
 
 function setConsoleInput(device, text) {
-  document.querySelectorAll(`.console[data-dev="${device.id}"] .cmd-input`).forEach((input) => {
+  document.querySelectorAll(`.console[data-dev="${consoleWindow(device).id}"] .cmd-input`).forEach((input) => {
     input.value = text;
   });
 }
 
-function focusConsole(device) {
+function focusConsole(target) {
+  const device = consoleWindow(target);
   const dock = document.getElementById('console-dock');
   const scope = dockDeviceId === device.id ? dock : configContentEl;
   const input = scope && scope.querySelector(`.console[data-dev="${device.id}"] .cmd-input`);
@@ -242,7 +319,7 @@ function updateDock() {
     return;
   }
   document.getElementById('dock-title').textContent = dockTitle(device);
-  paintConsole(device);
+  paintWindow(device);
 }
 
 function initDock() {
@@ -807,8 +884,12 @@ async function cmdGetmac(device) {
 }
 
 async function runCommand(device, raw) {
+  if (ownConsole(device).remote) { // telnet / SSH で、ほかの機器に入っている
+    await runRemote(device, raw); // js/login-ui.js
+    return;
+  }
   if (isIosDevice(device)) {
-    await runIosCommand(device, raw);
+    await onConsole({ dev: device, cs: ownConsole(device) }, () => runIosCommand(device, raw));
     return;
   }
   if (window.NetLogic.isAirDevice(device)) {
@@ -836,7 +917,7 @@ async function runCommand(device, raw) {
         await say(device, ...HELP_LINES);
         break;
       case 'cls':
-        cs.lines = [];
+        cs.lines.length = 0;
         break;
       case 'ipconfig':
         await cmdIpconfig(device, args);
@@ -868,6 +949,10 @@ async function runCommand(device, raw) {
       case 'tnc':
         await cmdTestNetConnection(device, args);
         break;
+      case 'ssh':
+      case 'telnet':
+        await cmdRemote(device, cmd.toLowerCase(), args); // js/login-ui.js
+        break;
       case 'getmac':
         await cmdGetmac(device);
         break;
@@ -888,7 +973,7 @@ async function runCommand(device, raw) {
         );
     }
   } finally {
-    if (cs.lines.length) cs.lines.push('');
+    if (cs.lines.length && !cs.remote) cs.lines.push('');
     cs.busy = false;
     cs.stop = false;
     paintConsole(device);

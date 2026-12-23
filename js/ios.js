@@ -29,9 +29,10 @@ const IOS_MODE_SUFFIX = {
   dhcp: '(dhcp-config)#',
   radius: '(config-radius-server)#',
   'arp-nacl': '(config-arp-nacl)#',
+  line: '(config-line)#',
 };
 
-const IOS_SUB_MODES = ['if', 'range', 'subif', 'svi', 'vlan', 'router', 'nacl-std', 'nacl-ext', 'dhcp', 'radius', 'arp-nacl'];
+const IOS_SUB_MODES = ['if', 'range', 'subif', 'svi', 'vlan', 'router', 'nacl-std', 'nacl-ext', 'dhcp', 'radius', 'arp-nacl', 'line'];
 
 // [入力の先頭, 機器上の略称, 正式名]
 const IF_TYPES = [
@@ -43,15 +44,23 @@ function isIosDevice(device) {
   return Boolean(device) && (device.type === 'router' || device.type === 'switch');
 }
 
+// user: ログインしたユーザー名 / priv: その権限レベル
+function newIosState() {
+  return { mode: 'user', ports: [], subId: null, vlans: [], pending: null, tries: 0, arp: new Set(), user: '', priv: 1 };
+}
+
 function iosState(device) {
   const cs = getConsole(device);
-  if (!cs.ios) cs.ios = { mode: 'user', ports: [], subId: null, vlans: [], pending: null, tries: 0, arp: new Set() };
+  if (!cs.ios) {
+    cs.ios = newIosState();
+    consoleLogin(device, cs); // js/login-ui.js
+  }
   return cs.ios;
 }
 
 function iosPrompt(device) {
   const st = iosState(device);
-  if (st.pending) return st.pending.text || 'Password: ';
+  if (st.pending) return st.pending === 'enable' ? 'Password: ' : st.pending.text;
   return device.name + IOS_MODE_SUFFIX[st.mode];
 }
 
@@ -314,6 +323,7 @@ function iosShowTree(device, priv) {
   if (sw) iosAddDhcpKey(k, 'snooping', iosSnoopShowKey()); // js/snoop-ui.js
   if (sw) iosDaiShowKeys(k); // js/arp-ui.js
   iosTimelogShowKeys(k); // js/timelog-ui.js
+  iosLoginShowKeys(k, device, priv); // js/login-ui.js
   if (priv) {
     k['running-config'] = { h: '今動いている設定', run: showRunningConfig };
     k['startup-config'] = { h: '保存済みの設定(起動時に読み込む)', run: showStartupConfig };
@@ -379,6 +389,7 @@ function iosExecTree(device, priv) {
     if (device.type === 'switch') iosDaiExecKeys(k); // js/arp-ui.js
     iosTimelogExecKeys(k); // js/timelog-ui.js
   }
+  iosLoginExecKeys(k, priv); // js/login-ui.js
   return { k };
 }
 
@@ -518,6 +529,7 @@ function iosConfigTree(device) {
     iosDaiConfigKeys(k); // js/arp-ui.js
   }
   iosTimelogConfigKeys(k); // js/timelog-ui.js
+  iosLoginConfigKeys(k, device); // js/login-ui.js
   return { k };
 }
 
@@ -825,6 +837,7 @@ function iosTree(device, mode) {
   if (mode === 'dhcp') return iosDhcpPoolTree();
   if (mode === 'radius') return iosRadiusTree();
   if (mode === 'arp-nacl') return iosArpAclTree();
+  if (mode === 'line') return iosLineTree(); // js/login-ui.js
   return iosInterfaceTree(device, mode);
 }
 
@@ -1022,7 +1035,7 @@ function iosCtrlZ(device) {
   if (cs.busy || !iosInConfig(st)) return;
   cs.lines.push({ text: `${iosPrompt(device)}^Z`, cls: 'c-prompt' });
   st.mode = 'priv';
-  iosMsg(device, '%SYS-5-CONFIG_I: Configured from console by console');
+  iosMsg(device, `%SYS-5-CONFIG_I: Configured from console by ${configBy(device)}`);
   paintConsole(device);
 }
 
@@ -1051,7 +1064,7 @@ async function runIosCommand(device, raw) {
   if (st.pending && st.pending.run) {
     const ask = st.pending;
     st.pending = null;
-    cs.lines.push({ text: ask.text + raw.trim(), cls: 'c-prompt' });
+    cs.lines.push({ text: ask.secret ? ask.text : ask.text + raw.trim(), cls: 'c-prompt' });
     cs.busy = true;
     cs.stop = false;
     try {
@@ -1120,6 +1133,11 @@ async function iosEnable(c) {
     c.st.tries = 0;
     return;
   }
+  if (c.cs.session) { // リモートからは、enable secret が無いと上がれない
+    await iosOut(c.device, '% No password set');
+    log(`💡 ${c.device.name}: enable secret が決まっていないので、リモートからは特権モード(#)に上がれません。コンソールで enable secret を入れるか、ユーザーを privilege 15 にします`);
+    return;
+  }
   c.st.mode = 'priv';
 }
 
@@ -1128,8 +1146,13 @@ async function iosDisable(c) {
 }
 
 async function iosLogout(c) {
-  c.st.mode = 'user';
+  if (c.cs.session) {
+    closeRemote(c.cs.session, 'exit'); // js/login-ui.js
+    return;
+  }
+  Object.assign(c.st, { mode: 'user', user: '', priv: 1 });
   await iosOut(c.device, '', '', `${c.device.name} con0 is now available`, '', '', '', 'Press RETURN to get started.', '');
+  consoleLogin(c.device, c.cs);
 }
 
 async function iosConfigure(c) {
@@ -1139,7 +1162,7 @@ async function iosConfigure(c) {
 
 function iosEnd(c) {
   c.st.mode = 'priv';
-  iosMsg(c.device, '%SYS-5-CONFIG_I: Configured from console by console');
+  iosMsg(c.device, `%SYS-5-CONFIG_I: Configured from console by ${configBy(c.device)}`);
   return Promise.resolve();
 }
 
@@ -1659,7 +1682,7 @@ function iosRouteConfigLines(device) {
 
 function iosRunningConfig(device) {
   const N = window.NetLogic;
-  const L = ['!', 'version 15.2', ...iosStampLines(device), '!', `hostname ${device.name}`, '!', ...iosTimelogHeadLines(device)];
+  const L = ['!', 'version 15.2', ...iosStampLines(device), '!', `hostname ${device.name}`, '!', ...iosTimelogHeadLines(device), ...iosLoginHeadLines(device)];
   if (device.ios.enableSecret) L.push(`enable secret 5 ${fakeMd5Crypt(device.ios.enableSecret)}`, '!');
   if (!device.ios.domainLookup) L.push('no ip domain-lookup', '!');
   const l3 = N.isL3Switch(device);
@@ -1719,7 +1742,8 @@ function iosRunningConfig(device) {
       L.push('!');
     });
     if (N.isValidIp(device.ios.defaultGateway)) L.push(`ip default-gateway ${device.ios.defaultGateway}`, '!');
-    if (l3) L.push(...iosOspfConfigLines(device), ...iosRouteConfigLines(device), '!', ...iosAclConfigLines(device));
+    if (l3) L.push(...iosOspfConfigLines(device), ...iosRouteConfigLines(device), '!');
+    L.push(...iosAclConfigLines(device));
     const m = ensureMirror(device);
     const name = (id) => (iosPortById(device, id) || {}).name;
     if (m.sourcePorts.length) L.push(`monitor session 1 source interface ${m.sourcePorts.map(name).filter(Boolean).join(' , ')}`);
@@ -1728,7 +1752,7 @@ function iosRunningConfig(device) {
     L.push(...iosRadiusLines(device));
   }
   L.push(...iosTimelogTailLines(device)); // js/timelog-ui.js
-  L.push('line con 0', '!', 'line vty 0 4', ' login', '!', 'end');
+  L.push(...iosLineLines(device), 'end'); // js/login-ui.js
   return L;
 }
 

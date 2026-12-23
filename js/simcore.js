@@ -638,7 +638,8 @@ function simIcmp(net, b, o) {
 
 function simTcp(net, b, o) {
   const src = net.deviceMap.get(o.srcId);
-  const { result: r, trace } = simRun(() => tcpTest(net.devices, net.connections, o.srcId, o.dstIp, o.port));
+  const { result: r, trace } = simRun(() => tcpFrom(net.devices, net.connections, o.srcId, o.dstIp, o.port)); // js/login.js
+  if (r.self) return { success: r.success, message: r.message };
   const start = trace.find((t) => t.start === 'forward' && t.pkt.proto === 'tcp');
   const rStart = trace.find((t) => t.start === 'reply' && t.pkt.proto === 'tcp');
   const srcIp = (start && start.pkt.src) || r.srcIp;
@@ -665,6 +666,13 @@ function simTcp(net, b, o) {
   });
   if (!ok || refused) return r;
   b.walk({ ...base, ...go, info: (k) => `ACK → ${k.dst}:${o.port}`, l4: l4(49152, o.port, 'ACK'), flow: 'tcp-go', okNote: '3ウェイハンドシェイク完了。ここから通信できる' });
+  if (o.login) {
+    simLoginTalk((out, type, info, body, okNote) => b.walk({
+      ...base, type, info, okNote, flow: out ? 'tcp-go' : 'tcp-back', l4: [...l4(out ? 49152 : o.port, out ? o.port : 49152, 'PSH, ACK'), ['中身', body]],
+      ...(out ? go : { path: r.replyPortPath, pkt: { src: back.src, dst: back.dst }, trace: simPhaseTrace(trace, 'tcp', true), rewrite: rw.back }),
+    }), o.login);
+    return { ...r, success: o.login.ok, message: o.login.ok ? `${r.dev.name} にログインできました` : `${r.dev.name} にログインできませんでした: ${o.login.why || ''}` };
+  }
   return r;
 }
 
