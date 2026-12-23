@@ -28,10 +28,15 @@ function normalizeSnoop(device) {
   if (device.dhcp) device.dhcp.relayTrustAll = Boolean(device.dhcp.relayTrustAll);
 }
 
+// "1,10-12" → [1, 10, 11, 12](空なら、どの VLAN も入らない)
+function vlanNumbers(text) {
+  const set = text ? parseVlanList(text) : null;
+  return set && set !== 'all' ? [...set].sort((a, b) => a - b) : [];
+}
+
 // 対象の VLAN の一覧(空なら、どの VLAN でも動かない)
 function snoopVlans(sw) {
-  const set = sw.snoop && sw.snoop.vlans ? parseVlanList(sw.snoop.vlans) : null;
-  return set && set !== 'all' ? [...set].sort((a, b) => a - b) : [];
+  return vlanNumbers(sw.snoop && sw.snoop.vlans);
 }
 
 // 番号の一覧 → "1,10-12"
@@ -143,6 +148,11 @@ function snoopOpt82Block(net, router, cfg, ifName, opt82) {
   if (!opt82 || opt82 === router.id || router.dhcp.relayTrustAll || (cfg && cfg.relayTrusted)) return '';
   const by = net.deviceMap.get(opt82);
   return `${router.name} ${ifName} は、オプション82付きで giaddr が 0 の Discover を捨てる(オプション82は ${by.name} が付けた。${by.name} で no ip dhcp snooping information option、または ${router.name} で ip dhcp relay information trust-all)`;
+}
+
+// バインディング表に載る場所(アドレスを配ったときに dhcpInfo.bind へ残す。ARP の検査(js/arp.js)が見る)
+function snoopSeats(up) {
+  return up.seen.filter((s) => !s.trusted).map((s) => ({ sw: s.sw.id, vlan: s.vlan, port: s.port.id }));
 }
 
 /**

@@ -11,7 +11,7 @@
 const IOS_QUICK = {
   l3switch: ['enable', 'configure terminal', 'show ip interface brief', 'show ip route', 'show vlan brief', 'show interfaces trunk', 'show interfaces status', 'show ip ospf neighbor', 'show ip dhcp binding', 'show standby brief', 'show spanning-tree', 'show running-config', 'end'],
   router: ['enable', 'configure terminal', 'show ip interface brief', 'show ip route', 'show ip ospf neighbor', 'show access-lists', 'show ip nat translations', 'show ip dhcp binding', 'show standby brief', 'show ipv6 interface brief', 'show ipv6 route', 'show running-config', 'end'],
-  switch: ['enable', 'configure terminal', 'show vlan brief', 'show interfaces trunk', 'show spanning-tree', 'show etherchannel summary', 'show mac address-table', 'show ip dhcp snooping', 'show running-config', 'end'],
+  switch: ['enable', 'configure terminal', 'show vlan brief', 'show interfaces trunk', 'show spanning-tree', 'show etherchannel summary', 'show mac address-table', 'show ip dhcp snooping', 'show ip arp inspection', 'show running-config', 'end'],
 };
 
 const IOS_MODE_SUFFIX = {
@@ -28,9 +28,10 @@ const IOS_MODE_SUFFIX = {
   'nacl-ext': '(config-ext-nacl)#',
   dhcp: '(dhcp-config)#',
   radius: '(config-radius-server)#',
+  'arp-nacl': '(config-arp-nacl)#',
 };
 
-const IOS_SUB_MODES = ['if', 'range', 'subif', 'svi', 'vlan', 'router', 'nacl-std', 'nacl-ext', 'dhcp', 'radius'];
+const IOS_SUB_MODES = ['if', 'range', 'subif', 'svi', 'vlan', 'router', 'nacl-std', 'nacl-ext', 'dhcp', 'radius', 'arp-nacl'];
 
 // [入力の先頭, 機器上の略称, 正式名]
 const IF_TYPES = [
@@ -311,6 +312,7 @@ function iosShowTree(device, priv) {
     }
   }
   if (sw) iosAddDhcpKey(k, 'snooping', iosSnoopShowKey()); // js/snoop-ui.js
+  if (sw) iosDaiShowKeys(k); // js/arp-ui.js
   if (priv) {
     k['running-config'] = { h: '今動いている設定', run: showRunningConfig };
     k['startup-config'] = { h: '保存済みの設定(起動時に読み込む)', run: showStartupConfig };
@@ -373,6 +375,7 @@ function iosExecTree(device, priv) {
       };
       if (device.type === 'switch') delete k.clear.k.ip.k.nat;
     }
+    if (device.type === 'switch') iosDaiExecKeys(k); // js/arp-ui.js
   }
   return { k };
 }
@@ -510,6 +513,7 @@ function iosConfigTree(device) {
   if (sw) {
     iosAddDhcpKey(k, 'snooping', iosSnoopConfigKey(false)); // js/snoop-ui.js
     iosAddDhcpKey(k.no.k, 'snooping', iosSnoopConfigKey(true));
+    iosDaiConfigKeys(k); // js/arp-ui.js
   }
   return { k };
 }
@@ -592,6 +596,7 @@ function setPortRouted(p, routed) {
     delete p.psec;
     delete p.dot1x;
     delete p.snoop;
+    delete p.dai;
     return;
   }
   delete p.routed;
@@ -768,6 +773,7 @@ function iosInterfaceTree(device, mode) {
     if (l3) [on, off].forEach((n) => iosPortKindGuard(n, false));
     iosAddDhcpKey(k, 'snooping', on);
     iosAddDhcpKey(k.no.k, 'snooping', off);
+    iosDaiIfKeys(k, l3 ? (n) => iosPortKindGuard(n, false) : null); // js/arp-ui.js
   }
   return { k };
 }
@@ -815,6 +821,7 @@ function iosTree(device, mode) {
   if (mode === 'nacl-ext') return iosAclTree('extended');
   if (mode === 'dhcp') return iosDhcpPoolTree();
   if (mode === 'radius') return iosRadiusTree();
+  if (mode === 'arp-nacl') return iosArpAclTree();
   return iosInterfaceTree(device, mode);
 }
 
@@ -1649,7 +1656,7 @@ function iosRunningConfig(device) {
   if (device.ios.enableSecret) L.push(`enable secret 5 ${fakeMd5Crypt(device.ios.enableSecret)}`, '!');
   if (!device.ios.domainLookup) L.push('no ip domain-lookup', '!');
   const l3 = N.isL3Switch(device);
-  if (device.type === 'switch') L.push(...iosDot1xGlobalLines(device), ...iosSnoopGlobalLines(device));
+  if (device.type === 'switch') L.push(...iosDot1xGlobalLines(device), ...iosSnoopGlobalLines(device), ...iosDaiGlobalLines(device));
   if (l3 && device.ipRouting) L.push('ip routing', '!');
   if (device.type === 'router' || l3) L.push(...iosDhcpConfigLines(device));
   if (device.type === 'router' && device.v6.routing) L.push('ipv6 unicast-routing', '!');
@@ -1683,7 +1690,7 @@ function iosRunningConfig(device) {
       L.push(`interface Port-channel${po.id}`);
       if (po.description) L.push(` description ${po.description}`);
       if (po.routed) L.push(' no switchport', N.isValidIp(po.ip) && N.isValidIp(po.mask) ? ` ip address ${po.ip} ${po.mask}` : ' no ip address', ...iosIfAclNatLines(po));
-      else L.push(...iosSwitchportLines(po), ...iosStpPortLines(po), ...iosSnoopPortLines(po));
+      else L.push(...iosSwitchportLines(po), ...iosStpPortLines(po), ...iosSnoopPortLines(po), ...iosDaiPortLines(po));
       if (po.shutdown) L.push(' shutdown');
       L.push('!');
     });
@@ -1692,7 +1699,7 @@ function iosRunningConfig(device) {
       if (p.description) L.push(` description ${p.description}`);
       if (p.routed && p.channel) L.push(' no switchport', ' no ip address', ` channel-group ${p.channel.group} mode ${p.channel.mode}`);
       else if (p.routed) L.push(' no switchport', N.isValidIp(p.ip) && N.isValidIp(p.mask) ? ` ip address ${p.ip} ${p.mask}` : ' no ip address', ...iosIfAclNatLines(p));
-      else L.push(...iosSwitchportLines(p), ...iosPsecLines(p), ...iosDot1xPortLines(p), ...iosStpPortLines(p), ...iosSnoopPortLines(p));
+      else L.push(...iosSwitchportLines(p), ...iosPsecLines(p), ...iosDot1xPortLines(p), ...iosStpPortLines(p), ...iosSnoopPortLines(p), ...iosDaiPortLines(p));
       if (p.shutdown) L.push(' shutdown');
       L.push('!');
     });

@@ -181,6 +181,7 @@ function normalizeDevice(device) {
   normalizeAir(device); // js/wlan.js(AP・WLC)
   normalizeDot1x(device); // js/dot1x.js
   normalizeSnoop(device); // js/snoop.js
+  normalizeArp(device); // js/arp.js
   normalizeV6(device); // js/ipv6.js
   if (device.type === 'ws3') {
     const d = defaultWs3();
@@ -1968,6 +1969,7 @@ function applyDhcp(devices, connections) {
           option43: pool.option43 || '',
           offer: c.key,
           others,
+          bind: snoopSeats(c.up),
         };
         return true;
       }
@@ -2025,7 +2027,7 @@ function applyDhcp(devices, connections) {
       const names = [...new Set(f.list.map((c) => (c.ws3 || c.server).name))];
       for (const c of f.list) {
         const others = names.filter((n) => n !== (c.ws3 || c.server).name);
-        if (c.ws3 ? fromWs3({ ws3: c.ws3, scope: 'lan', label: `${c.ws3.name} LAN` }, { offer: c.key, others }) : fromPool(c, others)) return;
+        if (c.ws3 ? fromWs3({ ws3: c.ws3, scope: 'lan', label: `${c.ws3.name} LAN` }, { offer: c.key, others, bind: snoopSeats(c.up) }) : fromPool(c, others)) return;
       }
     }
 
@@ -2557,12 +2559,12 @@ function routeFromRouter(net, router, dstIf, visitedRouterIds, depth, inIf) {
     const gate = egressGate(net, router, inIf, connected);
     if (gate) return gate;
     simNote({ dev: router.id, outIf: connected, nh: dstIp, how: '直接接続のネットワーク' }, net);
-    const path = l2Search(net, startKey, connected.tag, ifaceTarget(dstIf));
-    if (path) return arriveAt(net, dstIf, path, visitedRouterIds, depth);
+    const arp = arpSearch(net, connected, dstIf);
+    if (arp.path) return arriveAt(net, dstIf, arp.path, visitedRouterIds, depth);
     return {
       success: false,
-      portPath: [startKey],
-      message: `${connected.label} から ${dstIf.label}(${dstIp}) へ届きません: ${diagnoseL2(net, connected, dstIf)}`,
+      portPath: arp.at || [startKey],
+      message: `${connected.label} から ${dstIf.label}(${dstIp}) へ届きません: ${arp.why || diagnoseL2(net, connected, dstIf)}`,
     };
   }
 
@@ -2605,9 +2607,9 @@ function routeFromRouter(net, router, dstIf, visitedRouterIds, depth, inIf) {
         nh: route.nextHop,
         how: `${route.code && route.code.startsWith('O') ? 'OSPF' : maskLength(route.mask) === 0 ? 'デフォルトルート' : '静的ルート'} ${route.network}/${maskLength(route.mask)} → ${route.nextHop}`,
       }, net);
-      const pathToNh = l2Search(net, startKey, outIf.tag, ifaceTarget(nh));
+      const { path: pathToNh, at, why } = arpSearch(net, outIf, nh);
       if (!pathToNh) {
-        lastFailure = { success: false, portPath: [startKey], message: `${outIf.label} からネクストホップ(${route.nextHop})へ届きません: ${diagnoseL2(net, outIf, nh)}` };
+        lastFailure = { success: false, portPath: at || [startKey], message: `${outIf.label} からネクストホップ(${route.nextHop})へ届きません: ${why || diagnoseL2(net, outIf, nh)}` };
         continue;
       }
       const nextRouter = net.deviceMap.get(nh.deviceId);
@@ -2663,11 +2665,13 @@ function hostToGateway(net, src) {
     }
     return { success: false, portPath: [startKey], message: hsrpNoActive(net, src.gateway) || `デフォルトゲートウェイ(${src.gateway})を持つルーター/WS3が見つかりません` };
   }
+  let held = {}; // L2 ではつながっているのに、ARP で止まったとき
   for (const g of gwIfs) {
-    const p = l2Search(net, startKey, null, ifaceTarget(g));
-    if (p) return { success: true, gwIf: g, gwDevice: net.deviceMap.get(g.deviceId), portPath: p };
+    const arp = arpSearch(net, srcIf, g);
+    if (arp.path) return { success: true, gwIf: g, gwDevice: net.deviceMap.get(g.deviceId), portPath: arp.path };
+    if (arp.why && !held.why) held = arp;
   }
-  return { success: false, portPath: [startKey], message: `デフォルトゲートウェイ(${src.gateway})へ届きません: ${diagnoseL2(net, srcIf, gwIfs[0])}` };
+  return { success: false, portPath: held.at || [startKey], message: `デフォルトゲートウェイ(${src.gateway})へ届きません: ${held.why || diagnoseL2(net, srcIf, gwIfs[0])}` };
 }
 
 /**
@@ -2686,9 +2690,9 @@ function oneWayRun(net, src, dstIf) {
   if (problem) return { success: false, portPath: [startKey], message: problem };
 
   if (sameSubnet(srcIf.ip, srcIf.mask, dstIf.ip)) {
-    const path = l2Search(net, startKey, null, ifaceTarget(dstIf));
-    if (path) return { ...arriveAt(net, dstIf, path, new Set(), 0), via: null };
-    return { success: false, portPath: [startKey], message: `同一セグメントですが届きません: ${diagnoseL2(net, srcIf, dstIf)}` };
+    const arp = arpSearch(net, srcIf, dstIf);
+    if (arp.path) return { ...arriveAt(net, dstIf, arp.path, new Set(), 0), via: null };
+    return { success: false, portPath: arp.at || [startKey], message: `同一セグメントですが届きません: ${arp.why || diagnoseL2(net, srcIf, dstIf)}` };
   }
 
   const gw = hostToGateway(net, src);
@@ -3307,24 +3311,25 @@ function tcpTest(devices, connections, srcDeviceId, dstIp, port) {
 
 /**
  * 同じセグメントにいて、L2でつながっている相手(arp -a 用)
- * @returns [{ ip, mac, deviceId, isGateway }]
+ * @returns [{ ip, mac, deviceId, isGateway, fake }]  fake: なりすましで MAC を書き換えた機器の名前
  */
 function arpNeighbors(devices, connections, srcDeviceId) {
   const src = findDevice(devices, srcDeviceId);
   const net = makeNet(devices, connections);
   const srcIf = hostIface(src);
   if (!isValidIp(srcIf.ip) || !isValidIp(srcIf.mask) || srcIf.ip === '0.0.0.0') return [];
-  const startKey = portKey(src.id, srcIf.portId);
   const list = [];
   devices.forEach((d) => {
     if (d.id === src.id) return;
     const ifaces = isHost(d) ? (isValidIp(d.ports[0].ip) ? [hostIface(d)] : []) : l3Interfaces(d).concat(hsrpVips(net).filter((v) => v.deviceId === d.id));
     ifaces.forEach((i) => {
       if (!sameSubnet(srcIf.ip, srcIf.mask, i.ip)) return;
-      if (!l2Search(net, startKey, null, ifaceTarget(i))) return;
+      const arp = arpSearchQuiet(net, srcIf, i);
+      if (!arp.path && !arp.spoof) return;
       list.push({
         ip: i.ip,
-        mac: isHost(d) ? d.mac : i.mac || ifaceMac(d.id, i.portId),
+        mac: arp.spoof ? arp.spoof.mac : isHost(d) ? d.mac : i.mac || ifaceMac(d.id, i.portId),
+        fake: arp.spoof ? arp.spoof.name : '',
         deviceId: d.id,
         isGateway: i.ip === src.gateway,
       });
@@ -3598,9 +3603,9 @@ function switchOneWay(net, sw, dstIf) {
   }
   const local = svis.find((i) => sameSubnet(i.ip, i.mask, dstIf.ip));
   if (local) {
-    const p = l2Search(net, portKey(sw.id, local.portId), null, ifaceTarget(dstIf));
-    if (p) return { ...arriveAt(net, dstIf, p, new Set(), 0), srcIf: local, hops: [] };
-    return { success: false, portPath: start, srcIf: local, message: `${local.label} から ${dstIf.ip} へ届きません: ${diagnoseL2(net, local, dstIf)}` };
+    const arp = arpSearch(net, local, dstIf);
+    if (arp.path) return { ...arriveAt(net, dstIf, arp.path, new Set(), 0), srcIf: local, hops: [] };
+    return { success: false, portPath: arp.at || start, srcIf: local, message: `${local.label} から ${dstIf.ip} へ届きません: ${arp.why || diagnoseL2(net, local, dstIf)}` };
   }
   const gwIp = sw.ios && sw.ios.defaultGateway;
   if (!isValidIp(gwIp)) {
@@ -3610,8 +3615,11 @@ function switchOneWay(net, sw, dstIf) {
   if (!out) return { success: false, portPath: start, message: `${sw.name} の ip default-gateway(${gwIp})が管理用IPと別のセグメントです` };
   const gwIfs = findInterfacesByIp(net, gwIp).filter((i) => isGatewayDevice(net.deviceMap.get(i.deviceId)));
   if (!gwIfs.length) return { success: false, portPath: start, srcIf: out, message: hsrpNoActive(net, gwIp) || `デフォルトゲートウェイ(${gwIp})を持つルーターが見つかりません` };
+  let held = {};
   for (const g of gwIfs) {
-    const p = l2Search(net, portKey(sw.id, out.portId), null, ifaceTarget(g));
+    const arp = arpSearch(net, out, g);
+    const p = arp.path;
+    if (arp.why && !held.why) held = arp;
     if (!p) continue;
     const gwDev = net.deviceMap.get(g.deviceId);
     const r = routeFromRouter(net, gwDev, dstIf, new Set([gwDev.id]), 0, g);
@@ -3620,7 +3628,7 @@ function switchOneWay(net, sw, dstIf) {
       ? { success: true, portPath: joinPaths(p, r.portPath), hops, srcIf: out }
       : { ...r, success: false, portPath: joinPaths(p, r.portPath), message: r.message, hops, srcIf: out };
   }
-  return { success: false, portPath: start, srcIf: out, message: `デフォルトゲートウェイ(${gwIp})へ届きません: ${diagnoseL2(net, out, gwIfs[0])}` };
+  return { success: false, portPath: held.at || start, srcIf: out, message: `デフォルトゲートウェイ(${gwIp})へ届きません: ${held.why || diagnoseL2(net, out, gwIfs[0])}` };
 }
 
 // 宛先機器から送信元インターフェースへの応答(復路)
@@ -3751,14 +3759,14 @@ function routerArp(devices, connections, routerId) {
   l3Interfaces(r).filter((i) => isValidIp(i.mask)).forEach((i) => {
     list.push({ ip: i.ip, mac: ifaceMac(r.id, i.portId), ifName: i.ifName, own: true });
     vips.filter((v) => v.deviceId === r.id && v.ifName === i.ifName).forEach((v) => list.push({ ip: v.ip, mac: v.mac, ifName: i.ifName, own: true }));
-    const startKey = portKey(r.id, i.portId);
     devices.forEach((d) => {
       if (d.id === r.id) return;
       const ifaces = isHost(d) ? (isValidIp(d.ports[0].ip) ? [hostIface(d)] : []) : l3Interfaces(d).concat(vips.filter((v) => v.deviceId === d.id));
       ifaces.forEach((n) => {
         if (!sameSubnet(i.ip, i.mask, n.ip) || n.ip === i.ip) return;
-        if (!l2Search(net, startKey, i.tag, ifaceTarget(n))) return;
-        list.push({ ip: n.ip, mac: isHost(d) ? d.mac : n.mac || ifaceMac(d.id, n.portId), ifName: i.ifName, own: false });
+        const arp = arpSearchQuiet(net, i, n);
+        if (!arp.path && !arp.spoof) return;
+        list.push({ ip: n.ip, mac: arp.spoof ? arp.spoof.mac : isHost(d) ? d.mac : n.mac || ifaceMac(d.id, n.portId), ifName: i.ifName, own: false });
       });
     });
   });

@@ -621,6 +621,7 @@ function refreshDhcp() {
   window.NetLogic.applyDhcp(state.devices, state.connections);
   notifyDot1x(); // js/dot1x-ui.js
   notifyDhcp(); // js/snoop-ui.js
+  notifyArp(); // js/arp-ui.js
 }
 
 // 機器アイコンの下に出す1行
@@ -757,6 +758,10 @@ function renderDevices() {
       if (device.type === 'switch' && device.snoop.enabled && !port.routed && window.NetLogic.snoopVlans(device).length && window.NetLogic.snoopTrusted(device, port)) {
         dot.classList.add('snoop-trust');
         extra += ' [DHCP スヌーピング: 信頼ポート]';
+      }
+      if (device.type === 'switch' && device.dai.vlans && !port.routed && window.NetLogic.daiTrusted(device, port)) {
+        dot.classList.add('snoop-trust');
+        extra += ' [ARP の検査: 信頼ポート]';
       }
       dot.title = `${port.name}${port.ip ? ` : ${port.ip}` : ''}${vlanInfo} ${linkText}${extra}`;
       dot.addEventListener('click', (e) => {
@@ -1135,6 +1140,7 @@ function renderConfigPanel() {
     }
     html += renderDot1xSwitch(device); // js/dot1x-ui.js
     html += renderSnoop(device); // js/snoop-ui.js
+    html += renderDai(device); // js/arp-ui.js
     html += renderStpSummary(device);
     html += renderEcBalance(device);
 
@@ -1296,6 +1302,7 @@ function renderHostConfig(device) {
   html += `<label>待ち受けポート(TCP)${pathInput(device, 'openPorts', '例: 80,443 (空欄=なし)')}</label>`;
   html += '<p class="cfg-note">他の機器から Test-NetConnection -Port で確かめるときの、開いているポートです。</p>';
   html += renderDot1xHost(device); // js/dot1x-ui.js
+  html += renderArpSpoof(device); // js/arp-ui.js
   html += renderConsole(device);
   return html;
 }
@@ -1931,6 +1938,7 @@ function bindVlanEvents(device) {
   bindPortSecurity(device, redraw);
   bindDot1xSwitch(device, redraw);
   bindSnoop(device, redraw);
+  bindDai(device, redraw);
 
   const refresh = () => {
     renderConfigPanel();

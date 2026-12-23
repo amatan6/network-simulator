@@ -607,6 +607,8 @@ async function cmdArp(device, args) {
   lines.push(row('224.0.0.251', '01-00-5e-00-00-fb', '静的'));
   lines.push(row('255.255.255.255', 'ff-ff-ff-ff-ff-ff', '静的'));
   if (neighbors.length === 0) lines.push('', '  ※ まだ誰とも通信していないので「動的」のエントリがありません(ping 等をすると増えます)');
+  const fakes = neighbors.filter((x) => x.fake);
+  if (fakes.length) lines.push('', `  ※ ${fakes.map((x) => x.ip).join(', ')} の MAC は、${[...new Set(fakes.map((x) => x.fake))].join(', ')} のものです(なりすまし)。実機では何も出ないので、同じ MAC が2つの IP に付いていないかで見分けます`);
   await say(device, ...lines);
 }
 

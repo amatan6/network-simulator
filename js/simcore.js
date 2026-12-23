@@ -67,6 +67,7 @@ function simPsecWhy(port) {
 
 /**
  * ブロードキャストが届く範囲。スイッチは受け取ったポート以外の、同じ VLAN のポート全部に流す
+ * frame.arp: ARP の中身 { ip, mac }。検査(DAI)をしているスイッチで、捨てるかどうかを見る(js/arp.js)
  * dhcp: PC からの DHCP なら true。DHCP スヌーピングのスイッチは、信頼ポートにだけ流す(js/snoop.js)
  * @returns [[{ from, to, tag, state, vlan }]] 段ごと。state: relay(スイッチが受けて流す) / air(AP・WLC・CAPWAP の途中) / end(端末・ルーター) / drop
  */
@@ -147,6 +148,11 @@ function simFlood(net, startKey, startTag, frame, dhcp) {
       }
       if (srcMac && psecBlocked(dev, port, srcMac)) {
         cur.push({ ...tx, state: 'drop', vlan, why: simPsecWhy(port) });
+        return;
+      }
+      const held = frame.arp && daiJudge(net, dev, port, vlan, frame.arp).why;
+      if (held) {
+        cur.push({ ...tx, state: 'drop', vlan, why: held });
         return;
       }
       const snoop = dhcp && snoopOn(dev, vlan);
@@ -306,27 +312,40 @@ function simBuilder(net, opts) {
     const backIp = v6 ? { src: nh, dst: me, ttl: 255, proto: 'ICMPv6(58)', v6: true } : null;
     const targetKey = seg ? airExpand(net, seg).slice(-1)[0].to : null;
     const targetDevId = targetKey ? deviceIdFromPortKey(targetKey) : null;
-    let lost = null; // 本人には届いたのに、返事が途中のポートセキュリティで捨てられるとき
-    simFlood(net, startKey, outIf.tag == null ? null : outIf.tag, { dstMac: w.dstMac, srcIp: w.ip && w.ip.src, dstIp: w.ip && w.ip.dst }).forEach((layer) => {
+    const lost = []; // 届いたのに、返事が途中のスイッチ(ポートセキュリティ・ARP の検査)で捨てられるもの { mac, chain, why }
+    const mine = v6 ? null : { ip: me, mac: srcMac };
+    const liars = v6 ? [] : arpSpoofers(net).filter((a) => a.arpSpoof.ip === nh && a !== dev);
+    const fooled = liars.some((a) => a.id === targetDevId); // 本物ではなく、なりすましの返事を信じてしまうとき
+    // tx の先にいる機器(MAC は mac)の返事が、来た道を戻る途中で捨てられるなら lost に入れる
+    const backLost = (tx, mac) => {
+      const chain = [];
+      for (let t = tx; t; t = t.prev) chain.push(t);
+      const why = (t) => {
+        const f = getPort(net, t.from);
+        if (t.outer || f.dev.type !== 'switch' || !f.port || f.port.routed) return '';
+        if (psecBlocked(f.dev, f.port, mac)) return simPsecWhy(f.port);
+        const vlan = t.prev ? t.prev.vlan : isSviKey(net, startKey) ? Number(portIdFromPortKey(startKey).slice(4)) : null;
+        return v6 ? '' : daiJudge(net, f.dev, f.port, vlan, { ip: nh, mac }).why;
+      };
+      const at = chain.findIndex((t) => why(t));
+      if (at >= 0 && !lost.some((x) => x.mac === mac)) lost.push({ mac, chain: chain.slice(0, at + 1), why: why(chain[at]) });
+      return at >= 0;
+    };
+    simFlood(net, startKey, outIf.tag == null ? null : outIf.tag, { dstMac: w.dstMac, srcIp: w.ip && w.ip.src, dstIp: w.ip && w.ip.dst, arp: mine }).forEach((layer) => {
       nextStep();
       layer.forEach((tx) => {
         const to = simDev(net, tx.to);
         let note;
-        const owner = !seg && (tx.state === 'end' || (tx.state === 'air' && !tx.outer)) && (v6 ? ifaces6(net, to) : simIfacesV(net, to)).find((i) => (v6 ? has6(i, parse6(nh)) : i.ip === nh) && portKey(to.id, i.portId) === receiverKey(net, tx.to));
-        if (owner) {
-          const chain = [];
-          for (let t = tx; t; t = t.prev) chain.push(t);
-          const mac = owner.mac || simMac(to, owner.portId);
-          const at = chain.findIndex((t) => {
-            const f = getPort(net, t.from);
-            return !t.outer && f.dev.type === 'switch' && f.port && psecBlocked(f.dev, f.port, mac);
-          });
-          if (at >= 0) lost = { mac, chain: chain.slice(0, at + 1) };
-        }
-        const hit = (to.id === targetDevId && tx.to === targetKey && (!tx.outer || tx.deliver)) || Boolean(owner && lost);
-        if (tx.state === 'drop') note = `捨てる: ${tx.why}`;
+        const owner = (tx.state === 'end' || (tx.state === 'air' && !tx.outer)) && (v6 ? ifaces6(net, to) : simIfacesV(net, to)).find((i) => (v6 ? has6(i, parse6(nh)) : i.ip === nh) && portKey(to.id, i.portId) === receiverKey(net, tx.to));
+        const isTarget = to.id === targetDevId && tx.to === targetKey && (!tx.outer || tx.deliver);
+        const liar = tx.state !== 'drop' && liars.includes(to) && (tx.state === 'end' || tx.deliver);
+        const stopped = !isTarget && (liar || (owner && !seg)) && backLost(tx, liar ? to.mac : owner.mac || simMac(to, owner.portId));
+        const hit = isTarget || Boolean(owner && !seg && stopped);
+        if (liar) note = `なりすまし: 本当は ${to.ports[0].ip || 'IP なし'} なのに、「${nh} は自分」と、自分の MAC ${to.mac} で返事をする`;
+        else if (owner && fooled) note = `本物。返事はするが、${simDev(net, targetKey).name} が嘘の返事を送り続けるので、すぐに上書きされる`;
+        else if (tx.state === 'drop') note = `捨てる: ${tx.why}`;
         else if (hit) note = `「${nh} は自分${simVip(net, nh) ? '(HSRP の Active)。仮想 MAC で答える' : ''}」。${me} の MAC も覚えて、返事をする`;
-        else if (tx.state === 'relay') note = `${w.cast}、VLAN ${tx.vlan} のほかのポート全部に流す`;
+        else if (tx.state === 'relay') note = `${v6 ? '' : daiNote(net, tx.to, tx.vlan, mine)}${w.cast}、VLAN ${tx.vlan} のほかのポート全部に流す`;
         else if (tx.state === 'air') note = tx.airNote;
         else if (v6) note = '自分が聞いているマルチキャストではないので、NIC の段階で捨てる(ARP と違って、関係ない機器の CPU を使わない)';
         else note = simHsrpPeer(net, to, nh) ? `${nh} は HSRP の仮想 IP。自分は Active ではないので答えない` : `${nh} は自分ではないので捨てる`;
@@ -334,32 +353,34 @@ function simBuilder(net, opts) {
           tx, fromKey: tx.from, toKey: tx.to, type: w.type, flow: `arp-${dev.id}-${nh}`,
           info: w.info, note,
           frame: mkFrame(srcMac, w.dstMac, tx.tag, tx.from), ip: w.ip, l4: w.l4,
-          discard: tx.state === 'drop' || (tx.state === 'end' && !hit),
+          discard: tx.state === 'drop' || (tx.state === 'end' && !hit && !liar && !(owner && fooled)),
         });
       });
     });
-    if (lost) {
-      lost.chain.map(flip).forEach((tx, i, all) => {
+    lost.forEach((x) => {
+      x.chain.map(flip).forEach((tx, i, all) => {
         nextStep();
         const last = i === all.length - 1;
         add({
-          tx, fromKey: tx.from, toKey: tx.to, type: w.type, flow: `arpr-${dev.id}-${nh}`, info: `${w.reply}${nh} は ${lost.mac}`,
-          note: last ? `捨てる: ${simPsecWhy(getPort(net, tx.to).port)}` : simDev(net, tx.to).type !== 'switch' ? 'PC のいる方へ送り返す' : `MAC アドレステーブルを見て ${simPortName(net, all[i + 1].from)} だけに出す`,
-          frame: mkFrame(lost.mac, srcMac, tx.tag, tx.from), ip: backIp, discard: last,
-          l4: [['種類', w.kind], ['送信元', `${nh} / ${lost.mac}`], ['宛先', `${me} / ${srcMac}`]],
+          tx, fromKey: tx.from, toKey: tx.to, type: w.type, flow: `arpr-${dev.id}-${nh}`, info: `${w.reply}${nh} は ${x.mac}`,
+          note: last ? `捨てる: ${x.why}` : simDev(net, tx.to).type !== 'switch' ? 'PC のいる方へ送り返す' : `MAC アドレステーブルを見て ${simPortName(net, all[i + 1].from)} だけに出す`,
+          frame: mkFrame(x.mac, srcMac, tx.tag, tx.from), ip: backIp, discard: last,
+          l4: [['種類', w.kind], ['送信元', `${nh} / ${x.mac}`], ['宛先', `${me} / ${srcMac}`]],
         });
       });
-    }
+    });
     if (!seg) return false;
     // 返事はユニキャスト(来た道を戻る)
     const back = goBack(seg, { srcMac: dstMac, dstMac: srcMac, srcIp: backIp && backIp.src, dstIp: backIp && backIp.dst });
     back.forEach((tx, i) => {
       nextStep();
       const last = i === back.length - 1;
+      const { dev: via, port: viaPort } = getPort(net, tx.to);
+      const checked = v6 || last || via.type !== 'switch' || !viaPort ? '' : daiNote(net, tx.to, switchIngress(via, viaPort, tx.tag), { ip: nh, mac: dstMac });
       add({
         tx, fromKey: tx.from, toKey: tx.to, type: w.type, flow: `arpr-${dev.id}-${nh}`,
         info: `${w.reply}${nh} は ${dstMac}`,
-        note: last ? `${nh} = ${dstMac} を${v6 ? '' : ' '}${w.table}に覚える。これで本来のパケットを送れる` : tx.airNote || `MAC アドレステーブルを見て ${simPortName(net, back[i + 1].from)} だけに出す`,
+        note: last ? `${nh} = ${dstMac} を${v6 ? '' : ' '}${w.table}に覚える。${fooled ? '嘘だと気づけないので、このあとのパケットを偽物に送ってしまう' : 'これで本来のパケットを送れる'}` : tx.airNote || `${checked}MAC アドレステーブルを見て ${simPortName(net, back[i + 1].from)} だけに出す`,
         frame: mkFrame(dstMac, srcMac, tx.tag, tx.from), ip: backIp,
         l4: [['種類', w.kind], ['送信元', `${nh} / ${dstMac}`], ['宛先', `${me} / ${srcMac}`]],
       });

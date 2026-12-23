@@ -1490,6 +1490,84 @@ const EXERCISES = [
     ],
   },
   {
+    id: 'arp-inspection',
+    kind: '設定',
+    level: 3,
+    title: 'ARP の検査(DAI)で、なりすましを止める',
+    goal: [
+      'ATTACKER が「<code>192.168.1.1</code>(ゲートウェイ)は自分」という嘘の ARP を流している。だまされた PC1・PC2 は、SV に ping が通らない。PC1 の <code>arp -a</code> で、ゲートウェイの MAC を見てみよう',
+      'ATTACKER は<b>つないだまま・設定も変えず</b>に、SW1 の ARP の検査(VLAN <code>1</code>)で止める。DHCP スヌーピングは設定済み。信頼するのは、R1 の側の Fa0/8 だけ(SW2 は設定しない)',
+      'PRT(プリンター)は固定 IP <code>192.168.1.5</code> なので、DHCP の表に載らない。ポートは信頼せず、ARP ACL <code>STATIC-HOSTS</code> で「IP と MAC の組」を許可して、PC1 から使えるようにする',
+      '確認は <code>show ip arp inspection</code>。シミュレーションを ON にして PC1 から ping すると、嘘の ARP がどこで捨てられるか見られる',
+    ],
+    build(b) {
+      const { sw } = b.snoopTopo();
+      b.snoopOn(sw, 'Fa0/8');
+      b.link(b.dhcpPc('PC1', 430, 420), 'NIC', sw, 'Fa0/1');
+      b.link(b.dhcpPc('PC2', 550, 420), 'NIC', sw, 'Fa0/2');
+      b.printer(670, 420, sw, 'Fa0/3');
+      const bad = b.dhcpPc('ATTACKER', 790, 420);
+      Object.assign(bad.arpSpoof, { enabled: true, ip: '192.168.1.1' });
+      b.link(bad, 'NIC', sw, 'Fa0/5');
+    },
+    checks: [
+      { label: 'SW1 の VLAN 1 で ARP の検査が動いている(DHCP スヌーピングも動いたまま)', test: (x) => x.arpCheck('SW1', 1) && x.snooping('SW1', 1) },
+      { label: 'ARP の検査の信頼ポートは Fa0/8 だけ', test: (x) => x.arpTrusted('SW1') === 'Fa0/8' },
+      { label: 'ATTACKER はつながったまま、嘘の ARP を流している', test: (x) => x.linked('ATTACKER', 'NIC') && x.spoofing('ATTACKER', '192.168.1.1') },
+      { label: 'PC1・PC2 → SV に ping が通る', test: (x) => x.ping('PC1', 'SV') && x.ping('PC2', 'SV') },
+      { label: 'PC1 → PRT に ping が通る(ARP ACL で許可)', test: (x) => x.arpPermit('SW1', '192.168.1.5', '00:00:5e:00:53:05') && x.ping('PC1', 'PRT') },
+    ],
+    hints: [
+      '検査を始めるのは <code>ip arp inspection vlan 1</code>。R1 の IP は DHCP の表に無いので、<code>interface f0/8</code> に <code>ip arp inspection trust</code> も入れないと、本物のゲートウェイの ARP まで捨てられます',
+      'PRT の MAC は、PRT の <code>ipconfig /all</code> で分かります。IOS では <code>xxxx.xxxx.xxxx</code> の形で書きます(<code>00-00-5e-00-53-05</code> → <code>0000.5e00.5305</code>)',
+      '<code>arp access-list STATIC-HOSTS</code> → <code>permit ip host 192.168.1.5 mac host 0000.5e00.5305</code>。作っただけでは働かないので、<code>ip arp inspection filter STATIC-HOSTS vlan 1</code> で VLAN に付けます',
+    ],
+    answer: [
+      { dev: 'SW1', cli: ['enable', 'configure terminal', 'arp access-list STATIC-HOSTS', 'permit ip host 192.168.1.5 mac host 0000.5e00.5305', 'exit', 'ip arp inspection filter STATIC-HOSTS vlan 1', 'interface f0/8', 'ip arp inspection trust', 'exit', 'ip arp inspection vlan 1', 'end', 'show ip arp inspection', 'show ip arp inspection interfaces'] },
+    ],
+  },
+  {
+    id: 'trouble-arp-inspection',
+    kind: '故障',
+    level: 3,
+    title: 'ARP の検査を入れたら、SV にもプリンターにも届かない',
+    goal: [
+      'SW1・SW2 に ARP の検査(DAI)を入れたら、PC1(SW1)も PC2(SW2)も SV に ping が通らなくなった。PRT(固定 IP のプリンター <code>192.168.1.5</code>)も使えない。PC は R1 からアドレスをもらえている',
+      '原因は <b>2つ</b>。<b>検査は2台とも動かしたまま</b>、PC1・PC2 から SV と PRT に ping が通るようにする。PC と PRT のポートは信頼しない',
+      'ヒントになるコマンド: SW1・SW2 で <code>show ip arp inspection interfaces</code>、<code>show arp access-list</code>、PRT で <code>ipconfig /all</code>',
+    ],
+    build(b) {
+      const { sw, sw2 } = b.snoopTopo();
+      [sw, sw2].forEach((s) => {
+        b.snoopOn(s, 'Fa0/8');
+        s.dai.vlans = '1';
+      });
+      b.port(sw, 'Fa0/8').dai = { trust: true, rate: null };
+      b.port(sw2, 'Fa0/1').dai = { trust: true, rate: null };
+      sw.arpAcls.push({ name: 'STATIC-HOSTS', entries: [{ action: 'permit', ip: '192.168.1.5', wc: '0.0.0.0', mac: '00:00:5e:00:53:50' }] });
+      sw.dai.filters.push({ acl: 'STATIC-HOSTS', vlans: '1', static: false });
+      b.link(b.dhcpPc('PC1', 430, 420), 'NIC', sw, 'Fa0/1');
+      b.printer(570, 420, sw, 'Fa0/5');
+      b.link(b.dhcpPc('PC2', 720, 420), 'NIC', sw2, 'Fa0/2');
+    },
+    checks: [
+      { label: 'PC1 → SV、PC2 → SV に ping が通る', test: (x) => x.ping('PC1', 'SV') && x.ping('PC2', 'SV') },
+      { label: 'PC1 → PRT、PC2 → PRT に ping が通る', test: (x) => x.ping('PC1', 'PRT') && x.ping('PC2', 'PRT') },
+      { label: '検査は SW1・SW2 とも動いたまま(PC と PRT のポートは信頼しない)', test: (x) => x.arpCheck('SW1', 1) && x.arpCheck('SW2', 1) && !/Fa0\/[15]/.test(x.arpTrusted('SW1')) && !x.arpTrusted('SW2').includes('Fa0/2') },
+      { fault: true, label: 'SW2 の R1 の側(Fa0/8)が信頼ポートではなく、ゲートウェイの ARP が捨てられていた', test: (x) => x.arpTrusted('SW2').includes('Fa0/8') },
+      { fault: true, label: 'SW1 の ARP ACL に書いた PRT の MAC が違っていた', test: (x) => x.arpPermit('SW1', '192.168.1.5', '00:00:5e:00:53:05') },
+    ],
+    hints: [
+      'PC1 から SV に ping すると、下のログに「どのスイッチの、どのポートに届いた ARP を捨てたか」が出ます。捨てられているのは PC の ARP? それとも R1 の ARP?',
+      '信頼ポートは DHCP スヌーピングと ARP の検査で<b>別々</b>の設定です。SW2 の <code>show ip dhcp snooping</code> と <code>show ip arp inspection interfaces</code> を見くらべます',
+      'PRT は固定 IP なので、ARP ACL の「IP と MAC の組」だけが頼りです。<code>show arp access-list</code> の MAC と、PRT の <code>ipconfig /all</code> の MAC を1文字ずつ見くらべます',
+    ],
+    answer: [
+      { dev: 'SW2', cli: ['enable', 'configure terminal', 'interface f0/8', 'ip arp inspection trust', 'end', 'show ip arp inspection interfaces'] },
+      { dev: 'SW1', cli: ['enable', 'show arp access-list', 'configure terminal', 'arp access-list STATIC-HOSTS', 'no permit ip host 192.168.1.5 mac host 0000.5e00.5350', 'permit ip host 192.168.1.5 mac host 0000.5e00.5305', 'end', 'show ip arp inspection statistics'] },
+    ],
+  },
+  {
     id: 'wlan-basic',
     kind: '設定',
     level: 2,
@@ -1817,6 +1895,18 @@ function exBuilder(ids) {
       b.link(b.server('SV', 860, 100, '10.0.0.10', '255.255.255.0', '10.0.0.1', '53,80'), 'NIC', r1, 'Gi0/1');
       return { sw, sw2, r1 };
     },
+    // DHCP スヌーピングを、VLAN 1 で動かしておく(R1 が受け取れるように、オプション82は付けない)
+    snoopOn(sw, trustPort) {
+      Object.assign(sw.snoop, { enabled: true, vlans: '1', option82: false });
+      b.port(sw, trustPort).snoop = { trust: true, rate: null };
+    },
+    // 固定 IP のプリンター。MAC は見本用の番号(00:00:5e:00:53:xx)
+    printer(x, y, sw, portName) {
+      const prt = b.server('PRT', x, y, '192.168.1.5', '255.255.255.0', '192.168.1.1', '9100');
+      prt.mac = '00:00:5e:00:53:05';
+      b.link(prt, 'NIC', sw, portName);
+      return prt;
+    },
     // R1(Gi0/0 = 管理 192.168.1.0/24、.10 = VLAN 10、.20 = VLAN 20。DHCP あり)─ SW1 ─ WLC1(Fa0/7)・AP1(Fa0/1)。R1 の先に SV
     // branch: AP1 は置かない(支店側に別に置く)、noTrunk: WLC1 のポートを access のままにする
     wlanTopo(opt = {}) {
@@ -2042,6 +2132,11 @@ function exContext(ids) {
     // DHCP スヌーピング: その VLAN で動いているか / 信頼ポートの一覧 / ケーブルがつながっているか
     snooping: (sw, vlan) => N.snoopOn(dev(sw), vlan),
     trusted: (sw) => dev(sw).ports.filter((p) => N.snoopTrusted(dev(sw), p)).map((p) => p.name).join(','),
+    // ARP の検査: その VLAN で動いているか / 信頼ポートの一覧 / IP と MAC の組を ARP ACL で許可しているか / 嘘の ARP を流しているか
+    arpCheck: (sw, vlan) => N.daiOn(dev(sw), vlan),
+    arpTrusted: (sw) => dev(sw).ports.filter((p) => N.daiTrusted(dev(sw), p)).map((p) => p.name).join(','),
+    arpPermit: (sw, ip, mac) => dev(sw).arpAcls.some((a) => a.entries.some((e) => e.action === 'permit' && e.mac === mac && N.wildcardMatch(ip, e.ip, e.wc))),
+    spoofing: (name, ip) => dev(name).arpSpoof.enabled && dev(name).arpSpoof.ip === ip,
     linked: (name, pname) => N.portStatus(...all(), dev(name).id, port(name, pname).id) === 'up',
     dot1xBy(sw, pname) {
       const s = (N.dot1xPorts(...all(), dev(sw).id).find((p) => p.port.name === pname) || {}).st;
