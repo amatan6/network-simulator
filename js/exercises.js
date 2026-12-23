@@ -1263,6 +1263,69 @@ const EXERCISES = [
     ],
   },
   {
+    id: 'etherchannel-lb',
+    kind: '設定',
+    level: 3,
+    title: 'EtherChannel の負荷分散を変えて、2本とも使う',
+    goal: [
+      'PC1・PC2(VLAN 10)は、R1 を通ってサーバー SV1・SV2(VLAN 20)と通信する。SW1 と SW2 は2本を束ねてある(設定済み)',
+      'ところが SW1 からサーバーへ向かう通信は、全部同じ1本に集まっている。方式が既定の <code>src-mac</code> で、送信元 MAC がどれも R1 のものになるため',
+      'SW1 と SW2 の両方で、負荷分散の方式を<b>送信元と宛先の IP</b>で決めるものに変える',
+      'PC とサーバーの通信が、行きも帰りも2本に分かれるようにする',
+    ],
+    build(b) {
+      b.lbTopo();
+    },
+    checks: [
+      { label: 'SW1 の方式が src-dst-ip', test: (x) => x.lbMethod('SW1') === 'src-dst-ip' },
+      { label: 'SW2 の方式が src-dst-ip', test: (x) => x.lbMethod('SW2') === 'src-dst-ip' },
+      { label: 'SW1 → SW2 の通信が2本に分かれている', test: (x) => x.lbPorts('SW1', 1).length === 2 },
+      { label: 'SW2 → SW1 の通信が2本に分かれている', test: (x) => x.lbPorts('SW2', 1).length === 2 },
+      { label: 'PC1・PC2 → SV1・SV2 に ping が通る', test: (x) => ['PC1', 'PC2'].every((p) => ['SV1', 'SV2'].every((s) => x.ping(p, s))) },
+    ],
+    hints: [
+      'まず SW1 をクリックして「EtherChannel の負荷分散」→「通信ごとの行き先を表示」。サーバーへ向かう通信が1本に集まっているのが見えます',
+      'ルーターを通ると、MAC アドレスはルーターのものに付け替わりますが、IP アドレスは PC とサーバーのままです。だから IP で決めると分かれます',
+      '設定モード(どの interface にも入らない)で <code>port-channel load-balance src-dst-ip</code>。どの線を通るかは <code>test etherchannel load-balance interface port-channel 1 ip 192.168.10.11 192.168.20.21</code> で調べられます',
+    ],
+    answer: [
+      { dev: 'SW1', cli: ['enable', 'show etherchannel load-balance', 'configure terminal', 'port-channel load-balance src-dst-ip', 'end', 'test etherchannel load-balance interface port-channel 1 ip 192.168.10.11 192.168.20.21', 'test etherchannel load-balance interface port-channel 1 ip 192.168.10.11 192.168.20.22'] },
+      { dev: 'SW2', cli: ['enable', 'configure terminal', 'port-channel load-balance src-dst-ip', 'end', 'show etherchannel port-channel'] },
+    ],
+  },
+  {
+    id: 'trouble-etherchannel-lb',
+    kind: '故障',
+    level: 3,
+    title: '線を2本に増やしたのに速くならない',
+    goal: [
+      'SW1 と SW2 の間を2本に増やしたが、「PC とサーバーの通信が前と同じ速さのまま」と言われた。ping は通っている',
+      '調べると、どの通信も同じ1本を通っている。原因を<b>3つ</b>見つけて直す',
+      'PC1・PC2(VLAN 10)と SV1・SV2(VLAN 20)の間は R1 がつないでいる',
+      'ヒントになるコマンド: <code>show etherchannel summary</code>、<code>show etherchannel load-balance</code>、<code>show running-config</code>',
+    ],
+    build(b) {
+      const { sw1, sw2 } = b.lbTopo();
+      delete b.port(sw1, 'Fa0/8').channel;
+      sw2.ecLb = 'dst-mac';
+    },
+    checks: [
+      { label: 'PC1・PC2 → SV1・SV2 に ping が通る', test: (x) => ['PC1', 'PC2'].every((p) => ['SV1', 'SV2'].every((s) => x.ping(p, s))) },
+      { fault: true, label: 'SW1 の Fa0/8 が channel-group に入っておらず、1本しか束ねていなかった', test: (x) => x.bundled('SW1', 1, 2) && x.bundled('SW2', 1, 2) },
+      { fault: true, label: 'SW1 が src-mac。R1 を通った通信は、送信元 MAC が全部 R1 なので1本に集まっていた', test: (x) => x.lbPorts('SW1', 1).length === 2 },
+      { fault: true, label: 'SW2 が dst-mac。戻りの通信は、宛先 MAC が全部 R1 なので1本に集まっていた', test: (x) => x.lbPorts('SW2', 1).length === 2 },
+    ],
+    hints: [
+      'まず <code>show etherchannel summary</code>。SW1 のメンバーが1本しか無く、SW2 側では片方が (I)(単独)になっています',
+      '2本そろっても、方式しだいで1本に集まります。スイッチをクリックして「通信ごとの行き先を表示」を押すと、線ごとの件数が図に出ます',
+      'ルーターをはさむと、SW1 から出るフレームの送信元 MAC も、SW2 から出るフレームの宛先 MAC も R1 だけ。PC とサーバーで変わるのは IP です。<code>port-channel load-balance src-dst-ip</code>',
+    ],
+    answer: [
+      { dev: 'SW1', cli: ['enable', 'configure terminal', 'interface f0/8', 'channel-group 1 mode active', 'exit', 'port-channel load-balance src-dst-ip', 'end', 'show etherchannel summary'] },
+      { dev: 'SW2', cli: ['enable', 'configure terminal', 'port-channel load-balance src-dst-ip', 'end', 'show etherchannel load-balance'] },
+    ],
+  },
+  {
     id: 'wlan-basic',
     kind: '設定',
     level: 2,
@@ -1655,6 +1718,33 @@ function exBuilder(ids) {
       b.link(b.pc('PC2', 1080, 420, '192.168.10.12', '255.255.255.0'), 'NIC', sw2, 'Fa0/8');
       return { sw1, sw2 };
     },
+    // PC1・PC2(VLAN 10)─ SW1 = 2本 = SW2 ─ SV1・SV2(VLAN 20)。VLAN の間は SW1 につないだ R1 が通す
+    lbTopo() {
+      const r1 = b.router('R1', 640, 70);
+      const sw1 = b.sw('SW1', 600, 220);
+      const sw2 = b.sw('SW2', 790, 430);
+      b.ip(r1, 'Gi0/0', '192.168.10.1', '255.255.255.0');
+      b.ip(r1, 'Gi0/1', '192.168.20.1', '255.255.255.0');
+      [sw1, sw2].forEach((sw) => {
+        b.vlan(sw, 10, 'PC');
+        b.vlan(sw, 20, 'SERVER');
+      });
+      b.link(r1, 'Gi0/0', sw1, 'Fa0/1');
+      b.link(r1, 'Gi0/1', sw1, 'Fa0/2');
+      [['Fa0/1', 10], ['Fa0/2', 20], ['Fa0/3', 10], ['Fa0/4', 10]].forEach(([p, v]) => b.access(sw1, p, v));
+      [1, 2].forEach((n) => {
+        b.link(b.pc(`PC${n}`, 440 + n * 100, 400, `192.168.10.1${n}`, '255.255.255.0', '192.168.10.1'), 'NIC', sw1, `Fa0/${n + 2}`);
+        b.access(sw2, `Fa0/${n + 2}`, 20);
+        b.link(b.server(`SV${n}`, 650 + n * 110, 600, `192.168.20.2${n}`, '255.255.255.0', '192.168.20.1'), 'NIC', sw2, `Fa0/${n + 2}`);
+      });
+      [[sw1, ['Fa0/7', 'Fa0/8'], 'active'], [sw2, ['Fa0/1', 'Fa0/2'], 'passive']].forEach(([sw, ports, mode]) => {
+        ports.forEach((p) => b.trunk(sw, p));
+        b.channel(sw, ports, 1, mode);
+      });
+      b.link(sw1, 'Fa0/7', sw2, 'Fa0/1');
+      b.link(sw1, 'Fa0/8', sw2, 'Fa0/2');
+      return { r1, sw1, sw2 };
+    },
     // PC1・PC2 ─ SW1 ─ R1(.2)・R2(.3)─ R3 ─ SV。OSPF は設定済み(LAN 側は passive)
     hsrpTopo(gw) {
       const sw = b.sw('SW1', 780, 420);
@@ -1808,6 +1898,9 @@ function exContext(ids) {
     bundled: (sw, group, n) => x.ec(sw, group).up === true && x.ec(sw, group).members.filter((m) => m.flag === 'P').length >= n,
     po: (sw, group) => dev(sw).portChannels.find((p) => p.id === group) || {},
     poIp: (sw, group, ip, mask) => x.po(sw, group).ip === ip && x.po(sw, group).mask === mask,
+    lbMethod: (sw) => N.ecMethod(dev(sw)),
+    // PC・サーバーの通信が、束のどの線から出ているか(使われている線の名前)
+    lbPorts: (sw, group) => [...new Set(N.ecFlows(...all(), dev(sw).id).list.filter((f) => f.group === group).map((f) => f.port))],
     // DHCP でもらえたか(net を渡すと、そのネットワークのアドレスか・min 以上かも見る)
     dhcpGot(name, network, mask, min) {
       const d = dev(name);

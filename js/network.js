@@ -139,6 +139,7 @@ function normalizeDevice(device) {
     device.stp = Object.assign({ mode: 'pvst', priorities: {}, disabled: [] }, device.stp);
     // EtherChannel: ポートの channel = { group, mode }、Port-channel の設定は portChannels
     if (!Array.isArray(device.portChannels)) device.portChannels = [];
+    if (ecMethod(device) !== device.ecLb || device.ecLb === 'src-mac') delete device.ecLb; // 既定(src-mac)のときは持たない
     device.ports.forEach((p) => {
       if (p.channel && !Number.isInteger(p.channel.group)) delete p.channel;
       if (p.channel && !device.portChannels.some((po) => po.id === p.channel.group)) device.portChannels.push(newPortChannel(p.channel.group, p));
@@ -462,6 +463,11 @@ function poDownText(net, key, label) {
 }
 
 function l2Search(net, startKey, startTag, isTarget) {
+  const path = l2Find(net, startKey, startTag, isTarget);
+  return path && ecRoute(net, path, net.pkt || net.flow, isTarget.mac);
+}
+
+function l2Find(net, startKey, startTag, isTarget) {
   const queue = [];
   const visited = new Set();
   // ポートセキュリティ用の送信元 MAC(スイッチのポートを起点に調べるとき(MAC テーブル作り)は null)
@@ -545,9 +551,11 @@ function l2Search(net, startKey, startTag, isTarget) {
     const sviKey = portKey(dev.id, `vlan${vlan}`);
     if (sviKey !== startKey && reached(sviKey, null, [...path, sviKey])) return [...path, sviKey];
 
+    const inGroup = ecGroupOf(net, key); // 束で受け取ったフレームは、同じ束の別の線にも返さない
     for (const outPort of dev.ports) {
       if (outPort.id === port.id) continue;
       const outKey = portKey(dev.id, outPort.id);
+      if (inGroup !== null && ecGroupOf(net, outKey) === inGroup) continue;
       const peer = net.cables.get(outKey);
       if (!peer) continue;
       const outTag = switchEgress(outPort, vlan);
@@ -1014,6 +1022,162 @@ function etherChannels(net) {
   });
   net._ec = { groups: groupsBySw, flagOf };
   return net._ec;
+}
+
+// ---- EtherChannel の負荷分散(port-channel load-balance)----
+// 実機と同じ考え方: アドレスの下3ビットで 0〜7 の「箱」を決め、箱を束ねた線に順番に割り当てる。
+// 決めるのは送り出す側のスイッチなので、行きと帰りで違う線になることもある
+
+const EC_METHODS = ['src-mac', 'dst-mac', 'src-dst-mac', 'src-ip', 'dst-ip', 'src-dst-ip'];
+let ecLog = null; // ecFlows が、選んだ理由を集めるときだけ使う
+
+function ecMethod(sw) {
+  return EC_METHODS.includes(sw.ecLb) ? sw.ecLb : 'src-mac';
+}
+
+// IPv4 / IPv6 / MAC アドレスの下3ビット
+function low3(addr) {
+  return (addr.includes(':') ? parseInt(addr.split(':').pop() || '0', 16) : Number(addr.split('.').pop())) & 7;
+}
+
+/** f: { srcMac, dstMac, srcIp, dstIp }。IP の無いフレーム(ARP など)は、IP の方式でも MAC で決める */
+function ecHash(method, f) {
+  const ip = method.endsWith('ip') && Boolean(f.srcIp && f.dstIp);
+  const [s, d] = ip ? [f.srcIp, f.dstIp] : [f.srcMac, f.dstMac];
+  const [a, b] = [low3(s), low3(d)];
+  const unit = ip ? 'IP' : 'MAC';
+  const tail = (x) => `…${x.includes(':') ? x.split(':').pop() || '0' : `.${x.split('.').pop()}`}`;
+  if (method.startsWith('src-dst')) return { bucket: a ^ b, calc: `送信元 ${unit} ${tail(s)} と宛先 ${unit} ${tail(d)} の下3ビット ${a} XOR ${b} = ${a ^ b}` };
+  return method.startsWith('src') ? { bucket: a, calc: `送信元 ${unit} ${tail(s)} の下3ビット = ${a}` } : { bucket: b, calc: `宛先 ${unit} ${tail(d)} の下3ビット = ${b}` };
+}
+
+function ecActive(net, swId, group) {
+  const g = (etherChannels(net).groups.get(swId) || new Map()).get(group);
+  return g ? g.members.filter((m) => m.flag === 'P').map((m) => m.port) : [];
+}
+
+// 束ねたポートなら、そのグループ番号
+function ecGroupOf(net, key) {
+  const f = etherChannels(net).flagOf.get(`${deviceIdFromPortKey(key)}|${portIdFromPortKey(key)}`);
+  return f && f.flag === 'P' ? f.group : null;
+}
+
+/** そのフレームを、束のどの線に出すか。@returns { method, bucket, index, count, port, text } / null(束ねていない) */
+function ecPick(net, swId, group, f) {
+  const act = ecActive(net, swId, group);
+  if (!act.length || !f.srcMac || !f.dstMac) return null;
+  const method = ecMethod(net.deviceMap.get(swId));
+  const h = ecHash(method, f);
+  const index = h.bucket % act.length;
+  return { method, bucket: h.bucket, index, count: act.length, port: act[index], text: `${method}: ${h.calc} → ${act.length} 本で割った余り ${index} → ${act[index].name}` };
+}
+
+// path の i 番目(束から出るところ)を含む L2 区間の両端。フレームの MAC アドレスはこの2つのもの
+function segEnds(net, path, i) {
+  const edge = (from, step) => {
+    for (let j = from; j >= 0 && j < path.length; j += step) {
+      const { dev, port } = getPort(net, path[j]);
+      if (isSviKey(net, path[j]) || isPoKey(net, path[j])) return path[j];
+      if (dev && !isAirDevice(dev)) {
+        if (dev.type !== 'switch') return path[j];
+        if (port && port.routed) return receiverKey(net, path[j]);
+      }
+    }
+    return path[step > 0 ? path.length - 1 : 0];
+  };
+  return [edge(i - 1, -1), edge(i + 1, 1)];
+}
+
+/**
+ * 経路が束を通るところを、負荷分散で選ばれる線に差し替える(届くかどうかは変わらない)
+ * ips: { src, dst } パケットの IP。dstMac: HSRP の仮想 MAC のように、宛先がポートの MAC と違うとき
+ */
+function ecRoute(net, path, ips, dstMac) {
+  let res = path;
+  for (let i = 0; i + 1 < path.length; i++) {
+    const swId = deviceIdFromPortKey(path[i]);
+    if (swId === deviceIdFromPortKey(path[i + 1])) continue;
+    const group = ecGroupOf(net, path[i]);
+    if (group === null) continue;
+    // メンバーにポートセキュリティがあると線ごとに通る・通らないが変わるので、見つけた線のままにする
+    const secured = ecActive(net, swId, group).some((p) => [p, getPort(net, net.cables.get(portKey(swId, p.id))).port].some((x) => x && x.psec && x.psec.enabled));
+    if (secured) continue;
+    const [start, end] = segEnds(net, path, i);
+    const pick = ecPick(net, swId, group, { srcMac: keyMac(net, start), dstMac: dstMac || keyMac(net, end), srcIp: ips && ips.src, dstIp: ips && ips.dst });
+    if (!pick) continue;
+    const from = portKey(swId, pick.port.id);
+    if (from !== path[i]) {
+      if (res === path) res = path.slice();
+      res[i] = from;
+      res[i + 1] = net.cables.get(from);
+    }
+    if (ecLog) ecLog.set(`${from}|${start}|${end}`, pick);
+  }
+  return res;
+}
+
+// 行きの逆をたどる返事(WS3 から戻るとき)。線は返す側のスイッチが選び直す
+function ecReply(net, path, src, dst) {
+  return ecRoute(net, reversePath(path), { src, dst });
+}
+
+// net.pkt を使わない判定(DNS・インターネット宛てなど)でも、線を選ぶための IP を渡す
+function withFlow(net, src, dst, fn) {
+  const prev = net.flow;
+  net.flow = { src, dst };
+  try {
+    return fn();
+  } finally {
+    net.flow = prev;
+  }
+}
+
+/** 画面・show 用: 束ねた線ごとの受け持ちの箱。load は show etherchannel port-channel の Load(16進) */
+function ecLoads(devices, connections, swId, group) {
+  const act = ecActive(makeNet(devices, connections), swId, group);
+  return act.map((p, i) => {
+    const buckets = [0, 1, 2, 3, 4, 5, 6, 7].filter((b) => b % act.length === i);
+    return { id: p.id, name: p.name, buckets, load: buckets.reduce((n, b) => n + 2 ** b, 0).toString(16).toUpperCase().padStart(2, '0') };
+  });
+}
+
+/** test etherchannel load-balance 用 */
+function ecTest(devices, connections, swId, group, f) {
+  return ecPick(makeNet(devices, connections), swId, group, { srcMac: '00:00:00:00:00:00', dstMac: '00:00:00:00:00:00', ...f });
+}
+
+/**
+ * PC・サーバーどうしの通信が、このスイッチから束のどの線に出るか
+ * @returns { list: [{ group, port, portId, from, to, bucket, text }], cut(多すぎて途中でやめた) }
+ */
+function ecFlows(devices, connections, swId) {
+  const MAX_PAIRS = 150;
+  const hosts = devices.filter((d) => ['pc', 'server'].includes(d.type) && isValidIp(d.ports[0].ip));
+  const list = [];
+  const prev = { quiet: quietProbe, log: ecLog };
+  let pairs = 0;
+  quietProbe = true;
+  try {
+    hosts.forEach((a, i) => hosts.slice(i + 1).forEach((b) => {
+      pairs += 1;
+      if (pairs > MAX_PAIRS) return;
+      ecLog = new Map();
+      const r = pingCheck(devices, connections, a.id, b.id);
+      if (!r.success) return;
+      const net = makeNet(devices, connections);
+      [[r.portPath, a, b], [r.replyPortPath, b, a]].forEach(([path, s, d]) => (path || []).forEach((k, n) => {
+        if (deviceIdFromPortKey(k) !== swId || !path[n + 1] || deviceIdFromPortKey(path[n + 1]) === swId) return;
+        const group = ecGroupOf(net, k);
+        if (group === null) return;
+        const pick = ecLog.get(`${k}|${segEnds(net, path, n).join('|')}`);
+        list.push({ group, port: getPort(net, k).port.name, portId: portIdFromPortKey(k), from: s.name, to: d.name, bucket: pick ? pick.bucket : null, text: pick ? pick.text : '' });
+      }));
+    }));
+  } finally {
+    quietProbe = prev.quiet;
+    ecLog = prev.log;
+  }
+  return { list, cut: pairs > MAX_PAIRS };
 }
 
 // ---- STP(PVST+。VLAN ごとに計算する)----
@@ -2457,6 +2621,10 @@ function hostToGateway(net, src) {
  * @returns { success, message, portPath, via }
  */
 function oneWay(net, src, dstIf) {
+  return withFlow(net, hostIface(src).ip, dstIf.ip, () => oneWayRun(net, src, dstIf));
+}
+
+function oneWayRun(net, src, dstIf) {
   const srcIf = hostIface(src);
   const startKey = portKey(src.id, srcIf.portId);
 
@@ -2616,7 +2784,7 @@ function hostToInternet(net, src, dstIp, protocol, port) {
   const problem = hostSetupProblem(net, src);
   if (problem) return { success: false, portPath: [startKey], message: problem };
 
-  const gw = hostToGateway(net, src);
+  const gw = withFlow(net, srcIf.ip, dstIp, () => hostToGateway(net, src));
   if (!gw.success) return { success: false, portPath: gw.portPath, message: gw.message };
   if (gw.gwDevice.type !== 'ws3') {
     return {
@@ -2773,7 +2941,7 @@ function pingIp(devices, connections, srcDeviceId, dstIp, count) {
     lines: [header, ...rtts.map((t) => `${dstIp} からの応答: バイト数 =32 時間 =${t}ms TTL=${host.ttl || 115}`), ...pingStatsLines(dstIp, n, rtts)],
     devicePath: pathToDeviceIds(joinPaths(out.portPath, reversePath(out.portPath))),
     portPath: out.portPath,
-    replyPortPath: reversePath(out.portPath),
+    replyPortPath: ecReply(net, out.portPath, dstIp, hostIface(src).ip),
   };
 }
 
@@ -2851,7 +3019,7 @@ function nslookup(devices, connections, srcDeviceId, name, serverIp) {
       lines: [...head, `*** ${serverLabel} が ${name} を見つけられません: Non-existent domain`],
       devicePath,
       portPath: path,
-      replyPortPath: reversePath(path),
+      replyPortPath: ecReply(net, path, server, hostIface(src).ip),
       server,
       upstream,
     };
@@ -2863,7 +3031,7 @@ function nslookup(devices, connections, srcDeviceId, name, serverIp) {
     lines: [...head, '権限のない回答:', `名前:    ${rec.name}`, `Address:  ${rec.ip}`],
     devicePath,
     portPath: path,
-    replyPortPath: reversePath(path),
+    replyPortPath: ecReply(net, path, server, hostIface(src).ip),
     server,
     upstream,
   };
@@ -3078,7 +3246,7 @@ function tcpTest(devices, connections, srcDeviceId, dstIp, port) {
       : `${dstIp}(${host.name}) は TCP/${port} で待ち受けていません(接続を拒否)`,
     devicePath: pathToDeviceIds(joinPaths(out.portPath, reversePath(out.portPath))),
     portPath: out.portPath,
-    replyPortPath: reversePath(out.portPath),
+    replyPortPath: ecReply(net, out.portPath, dstIp, hostIface(src).ip),
     srcIp,
   };
 }
@@ -3576,6 +3744,11 @@ window.NetLogic = {
   aclSummary,
   ifConfigOf,
   isL3Switch,
+  EC_METHODS,
+  ecMethod,
+  ecLoads,
+  ecTest,
+  ecFlows,
   canRoute,
   l3Configs,
   natTranslations,

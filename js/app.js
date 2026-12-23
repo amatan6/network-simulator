@@ -880,6 +880,7 @@ function renderCables() {
     line.appendChild(title);
     svgEl.appendChild(line);
   });
+  drawEcFlows();
   simSync();
 }
 
@@ -936,7 +937,111 @@ function fieldRow(id, label, value, placeholder) {
   </label>`;
 }
 
+// ---- EtherChannel の負荷分散の見える化 ----
+// 「通信ごとの行き先を表示」を押したスイッチの、束から出る通信を線ごとに色分けする(パネルと図で同じ色)
+const EC_COLORS = ['#2563eb', '#ea580c', '#16a34a', '#9333ea', '#db2777', '#0891b2', '#ca8a04', '#4b5563'];
+const ecView = { id: null, flows: null };
+
+function refreshEcView() {
+  const N = window.NetLogic;
+  const sw = ecView.id && ecView.id === selectedDeviceId ? getDevice(ecView.id) : null;
+  if (!sw) ecView.id = null;
+  ecView.flows = sw ? N.ecFlows(state.devices, state.connections, sw.id) : null;
+  drawEcFlows();
+}
+
+function drawEcFlows() {
+  svgEl.querySelectorAll('.ec-flow').forEach((e) => e.remove());
+  const sw = ecView.flows && getDevice(ecView.id);
+  if (!sw) return;
+  const add = (p, cls, color, width) => {
+    const line = document.createElementNS('http://www.w3.org/2000/svg', 'line');
+    Object.entries({ x1: p.a.x, y1: p.a.y, x2: p.b.x, y2: p.b.y, class: `ec-flow ${cls}` }).forEach(([k, v]) => line.setAttribute(k, v));
+    line.style.stroke = color;
+    line.style.strokeWidth = String(width);
+    svgEl.appendChild(line);
+  };
+  sw.portChannels.forEach((po) => {
+    const lanes = [];
+    window.NetLogic.ecLoads(state.devices, state.connections, sw.id, po.id).forEach((m, i) => {
+      const conn = findConnectionByPort(sw.id, m.id);
+      if (!conn) return;
+      const mine = conn.fromDevice === sw.id && conn.fromPort === m.id;
+      const a = getPortAbsolutePos(sw, m.id);
+      const b = getPortAbsolutePos(getDevice(mine ? conn.toDevice : conn.fromDevice), mine ? conn.toPort : conn.fromPort);
+      lanes.push({ a, b, color: EC_COLORS[i], n: ecView.flows.list.filter((f) => f.portId === m.id).length });
+    });
+    const mid = (k) => lanes.reduce((t, p) => t + (p.a[k] + p.b[k]) / 2, 0) / lanes.length;
+    lanes.forEach((p) => add(p, 'ec-flow-base', '#fff', 8)); // 元のケーブルの色や点線を隠す
+    lanes.forEach((p) => add(p, `ec-flow-line${p.n ? '' : ' idle'}`, p.color, p.n ? 3 + Math.min(p.n, 6) * 0.6 : 3));
+    // 件数の札は、束の外側(その線がある側)に出す。3本以上のときは線に沿ってずらす
+    lanes.forEach((p, i) => {
+      const len = Math.hypot(p.b.x - p.a.x, p.b.y - p.a.y) || 1;
+      const nx = -(p.b.y - p.a.y) / len;
+      const ny = (p.b.x - p.a.x) / len;
+      const off = ((p.a.x + p.b.x) / 2 - mid('x')) * nx + ((p.a.y + p.b.y) / 2 - mid('y')) * ny;
+      const side = Math.abs(off) > 0.5 ? Math.sign(off) : i % 2 ? 1 : -1;
+      const t = 0.5 + (i - (lanes.length - 1) / 2) * 0.14;
+      cableText(p.a.x + (p.b.x - p.a.x) * t + nx * side * 30, p.a.y + (p.b.y - p.a.y) * t + ny * side * 30, `${p.n}件`, 'cable-tag ec-flow ec-flow-tag');
+      svgEl.lastChild.style.fill = p.color;
+    });
+  });
+}
+
+function renderEcBalance(device) {
+  const N = window.NetLogic;
+  if (!device.portChannels.length) return '';
+  const now = N.ecMethod(device);
+  const names = { 'src-mac': '送信元 MAC(既定)', 'dst-mac': '宛先 MAC', 'src-dst-mac': '送信元と宛先の MAC', 'src-ip': '送信元 IP', 'dst-ip': '宛先 IP', 'src-dst-ip': '送信元と宛先の IP' };
+  let html = '<h4>EtherChannel の負荷分散</h4><label>線の決め方(port-channel load-balance)<select id="ec-lb">';
+  N.EC_METHODS.forEach((m) => { html += `<option value="${m}"${m === now ? ' selected' : ''}>${m}: ${names[m]}</option>`; });
+  html += '</select></label>';
+  const on = ecView.id === device.id && ecView.flows;
+  device.portChannels.forEach((po) => {
+    const loads = N.ecLoads(state.devices, state.connections, device.id, po.id);
+    if (!loads.length) return;
+    html += `<div class="ec-boxes"><span>Po${po.id}</span>`;
+    for (let b = 0; b < 8; b++) {
+      const i = b % loads.length;
+      html += `<i style="background:${EC_COLORS[i]}" title="箱 ${b} → ${loads[i].name}">${b}</i>`;
+    }
+    html += '</div><ul class="ec-lanes">';
+    loads.forEach((l, i) => {
+      const list = on ? ecView.flows.list.filter((f) => f.portId === l.id) : [];
+      html += `<li><b style="color:${EC_COLORS[i]}">${l.name}</b> 箱 ${l.buckets.join('・')}${on ? ` <b>${list.length}件</b>` : ''}`;
+      list.slice(0, 12).forEach((f) => { html += `<div title="${escapeHtml(f.text)}">${escapeHtml(f.from)} → ${escapeHtml(f.to)}${f.bucket === null ? '' : `<small>箱 ${f.bucket}</small>`}</div>`; });
+      if (list.length > 12) html += `<div class="muted">ほか ${list.length - 12}件</div>`;
+      html += '</li>';
+    });
+    html += '</ul>';
+    if (on && !ecView.flows.list.some((f) => f.group === po.id)) html += '<p class="cfg-note">この束から出る通信はありません(STP で止まっているか、別の道を通っています)</p>';
+    if (on && loads.length > 1 && ecView.flows.list.filter((f) => f.group === po.id).length > 1 && loads.some((l) => !ecView.flows.list.some((f) => f.portId === l.id))) {
+      html += `<p class="cfg-note warn">⚠ 使われていない線があります。${now} で見るアドレスが、どの通信でも同じか、同じ箱に入るためです</p>`;
+    }
+  });
+  html += `<button type="button" id="ec-view" class="add-btn">${on ? '行き先の表示をやめる' : '通信ごとの行き先を表示'}</button>`;
+  html += `<p class="cfg-note">アドレスの下3ビット(0〜7)が箱の番号。このスイッチから<b>出る</b>向きだけの設定です。${on ? `PC・サーバーどうしの ping で調べた結果です(行にマウスを乗せると計算が出ます)${ecView.flows.cut ? '。組み合わせが多いので途中までです' : ''}` : ''}</p>`;
+  return html;
+}
+
+function bindEcBalance(device) {
+  const sel = document.getElementById('ec-lb');
+  if (!sel) return;
+  sel.addEventListener('change', () => {
+    if (sel.value === 'src-mac') delete device.ecLb;
+    else device.ecLb = sel.value;
+    iosLog(device, `port-channel load-balance ${sel.value}`);
+    render();
+    autoSave();
+  });
+  document.getElementById('ec-view').addEventListener('click', () => {
+    ecView.id = ecView.id === device.id ? null : device.id;
+    renderConfigPanel();
+  });
+}
+
 function renderConfigPanel() {
+  refreshEcView();
   if (!selectedDeviceId) {
     configPanelEl.classList.add('hidden');
     configContentEl.innerHTML = '';
@@ -1009,6 +1114,7 @@ function renderConfigPanel() {
       html += renderSvis(device);
     }
     html += renderStpSummary(device);
+    html += renderEcBalance(device);
 
     html += '<h4>ポートミラーリング(Wireshark等でのキャプチャ検証用)</h4>';
     html += '<label>ミラー先ポート(キャプチャ機器を接続するポート)'
@@ -1804,6 +1910,8 @@ function bindVlanEvents(device) {
     renderCables();
     autoSave();
   };
+
+  bindEcBalance(device);
 
   document.getElementById('cfg-add-vlan').addEventListener('click', () => {
     const idInput = document.getElementById('cfg-new-vlan-id');

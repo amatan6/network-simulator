@@ -1135,6 +1135,16 @@ body[data-mode="delete"] .port-dot:hover {
 .port-dot.stp-blk { background: #f59e0b; border-color: #b45309; }
 .ec-ring { fill: none; stroke: #0f766e; stroke-width: 2; }
 .ec-tag { fill: #0f766e; }
+.ec-flow { pointer-events: none; }
+.ec-flow-line.idle { stroke-dasharray: 2 7; }
+.ec-flow-tag { font-size: 14px; stroke-width: 4; }
+.ec-boxes { display: flex; align-items: center; gap: 3px; margin: 8px 0 4px; font-size: 12px; }
+.ec-boxes span { min-width: 34px; font-weight: 600; }
+.ec-boxes i { width: 22px; height: 22px; line-height: 22px; border-radius: 4px; color: #fff; font-style: normal; font-size: 11px; font-weight: 700; text-align: center; }
+.ec-lanes { list-style: none; margin: 0 0 6px; padding: 0; font-size: 12px; }
+.ec-lanes li { padding: 3px 0; border-top: 1px solid #eef0f3; }
+.ec-lanes div { padding-left: 12px; color: #374151; }
+.ec-lanes small { margin-left: 6px; color: #6b7280; }
 .stp-blk-text { color: #b45309; font-weight: 600; }
 .stp-blk-mark { fill: #f59e0b; stroke: #fff; stroke-width: 1.5; }
 

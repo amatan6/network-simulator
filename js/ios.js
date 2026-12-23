@@ -260,7 +260,12 @@ function iosShowTree(device, priv) {
     k.etherchannel = {
       h: 'EtherChannel の状態',
       run: showEtherchannel,
-      k: { summary: { h: '一覧(P = 束ねている)', run: showEtherchannel } },
+      arg: '[グループ番号] summary | port-channel',
+      k: {
+        summary: { h: '一覧(P = 束ねている)', run: showEtherchannel },
+        'load-balance': { h: '負荷分散の方式', run: showEcLoadBalance },
+        'port-channel': { h: '線ごとの受け持ち(Load)', run: (c) => showEcPortChannel(c, null) },
+      },
     };
   }
   if (!sw || l3) {
@@ -327,6 +332,15 @@ function iosExecTree(device, priv) {
       copy: { h: '設定をコピーする', k: { 'running-config': { h: '今動いている設定', k: { 'startup-config': { h: '保存先(起動時の設定)', run: iosCopyRunStart } } } } },
     });
     if (device.type === 'switch') {
+      k.test = {
+        h: '動作を試す',
+        k: {
+          etherchannel: {
+            h: 'EtherChannel',
+            k: { 'load-balance': { h: 'どの線を通るか調べる', k: { interface: { h: '調べる束', arg: 'port-channel <番号> ip|mac <送信元> <宛先>', run: iosTestEc } } } },
+          },
+        },
+      };
       const clr = (type, h) => ({ h, run: (c) => clearPortSecurity(c, type), arg: '[interface <名前>]' });
       k.clear = {
         h: '表やカウンターを消す',
@@ -413,6 +427,12 @@ function iosConfigTree(device) {
         vlan: { h: 'VLAN ごとの設定', arg: '<VLAN> priority <0-61440> | root primary|secondary', run: cfgStpVlan },
       },
     };
+    const lbHelp = { 'src-mac': '送信元 MAC(既定)', 'dst-mac': '宛先 MAC', 'src-dst-mac': '送信元と宛先の MAC', 'src-ip': '送信元 IP', 'dst-ip': '宛先 IP', 'src-dst-ip': '送信元と宛先の IP' };
+    k['port-channel'] = {
+      h: 'EtherChannel 全体の設定',
+      k: { 'load-balance': { h: '束のどの線を使うかの決め方', k: Object.fromEntries(window.NetLogic.EC_METHODS.map((m) => [m, { h: lbHelp[m], run: (c) => cfgEcLoadBalance(c, m) }])) } },
+    };
+    k.no.k['port-channel'] = { h: 'EtherChannel 全体の設定を戻す', k: { 'load-balance': { h: '既定(src-mac)に戻す', run: (c) => cfgEcLoadBalance(c, 'src-mac') } } };
     k.no.k['spanning-tree'] = { h: 'STP の設定を戻す', k: { vlan: { h: 'VLAN の STP を止める / priority を戻す', arg: '<VLAN> [priority|root]', run: cfgNoStpVlan } } };
   }
   if (!sw || l3) {
@@ -3274,9 +3294,102 @@ async function showSpanningTree(c, vlanFilter) {
   if (blk.length) log(`💡 ${device.name}: ${blk.join(', ')} は Altn BLK(ループを防ぐためにブロック中)。ルートポートが切れると代わりに使われます`);
 }
 
+// ---- EtherChannel の負荷分散 ----
+
+async function cfgEcLoadBalance(c, method) {
+  if (method === 'src-mac') delete c.device.ecLb;
+  else c.device.ecLb = method;
+  iosApplied();
+  log(`💡 ${c.device.name}: 負荷分散の方式は ${method}。このスイッチから出る向きだけに効きます(戻りは相手のスイッチの設定)。スイッチ全体の設定なので、全部の Port-channel に効きます`);
+}
+
+async function showEcLoadBalance(c) {
+  const m = window.NetLogic.ecMethod(c.device);
+  const word = (unit) => {
+    const w = m.startsWith('src-dst') ? 'Source XOR Destination' : m.startsWith('src') ? 'Source' : 'Destination';
+    return `${w} ${unit} address`;
+  };
+  const ip = m.endsWith('ip') ? 'IP' : 'MAC';
+  await iosOut(
+    c.device,
+    'EtherChannel Load-Balancing Configuration:', `        ${m}`, '',
+    'EtherChannel Load-Balancing Addresses Used Per-Protocol:',
+    `Non-IP: ${word('MAC')}`, `  IPv4: ${word(ip)}`, `  IPv6: ${word(ip)}`,
+  );
+}
+
+async function showEcPortChannel(c, only) {
+  const N = window.NetLogic;
+  const { device } = c;
+  const groups = N.etherChannelInfo(state.devices, state.connections, device.id).filter((g) => only === null || g.group === only);
+  const lines = ['                Channel-group listing:', '                ----------------------', ''];
+  groups.forEach((g) => {
+    const loads = N.ecLoads(state.devices, state.connections, device.id, g.group);
+    lines.push(
+      `Group: ${g.group}`, '----------', `Port-channel: Po${g.group}`, '------------',
+      `Number of ports = ${loads.length}`, `Port state      = Port-channel ${g.up ? 'Ag-Inuse' : 'Ag-Not-Inuse'}`, `Protocol        = ${g.protocol}`, '',
+      'Ports in the Port-channel:', '', 'Index   Load   Port     EC state        No of bits', '------+------+------+------------------+-----------',
+      ...loads.map((l, i) => `${String(i).padStart(3)}     ${l.load}     ${l.name.padEnd(9)}${'Active'.padEnd(19)}${l.buckets.length}`), '',
+    );
+  });
+  await iosOut(device, ...lines);
+  if (groups.some((g) => g.up)) log('💡 Load は、0〜7 の箱のどれを受け持つかを 2進数の位置で表した 16進数です(55 = 0・2・4・6 番、AA = 1・3・5・7 番)');
+}
+
+// test etherchannel load-balance interface port-channel 1 ip 10.1.1.1 10.1.1.2
+async function iosTestEc(c) {
+  const N = window.NetLogic;
+  const at = c.rest.findIndex((w) => /^(ip|mac)$/i.test(w));
+  const group = at > 0 ? parsePoToken(c.rest.slice(0, at).join('')) : null;
+  if (group === null) {
+    await iosBad(c, 0);
+    return;
+  }
+  const mac = c.rest[at].toLowerCase() === 'mac';
+  const [s, d] = c.rest.slice(at + 1).map((w) => (mac ? parseCiscoMac(w) : N.isValidIp(w) ? w : null));
+  if (!s || !d) {
+    await iosBad(c, s ? at + 2 : at + 1);
+    return;
+  }
+  const { device } = c;
+  if (!iosPo(device, group)) {
+    await iosOut(device, `% Port-channel${group} はありません`);
+    return;
+  }
+  const m = N.ecMethod(device);
+  const pick = N.ecTest(state.devices, state.connections, device.id, group, mac ? { srcMac: s, dstMac: d } : { srcIp: s, dstIp: d });
+  if (!pick) {
+    await iosOut(device, `% Port-channel${group} は、束ねているポートがありません`);
+    return;
+  }
+  if (m.endsWith('ip') === mac) {
+    await iosOut(device, `% 今の方式は ${m} なので、${mac ? 'ip' : 'mac'} のアドレスで調べます`);
+    return;
+  }
+  await iosOut(device, `Would select ${pick.port.name} of Po${group}`);
+  log(`💡 ${device.name} Po${group}: ${pick.text}`);
+}
+
 async function showEtherchannel(c) {
   const { device } = c;
-  const groups = window.NetLogic.etherChannelInfo(state.devices, state.connections, device.id);
+  // show etherchannel 1 [summary | port-channel]
+  const only = c.rest && c.rest.length ? Number(c.rest[0]) : null;
+  if (only !== null) {
+    const sub = (c.rest[1] || 'summary').toLowerCase();
+    if (!Number.isInteger(only) || !iosPo(device, only)) {
+      await iosBad(c, 0);
+      return;
+    }
+    if (sub.length > 1 && 'port-channel'.startsWith(sub)) {
+      await showEcPortChannel(c, only);
+      return;
+    }
+    if (!'summary'.startsWith(sub)) {
+      await iosBad(c, 1);
+      return;
+    }
+  }
+  const groups = window.NetLogic.etherChannelInfo(state.devices, state.connections, device.id).filter((g) => only === null || g.group === only);
   const lines = [
     'Flags:  D - down        P - bundled in port-channel',
     '        I - stand-alone s - suspended',
@@ -3331,7 +3444,7 @@ function iosStpPortLines(p) {
 }
 
 function iosStpGlobalLines(device) {
-  const L = [`spanning-tree mode ${device.stp.mode}`, 'spanning-tree extend system-id'];
+  const L = [...(device.ecLb ? [`port-channel load-balance ${device.ecLb}`, '!'] : []), `spanning-tree mode ${device.stp.mode}`, 'spanning-tree extend system-id'];
   Object.keys(device.stp.priorities).map(Number).sort((a, b) => a - b)
     .forEach((v) => L.push(`spanning-tree vlan ${v} priority ${device.stp.priorities[v]}`));
   device.stp.disabled.slice().sort((a, b) => a - b).forEach((v) => L.push(`no spanning-tree vlan ${v}`));

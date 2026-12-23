@@ -360,16 +360,19 @@ function run6(net, srcId, dstText, ifName) {
   if (kind6(dst) === 'loop') return { success: true, self: true, message: '自分自身(::1)への ping', src, dst };
   const hint = ifName ? ifaces6(net, src).find((i) => i.up && i.ifName === ifName) : null;
   if (ifName && !hint) return stop(`${src.name} の ${ifName} は down か、IPv6 が設定されていません`);
-  const forward = walk6(net, src, dst, hint);
+  let forward = walk6(net, src, dst, hint);
   if (forward.ok && forward.dev === src) return { success: true, self: true, message: `自分自身(${fmt6(dst)})への ping`, src, dst };
   const first = forward.trace[0];
   const srcIp = first ? source6(net, src, first.outIf, dst) : '';
   if (first && !srcIp) return stop(`${src.name} に、送信元にできるグローバルアドレスがありません`, { general: true });
+  // 送信元アドレスが決まったので、EtherChannel のどの線を通るかを決め直す
+  const flow = (a, b, fn) => withFlow(net, a, b, fn);
+  if (srcIp && net.devices.some((d) => (d.portChannels || []).length)) forward = flow(srcIp, fmt6(dst), () => walk6(net, src, dst, hint));
   if (!forward.ok) {
     return { success: false, message: `往路(Echo Request)失敗: ${forward.message}`, portPath: forward.path, forward, src, dst, srcIp, noRoute: forward.noRoute && forward.dev === src, general: forward.general, local: forward.dev === src };
   }
   const s = parse6(srcIp);
-  const reply = walk6(net, forward.dev, s, kind6(s) === 'll' ? forward.inIf : null);
+  const reply = flow(fmt6(dst), srcIp, () => walk6(net, forward.dev, s, kind6(s) === 'll' ? forward.inIf : null));
   const base = { portPath: forward.path, replyPortPath: reply.path, forward, reply, src, dst, srcIp, dstId: forward.dev.id };
   if (!reply.ok) return { ...base, success: false, message: `${forward.dev.name} までは届きましたが、応答(Echo Reply)が戻れません: ${reply.message}` };
   return { ...base, success: true, message: `${fmt6(dst)}(${forward.dev.name}) へ疎通成功(IPv6)` };
@@ -487,7 +490,7 @@ function simSlaac(net, b, o) {
   const me = info.iface;
   const send = (from, dstIp, flow, text, l4, endNote) => {
     const dstMac = mcastMac6(parse6(dstIp));
-    simFlood(net, portKey(from.deviceId, from.portId), from.tag).forEach((layer) => {
+    simFlood(net, portKey(from.deviceId, from.portId), from.tag, { dstMac, srcIp: from.ll, dstIp }).forEach((layer) => {
       b.nextStep();
       layer.forEach((tx) => {
         const to = simDev(net, tx.to);
