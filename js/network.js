@@ -189,6 +189,7 @@ function normalizeDevice(device) {
   normalizeQos(device); // js/qos.js
   normalizeBackup(device); // js/backup.js
   normalizeDisc(device); // js/lldp.js
+  normalizeOspf(device); // js/ospf.js
   normalizeV6(device); // js/ipv6.js
   if (device.type === 'ws3') {
     const d = defaultWs3();
@@ -3382,175 +3383,7 @@ function portStatus(devices, connections, deviceId, portId) {
   return pp && (pp.shutdown || pp.errdis) ? 'down' : 'up';
 }
 
-// ---- OSPF ----(静的ルートと、ルートの選び方は js/route.js)
-
-// OSPF の network <アドレス> <ワイルドカード> area <番号>
-function wildcardMatch(ip, network, wildcard) {
-  if (![ip, network, wildcard].every(isValidIp)) return false;
-  const care = ~ipToInt(wildcard) >>> 0;
-  return ((ipToInt(ip) & care) >>> 0) === ((ipToInt(network) & care) >>> 0);
-}
-
-function normArea(a) {
-  const t = String(a).trim();
-  return isValidIp(t) ? String(ipToInt(t)) : String(Number(t));
-}
-
-// ルーターID: router-id の設定 → 無ければインターフェースの一番大きいIP
-function ospfRouterId(device) {
-  if (device.ospf && isValidIp(device.ospf.routerId)) return device.ospf.routerId;
-  const ips = l3Interfaces(device).map((i) => i.ip).filter(isValidIp);
-  if (!ips.length) return '0.0.0.0';
-  return ips.reduce((x, y) => (ipToInt(y) > ipToInt(x) ? y : x));
-}
-
-/**
- * OSPF の状態(ネットワーク全体)。makeNet の結果ごとに1回だけ計算する
- * ifs: OSPF が動いているインターフェース / adj: ネイバー(FULL)の組 / issues: ネイバーになれない理由
- */
-function ospfState(net) {
-  if (net.ospfCache) return net.ospfCache;
-  const ifs = [];
-  net.devices.filter((d) => canRoute(d) && d.ospf).forEach((r) => {
-    const rid = ospfRouterId(r);
-    l3Interfaces(r).filter((i) => isValidIp(i.mask)).forEach((i) => {
-      const nw = (r.ospf.networks || []).find((n) => wildcardMatch(i.ip, n.network, n.wildcard));
-      if (!nw) return;
-      ifs.push({
-        r,
-        i,
-        rid,
-        area: normArea(nw.area),
-        areaText: String(nw.area),
-        passive: (r.ospf.passive || []).includes(i.ifName),
-        up: portStatus(net.devices, net.connections, r.id, i.portId) === 'up',
-      });
-    });
-  });
-  const adj = [];
-  const issues = [];
-  for (let x = 0; x < ifs.length; x++) {
-    for (let y = x + 1; y < ifs.length; y++) {
-      const a = ifs[x];
-      const b = ifs[y];
-      if (a.r === b.r || !a.up || !b.up || a.passive || b.passive) continue;
-      if (!sameSubnet(a.i.ip, a.i.mask, b.i.ip) && !sameSubnet(b.i.ip, b.i.mask, a.i.ip)) continue;
-      const link = l2Search(net, portKey(a.r.id, a.i.portId), a.i.tag, ifaceTarget(b.i));
-      if (!link) continue;
-      const where = `${a.r.name} ${a.i.ifName} ↔ ${b.r.name} ${b.i.ifName}`;
-      const issue = (text) => issues.push({ routers: [a.r.id, b.r.id], text: `${where}: ${text}` });
-      if (a.i.mask !== b.i.mask) { issue(`サブネットマスクが違う(${a.i.mask} / ${b.i.mask})ためネイバーになれません`); continue; }
-      if (a.area !== b.area) { issue(`エリア番号が違う(area ${a.areaText} / area ${b.areaText})ためネイバーになれません`); continue; }
-      if (a.rid === b.rid) { issue(`ルーターIDが同じ(${a.rid})ためネイバーになれません`); continue; }
-      const blocked = ospfAclBlock(a, b) || ospfAclBlock(b, a);
-      if (blocked) { issue(blocked); continue; }
-      const held = ipsgHeld(net, link, portKey(a.r.id, a.i.portId), a.i.tag, a.i.ip) || ipsgHeld(net, reversePath(link), portKey(b.r.id, b.i.portId), b.i.tag, b.i.ip);
-      if (held) { issue(held.why); continue; }
-      adj.push([a, b]);
-    }
-  }
-  // 片方だけ OSPF / 片方だけ passive も、つながっていれば理由として出す
-  net.devices.filter((d) => canRoute(d) && d.ospf).forEach((r) => {
-    ifs.filter((x) => x.r === r && x.passive && x.up).forEach((x) => {
-      issues.push({ routers: [r.id], text: `${r.name} ${x.i.ifName} は passive-interface のため Hello を送りません(このインターフェースではネイバーを作りません)` });
-    });
-  });
-  net.ospfCache = { ifs, adj, issues };
-  return net.ospfCache;
-}
-
-// 受け取る側の ACL(in)が OSPF の Hello を止めていないか
-function ospfAclBlock(x, from) {
-  const cfg = ifConfigOf(x.r, x.i.portId, x.i.tag);
-  if (!cfg || !cfg.aclIn) return null;
-  const v = aclEvaluate(x.r, cfg.aclIn, { proto: 'ospf', src: from.i.ip, dst: '224.0.0.5' });
-  if (v.permit) return null;
-  return `${x.r.name} ${x.i.ifName} の ACL ${cfg.aclIn}(in)が OSPF の Hello(${from.i.ip} → 224.0.0.5)を拒否しているためネイバーになれません`;
-}
-
-// DR/BDR の役割(同じセグメントでルーターIDが一番大きいのが DR、次が BDR)
-function ospfRole(s, ifx) {
-  const peers = s.adj.filter((p) => p.includes(ifx)).map((p) => (p[0] === ifx ? p[1] : p[0]));
-  const members = [ifx, ...peers].sort((a, b) => ipToInt(b.rid) - ipToInt(a.rid));
-  const idx = members.indexOf(ifx);
-  return idx === 0 ? 'DR' : idx === 1 ? 'BDR' : 'DROTHER';
-}
-
-// OSPF で覚えたルート(コストはギガビットのリンク1つ=1 として計算)
-function ospfRoutes(net, router) {
-  const s = ospfState(net);
-  if (!s.ifs.some((x) => x.r.id === router.id)) return [];
-  const dist = new Map([[router.id, 0]]);
-  const first = new Map();
-  const queue = [router.id];
-  while (queue.length) {
-    const u = queue.shift();
-    s.adj.forEach((pair) => {
-      [[pair[0], pair[1]], [pair[1], pair[0]]].forEach(([x, y]) => {
-        if (x.r.id !== u || dist.has(y.r.id)) return;
-        dist.set(y.r.id, dist.get(u) + 1);
-        first.set(y.r.id, u === router.id ? { nextHop: y.i.ip, outIf: x.i.ifName, area: x.area } : first.get(u));
-        queue.push(y.r.id);
-      });
-    });
-  }
-  const connected = l3Interfaces(router).filter((i) => isValidIp(i.mask))
-    .map((i) => `${intToIp((ipToInt(i.ip) & ipToInt(i.mask)) >>> 0)}/${i.mask}`);
-  const best = new Map();
-  const offer = (route) => {
-    const key = `${route.network}/${route.mask}`;
-    const cur = best.get(key);
-    if (!cur || route.metric < cur.metric) best.set(key, route);
-  };
-  s.ifs.forEach((x) => {
-    if (x.r.id === router.id || !dist.has(x.r.id) || !x.up) return;
-    const network = intToIp((ipToInt(x.i.ip) & ipToInt(x.i.mask)) >>> 0);
-    if (connected.includes(`${network}/${x.i.mask}`)) return;
-    const f = first.get(x.r.id);
-    offer({ network, mask: x.i.mask, nextHop: f.nextHop, iface: f.outIf, metric: dist.get(x.r.id) + 1, code: f.area === x.area ? 'O' : 'O IA', ad: 110 });
-  });
-  // default-information originate: デフォルトルートを持つルーターが OSPF で配る
-  net.devices.filter((d) => canRoute(d) && d.ospf && d.ospf.defaultOriginate && d.id !== router.id && dist.has(d.id)).forEach((d) => {
-    if (!validStaticRoutes(d).some((r) => r.code === 'S*' && routeUsable(net, d, r))) return;
-    const f = first.get(d.id);
-    offer({ network: '0.0.0.0', mask: '0.0.0.0', nextHop: f.nextHop, iface: f.outIf, metric: 1, code: 'O*E2', ad: 110 });
-  });
-  return [...best.values()];
-}
-
-/**
- * show ip ospf neighbor / interface 用
- * @returns { enabled, routerId, neighbors: [{ rid, ip, ifName, role, name }], interfaces: [...], issues: [文字列] }
- */
-function ospfInfo(devices, connections, routerId) {
-  const r = findDevice(devices, routerId);
-  const net = makeNet(devices, connections);
-  const s = ospfState(net);
-  const neighbors = [];
-  s.adj.forEach((pair) => {
-    [[pair[0], pair[1]], [pair[1], pair[0]]].forEach(([me, nb]) => {
-      if (me.r.id !== routerId) return;
-      neighbors.push({ rid: nb.rid, ip: nb.i.ip, ifName: me.i.ifName, role: ospfRole(s, nb), name: nb.r.name });
-    });
-  });
-  const interfaces = s.ifs.filter((x) => x.r.id === routerId).map((x) => ({
-    ifName: x.i.ifName,
-    ip: x.i.ip,
-    mask: x.i.mask,
-    area: x.areaText,
-    passive: x.passive,
-    up: x.up,
-    role: x.passive || !x.up ? (x.up ? 'DR' : 'DOWN') : ospfRole(s, x),
-    nbrs: s.adj.filter((p) => p.includes(x)).length,
-  }));
-  return {
-    enabled: Boolean(r && r.ospf),
-    routerId: r ? ospfRouterId(r) : '0.0.0.0',
-    neighbors,
-    interfaces,
-    issues: s.issues.filter((x) => x.routers.includes(routerId)).map((x) => x.text),
-  };
-}
+// 静的ルートとルートの選び方は js/route.js、OSPF は js/ospf.js
 
 /**
  * ルーターのルーティングテーブル(show ip route 用)
@@ -3808,9 +3641,7 @@ window.NetLogic = {
   ecModesOk,
   stpDefaultCost,
   routingTable,
-  ospfInfo,
   sviStatus,
-  wildcardMatch,
   routerPing,
   macTable,
   routerArp,

@@ -621,6 +621,7 @@ function refreshDhcp() {
   const tripped = window.NetLogic.updateErrDisable(state.devices, state.connections);
   notifyErrDisable(tripped);
   if (tripped.length) notifyHsrp(window.NetLogic.updateHsrp(state.devices, state.connections));
+  window.NetLogic.updateOspf(state.devices, state.connections); // DR / BDR(js/ospf.js)
   window.NetLogic.applyDhcp(state.devices, state.connections);
   notifyDot1x(); // js/dot1x-ui.js
   notifyDhcp(); // js/snoop-ui.js
@@ -1702,7 +1703,6 @@ function bindSviEvents(device) {
   });
 }
 
-// OSPF の状態(設定は CLI で行う)
 // STP と EtherChannel の状態(見るだけ。設定は CLI で)
 // MAC の持ち主の名前(構成の中にいなければ空)
 function macOwnerName(mac) {
@@ -1826,24 +1826,6 @@ function renderStpSummary(device) {
     html += `<p class="cfg-note">Port-channel${g.group}${g.po && g.po.routed ? '(L3)' : ''}: ${g.up ? `<span class="lamp up"></span>${escapeHtml(g.protocol)}で ${escapeHtml(g.peer)} と束ねている` : '<span class="lamp down"></span>束ねられていない'} / ${flags || 'メンバーなし'}</p>`;
     g.members.filter((m) => m.why && m.flag !== 'P').forEach((m) => { html += `<p class="cfg-note warn">⚠ ${escapeHtml(m.name)}: ${escapeHtml(m.why)}</p>`; });
   });
-  return html;
-}
-
-function renderOspfSummary(device) {
-  let html = '<h4>OSPF</h4>';
-  if (!device.ospf) {
-    return `${html}<p class="cfg-note">未設定。CLI で <code>router ospf 1</code> → <code>network 192.168.1.0 0.0.0.255 area 0</code> のように設定します。</p>`;
-  }
-  const o = device.ospf;
-  const info = window.NetLogic.ospfInfo(state.devices, state.connections, device.id);
-  html += `<p class="cfg-note">router ospf ${o.pid} / ルーターID ${escapeHtml(info.routerId)}${o.routerId ? '' : '(自動)'}</p>`;
-  html += '<ul class="ospf-list">';
-  o.networks.forEach((n) => { html += `<li>network ${escapeHtml(n.network)} ${escapeHtml(n.wildcard)} area ${escapeHtml(n.area)}</li>`; });
-  html += '</ul>';
-  html += info.neighbors.length
-    ? `<p class="cfg-note">ネイバー: ${info.neighbors.map((n) => `${escapeHtml(n.name)}(${n.rid}, ${n.ifName}, FULL/${n.role})`).join('、')}</p>`
-    : '<p class="cfg-note">ネイバー: なし</p>';
-  info.issues.forEach((t) => { html += `<p class="cfg-note warn">⚠ ${escapeHtml(t)}</p>`; });
   return html;
 }
 
@@ -2234,12 +2216,14 @@ function bindConfigEvents(device) {
     });
 
     bindStaticRoutes(device);
+    bindOspf(device); // js/ospf-ui.js
   } else if (device.type === 'switch') {
     bindConsole(device);
     bindVlanEvents(device);
     bindSviEvents(device);
     if (device.layer3) {
       bindStaticRoutes(device);
+      bindOspf(device); // js/ospf-ui.js
       document.getElementById('cfg-ip-routing').addEventListener('change', (e) => {
         device.ipRouting = e.target.checked;
         iosLog(device, device.ipRouting ? 'ip routing' : 'no ip routing');

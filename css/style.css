@@ -498,6 +498,16 @@ body[data-mode="delete"] .port-dot:hover {
   color: #6b7280;
 }
 
+.ospf-if input.ospf-num {
+  width: 100%;
+  padding: 3px 4px;
+}
+
+.ospf-if th:nth-child(2),
+.ospf-if th:nth-child(3) {
+  width: 56px;
+}
+
 .route-wait-note td {
   padding: 0 0 6px;
   font-size: 11px;
@@ -1353,3 +1363,7 @@ body[data-mode="delete"] .port-dot:hover {
 .disc-table { width: 100%; font-size: 12px; }
 .disc-table td span { color: #6b7280; font-size: 11px; }
 .disc-table .disc-none { color: #b91c1c; cursor: help; }
+
+#ospf-restart {
+  margin: 2px 0 8px;
+}

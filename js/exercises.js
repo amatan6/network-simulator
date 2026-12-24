@@ -1055,6 +1055,80 @@ const EXERCISES = [
     ],
   },
   {
+    id: 'ospf-dr',
+    kind: '設定',
+    level: 3,
+    title: 'OSPF の代表ルーター(DR / BDR)を決める',
+    goal: [
+      'R1・R2・R3 が、同じスイッチ(10.0.0.0/24)につながって OSPF で動いている。今は、たまたまルーターID が大きい R3 が代表(<b>DR</b>)になっている',
+      '性能のよい R1 を <b>DR</b>、R2 を控えの <b>BDR</b> にする。<code>Gi0/0</code> の優先度を、R1 は <code>200</code>、R2 は <code>100</code> にする',
+      '性能の低い R3 は、<b>何があっても DR にも BDR にもならない</b>ようにする',
+      '1 Gbps と 100 Mbps の線が同じコスト 1 になっているので、3台とも<b>コストの基準</b>を <code>1000</code>(Mbps)にそろえて、差が付くようにする',
+    ],
+    build(b) {
+      b.ospfLan();
+    },
+    checks: [
+      { label: 'R1 が DR(優先度 200)', test: (x) => { const i = x.ospfIf('R1', 'Gi0/0') || {}; return i.role === 'DR' && i.prio === 200 && i.nbrs === 2; } },
+      { label: 'R2 が BDR(優先度 100)', test: (x) => { const i = x.ospfIf('R2', 'Gi0/0') || {}; return i.role === 'BDR' && i.prio === 100; } },
+      { label: 'R3 は DR にも BDR にもならない(優先度 0)', test: (x) => { const i = x.ospfIf('R3', 'Gi0/0') || {}; return i.role === 'DROTHER' && i.prio === 0; } },
+      { label: 'コストの基準が、3台とも 1000', test: (x) => ['R1', 'R2', 'R3'].every((r) => x.dev(r).ospf && x.dev(r).ospf.refBw === 1000) },
+      { label: 'PC1 → PC3 に ping が通る', test: (x) => x.ping('PC1', 'PC3') },
+    ],
+    hints: [
+      'インターフェースの設定で <code>ip ospf priority 200</code>。大きいほうが DR になります。<code>0</code> は「絶対にならない」という意味です',
+      '優先度を変えても、<b>今の DR はすぐには交代しません</b>。<code>show ip ospf neighbor</code> で、だれが DR かを見て、その DR で <code>clear ip ospf process</code>(聞かれたら <code>yes</code>)を打つと選び直しになります',
+      'DR が抜けると、まず BDR が繰り上がります。1回で狙いどおりにならなければ、新しい DR でもう一度選び直します',
+      'コストの基準は <code>router ospf 1</code> の中で <code>auto-cost reference-bandwidth 1000</code>。確認は <code>show ip ospf interface brief</code> の Cost',
+    ],
+    answer: [
+      { dev: 'R1', cli: ['enable', 'show ip ospf neighbor', 'configure terminal', 'interface g0/0', 'ip ospf priority 200', 'router ospf 1', 'auto-cost reference-bandwidth 1000', 'end'] },
+      { dev: 'R2', cli: ['enable', 'configure terminal', 'interface g0/0', 'ip ospf priority 100', 'router ospf 1', 'auto-cost reference-bandwidth 1000', 'end'] },
+      { dev: 'R3', cli: ['enable', 'configure terminal', 'interface g0/0', 'ip ospf priority 0', 'router ospf 1', 'auto-cost reference-bandwidth 1000', 'end', 'show ip ospf neighbor'] },
+      { dev: 'R2', cli: ['clear ip ospf process', 'yes', 'show ip ospf neighbor', 'show ip ospf interface brief'] },
+      { dev: 'R1', cli: ['show ip ospf interface g0/0'] },
+    ],
+  },
+  {
+    id: 'trouble-ospf-cost',
+    kind: '故障',
+    level: 3,
+    title: '速い回線があるのに、OSPF が遅い回線ばかり使う',
+    goal: [
+      'R1 と R2 の間には、<b>10 Mbps の直結</b>(<code>Gi0/1</code>)と、<b>R3 を通る 1 Gbps の道</b>がある。速い R3 のほうを通ってほしいのに、PC1 から SV への通信は行きも帰りも遅い直結を通っている',
+      'ふだんは行きも帰りも R3 を通り、R3 が止まったときだけ直結を使うように直す。原因は <b>3つ</b>',
+      '遅い直結は、控えとして残す(止めない、<code>speed</code> も変えない、OSPF のネイバーもそのまま)。静的ルートは使わない',
+      'ヒントになるコマンド: <code>show ip route</code>、<code>show ip ospf neighbor</code>、<code>show ip ospf interface</code>、<code>show ip ospf interface brief</code>',
+    ],
+    build(b) {
+      const { r1, r2, r3 } = b.ospfTriangle();
+      b.port(r1, 'Gi0/1').ospf = { cost: 1 };
+      b.port(r1, 'Gi0/2').ospf = { hello: 5 };
+      b.port(r2, 'Gi0/2').ospf = { priority: 0 };
+      b.port(r3, 'Gi0/2').ospf = { priority: 0 };
+    },
+    checks: [
+      { label: 'R1 から SV へは R3(10.0.13.2)を通る', test: (x) => x.via('R1', '172.16.0.10') === '10.0.13.2' },
+      { label: 'R2 から PC1 へも R3(10.0.23.1)を通る', test: (x) => x.via('R2', '192.168.1.10') === '10.0.23.1' },
+      { label: 'R3 が止まっても、直結で PC1 → SV が通る', test: (x) => x.pingIf((d) => { d('R3').ports.forEach((p) => { p.shutdown = true; }); }, 'PC1', 'SV') },
+      { label: '直結の speed 10 はそのまま。静的ルートも使っていない', test: (x) => ['R1', 'R2'].every((r) => x.port(r, 'Gi0/1').speed === 10 && !x.port(r, 'Gi0/1').shutdown) && ['R1', 'R2', 'R3'].every((r) => !x.dev(r).staticRoutes.length) },
+      { fault: true, label: 'R1 の Gi0/1(遅い直結)に ip ospf cost 1 が入っていて、速い線に見えていた', test: (x) => (x.ospfIf('R1', 'Gi0/1') || { cost: 0 }).cost > 2 },
+      { fault: true, label: 'R1 の Gi0/2 の Hello が 5 秒で、R3(10 秒)と合わず、ネイバーになれなかった', test: (x) => { const [a, c] = [x.ospfIf('R1', 'Gi0/2'), x.ospfIf('R3', 'Gi0/1')]; return Boolean(a && c) && a.hello === c.hello && a.dead === c.dead; } },
+      { fault: true, label: 'R2 と R3 の間が両方とも優先度 0 で、DR が決まらず 2WAY で止まっていた', test: (x) => { const i = x.ospfIf('R2', 'Gi0/2'); return Boolean(i) && i.full === 1; } },
+    ],
+    hints: [
+      '<code>show ip ospf neighbor</code> を3台で見ます。R1 と R3 は一覧に出ない、R2 と R3 は <code>2WAY</code> のまま。どちらも、下に理由が出ます',
+      'R1 と R3 は、<code>show ip ospf interface g0/2</code> の Hello の秒数を見比べます。既定は 10 秒なので、<code>no ip ospf hello-interval</code> で戻します',
+      '2台しかいない線で、両方が <code>ip ospf priority 0</code> だと、DR になれる人がいません。どちらか片方だけでも <code>no ip ospf priority</code> で直ります',
+      '最後にコスト。<code>show ip ospf interface brief</code> の Cost は、10 Mbps なら 10、1 Gbps なら 1 になるはずです。R1 の Gi0/1 は?',
+    ],
+    answer: [
+      { dev: 'R1', cli: ['enable', 'show ip ospf neighbor', 'show ip ospf interface brief', 'configure terminal', 'interface g0/1', 'no ip ospf cost', 'interface g0/2', 'no ip ospf hello-interval', 'end'] },
+      { dev: 'R2', cli: ['enable', 'show ip ospf neighbor', 'configure terminal', 'interface g0/2', 'no ip ospf priority', 'end', 'show ip ospf neighbor'] },
+      { dev: 'R1', cli: ['show ip route', 'traceroute 172.16.0.10'] },
+    ],
+  },
+  {
     id: 'ipv6-basic',
     kind: '設定',
     level: 2,
@@ -2726,6 +2800,49 @@ function exBuilder(ids) {
       return { r1, sw1, sw2 };
     },
     // PC1・PC2 ─ SW1 ─ R1(.2)・R2(.3)─ R3 ─ SV。OSPF は設定済み(LAN 側は passive)
+    // R1・R2・R3 が同じスイッチにつながる。PC1 ─ R1、PC3 ─ R3
+    ospfLan() {
+      const sw = b.sw('SW1', 680, 260);
+      const core = b.net('10.0.0.0', '0.0.0.255', 0);
+      const rs = [[560, 110], [800, 110], [680, 420]].map(([x, y], i) => {
+        const n = i + 1;
+        const r = b.router(`R${n}`, x, y);
+        b.ip(r, 'Gi0/0', `10.0.0.${n}`, '255.255.255.0');
+        b.ip(r, 'Gi0/1', `192.168.${n}.1`, '255.255.255.0');
+        b.ospf(r, { routerId: `${n}.${n}.${n}.${n}`, networks: [core, b.net(`192.168.${n}.0`, '0.0.0.255', 0)], passive: ['Gi0/1'] });
+        b.link(r, 'Gi0/0', sw, `Fa0/${n + 5}`);
+        return r;
+      });
+      b.link(b.pc('PC1', 560, 480, '192.168.1.10', '255.255.255.0', '192.168.1.1'), 'NIC', rs[0], 'Gi0/1');
+      b.link(b.pc('PC3', 800, 480, '192.168.3.10', '255.255.255.0', '192.168.3.1'), 'NIC', rs[2], 'Gi0/1');
+      return { sw, rs };
+    },
+    // R1 ─ 10 Mbps の直結 ─ R2、R1 ─ R3 ─ R2(1 Gbps)。PC1 ─ R1、SV ─ R2
+    ospfTriangle() {
+      const r1 = b.router('R1', 560, 280);
+      const r2 = b.router('R2', 800, 280);
+      const r3 = b.router('R3', 680, 120);
+      b.ip(r1, 'Gi0/0', '192.168.1.1', '255.255.255.0');
+      b.ip(r1, 'Gi0/1', '10.0.12.1', '255.255.255.252');
+      b.ip(r1, 'Gi0/2', '10.0.13.1', '255.255.255.252');
+      b.ip(r2, 'Gi0/0', '172.16.0.1', '255.255.255.0');
+      b.ip(r2, 'Gi0/1', '10.0.12.2', '255.255.255.252');
+      b.ip(r2, 'Gi0/2', '10.0.23.2', '255.255.255.252');
+      b.ip(r3, 'Gi0/1', '10.0.13.2', '255.255.255.252');
+      b.ip(r3, 'Gi0/2', '10.0.23.1', '255.255.255.252');
+      port(r1, 'Gi0/1').speed = 10;
+      port(r2, 'Gi0/1').speed = 10;
+      const core = b.net('10.0.0.0', '0.0.255.255', 0);
+      b.ospf(r1, { routerId: '1.1.1.1', networks: [core, b.net('192.168.1.0', '0.0.0.255', 0)], passive: ['Gi0/0'] });
+      b.ospf(r2, { routerId: '2.2.2.2', networks: [core, b.net('172.16.0.0', '0.0.0.255', 0)], passive: ['Gi0/0'] });
+      b.ospf(r3, { routerId: '3.3.3.3', networks: [core] });
+      b.link(r1, 'Gi0/1', r2, 'Gi0/1');
+      b.link(r1, 'Gi0/2', r3, 'Gi0/1');
+      b.link(r3, 'Gi0/2', r2, 'Gi0/2');
+      b.link(b.pc('PC1', 560, 450, '192.168.1.10', '255.255.255.0', '192.168.1.1'), 'NIC', r1, 'Gi0/0');
+      b.link(b.server('SV', 800, 450, '172.16.0.10', '255.255.255.0', '172.16.0.1', '80'), 'NIC', r2, 'Gi0/0');
+      return { r1, r2, r3 };
+    },
     // PC1 ─ SW1 ─ R1 = 光(Gi0/1)と衛星(Gi0/2)= R2 ─ SV
     twoLines() {
       const sw = b.sw('SW1', 560, 330);
@@ -2805,7 +2922,7 @@ function exBuilder(ids) {
       return { r1, r2 };
     },
     ospf(r, cfg) {
-      r.ospf = Object.assign({ pid: 1, routerId: '', networks: [], passive: [], defaultOriginate: false }, cfg);
+      r.ospf = Object.assign(newOspf(1), cfg);
     },
     // R1 ─ R2 ─ R3(リンクは /30。LAN 側は 192.168.1.1 / 192.168.3.1)
     chain3() {

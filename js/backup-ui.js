@@ -83,6 +83,7 @@ function factoryReset(device) {
 async function rebootDevice(device) {
   const cfg = device.ios.startup;
   factoryReset(device);
+  window.NetLogic.updateOspf(state.devices, state.connections); // 落ちている間に、OSPF の DR は BDR に代わる
   const run = logRun(device);
   Object.assign(run, { buffer: [], seq: 0 });
   const bad = cfg ? await iosApplyConfig(device, cfg, true) : [];
