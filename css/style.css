@@ -467,6 +467,43 @@ body[data-mode="delete"] .port-dot:hover {
   padding: 2px 2px;
 }
 
+.route-table {
+  table-layout: fixed;
+}
+
+.route-table th:nth-child(4) {
+  width: 34px;
+}
+
+.route-table th:nth-child(5) {
+  width: 24px;
+}
+
+#config-content .route-table input {
+  padding: 3px 2px;
+  font-size: 10px;
+}
+
+.route-table input.route-ad {
+  text-align: center;
+  appearance: textfield;
+}
+
+.route-table input.route-ad::-webkit-inner-spin-button {
+  display: none;
+}
+
+.route-table .route-wait input {
+  background: #f3f4f6;
+  color: #6b7280;
+}
+
+.route-wait-note td {
+  padding: 0 0 6px;
+  font-size: 11px;
+  color: #6b7280;
+}
+
 .route-table input {
   font-size: 11px;
   padding: 3px 4px;

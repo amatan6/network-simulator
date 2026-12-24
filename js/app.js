@@ -628,6 +628,7 @@ function refreshDhcp() {
   notifyArp(); // js/arp-ui.js
   notifyNtp(); // js/timelog-ui.js
   notifyQos(); // js/qos-ui.js
+  notifyFloating(); // js/route-ui.js
 }
 
 // 機器アイコンの下に出す1行
@@ -1619,23 +1620,6 @@ function renderSubinterfaces(device, port) {
 }
 
 // スイッチの管理IP(SVI = interface vlan)
-function renderStaticRoutes(device) {
-  let html = '';
-  html += '<h4>静的ルート</h4>';
-  html += '<table class="route-table"><thead><tr><th>宛先ネットワーク</th><th>マスク</th><th>ネクストホップ</th><th></th></tr></thead><tbody>';
-  (device.staticRoutes || []).forEach((route, idx) => {
-    html += `<tr data-idx="${idx}">
-      <td><input class="route-network" value="${escapeHtml(route.network)}" placeholder="10.0.0.0"></td>
-      <td><input class="route-mask" value="${escapeHtml(route.mask)}" placeholder="255.255.255.0"></td>
-      <td><input class="route-nexthop" value="${escapeHtml(route.nextHop)}" placeholder="192.168.1.2"></td>
-      <td><button class="route-delete" data-idx="${idx}">×</button></td>
-    </tr>`;
-  });
-  html += '</tbody></table>';
-  html += '<button id="cfg-add-route">+ ルートを追加</button>';
-  return html;
-}
-
 // L3 スイッチだけの設定: ip routing のオン/オフ
 function renderIpRouting(device) {
   return `<h4>ルーティング</h4>
@@ -2135,42 +2119,6 @@ function bindVlanEvents(device) {
       });
     }
   });
-}
-
-function bindStaticRoutes(device) {
-  configContentEl.querySelectorAll('.route-network, .route-mask, .route-nexthop').forEach((el) => {
-    el.addEventListener('input', () => validateIpField(el));
-    el.addEventListener('change', (e) => {
-      const tr = e.target.closest('tr');
-      const idx = Number(tr.dataset.idx);
-      const route = device.staticRoutes[idx];
-      if (!route) return;
-      if (e.target.classList.contains('route-network')) route.network = e.target.value.trim();
-      if (e.target.classList.contains('route-mask')) route.mask = e.target.value.trim();
-      if (e.target.classList.contains('route-nexthop')) route.nextHop = e.target.value.trim();
-      autoSave();
-      if ([route.network, route.mask, route.nextHop].every((v) => window.NetLogic.isValidIp(v))) {
-        iosLog(device, `ip route ${route.network} ${route.mask} ${route.nextHop}`);
-      }
-    });
-  });
-
-  configContentEl.querySelectorAll('.route-delete').forEach((btn) => {
-    btn.addEventListener('click', (e) => {
-      const idx = Number(e.target.dataset.idx);
-      device.staticRoutes.splice(idx, 1);
-      renderConfigPanel();
-      autoSave();
-    });
-  });
-
-  const addRouteBtn = document.getElementById('cfg-add-route');
-  if (addRouteBtn) {
-    addRouteBtn.addEventListener('click', () => {
-      device.staticRoutes.push({ network: '', mask: '', nextHop: '' });
-      renderConfigPanel();
-    });
-  }
 }
 
 function bindConfigEvents(device) {

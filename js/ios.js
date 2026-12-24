@@ -1398,11 +1398,14 @@ async function showIpRoute(c) {
   const text = (e) => {
     if (e.code === 'C' || e.code === 'L') return `is directly connected, ${fullIfName(e.iface)}`;
     if (e.ad === 110) return `[110/${e.metric}] via ${e.nextHop}, 00:00:${String(10 + (N.ipToInt(e.network) % 50)).padStart(2, '0')}, ${fullIfName(e.iface)}`;
-    return `[1/0] via ${e.nextHop}`;
+    return `[${e.ad}/0] via ${e.nextHop}`;
   };
-  if (def) lines.push(`${def.code.padEnd(6)}0.0.0.0/0 ${text(def)}`);
+  // 同じ宛先に、同じ条件のルートが何本もあるときは、2本目からは [AD/メトリック] だけの行になる
+  const isSame = (a, b) => a.network === b.network && a.mask === b.mask && a.code === b.code;
+  const twins = (e, pad) => entries.filter((x) => x !== e && isSame(x, e)).map((x) => ' '.repeat(pad + `${e.network}/${N.maskLength(e.mask)} `.length) + text(x));
+  if (def) lines.push(`${def.code.padEnd(6)}0.0.0.0/0 ${text(def)}`, ...twins(def, 6));
   const groups = new Map();
-  entries.filter((e) => e !== def).forEach((e) => {
+  entries.filter((e) => !(def && isSame(e, def)) && entries.find((x) => isSame(x, e)) === e).forEach((e) => {
     const cf = classfulOf(e.network);
     const key = cf.net;
     if (!groups.has(key)) groups.set(key, { cf, list: [] });
@@ -1415,7 +1418,7 @@ async function showIpRoute(c) {
       const lens = new Set(list.map((e) => N.maskLength(e.mask)));
       if (list.length === 1 && N.maskLength(list[0].mask) === cf.len) {
         const e = list[0];
-        lines.push(`${e.code.padEnd(6)}${e.network}/${N.maskLength(e.mask)} ${text(e)}`);
+        lines.push(`${e.code.padEnd(6)}${e.network}/${N.maskLength(e.mask)} ${text(e)}`, ...twins(e, 6));
         return;
       }
       if (lens.size === 1) {
@@ -1423,12 +1426,15 @@ async function showIpRoute(c) {
       } else {
         lines.push(`      ${cf.net}/${cf.len} is variably subnetted, ${list.length} subnets, ${lens.size} masks`);
       }
-      list.forEach((e) => lines.push(`${e.code.padEnd(9)}${e.network}/${N.maskLength(e.mask)} ${text(e)}`));
+      list.forEach((e) => lines.push(`${e.code.padEnd(9)}${e.network}/${N.maskLength(e.mask)} ${text(e)}`, ...twins(e, 9)));
     });
   const missing = (device.staticRoutes || []).filter((rt) => [rt.network, rt.mask, rt.nextHop].every(N.isValidIp)
-    && !entries.some((e) => e.ad === 1 && e.nextHop === rt.nextHop && e.network === rt.network && e.mask === rt.mask));
-  if (missing.length) {
-    lines.push('', `※ ip route ${missing[0].network} ${missing[0].mask} ${missing[0].nextHop} などはテーブルに載っていません(ネクストホップが、up しているインターフェースのセグメントにありません)`);
+    && !entries.some((e) => /^S/.test(e.code) && e.nextHop === rt.nextHop && e.network === rt.network && e.mask === rt.mask));
+  const wait = N.standbyRoutes(state.devices, state.connections, device.id);
+  if (wait.length) log(`💡 ${device.name}: 控えの経路は、出番が来るまで show ip route に出ません(${wait.map((w) => `${w.route.network}/${N.maskLength(w.route.mask)} → ${w.route.nextHop} AD ${w.ad}`).join('、')})。設定は show running-config で見ます`);
+  const gone = missing.filter((rt) => !wait.some((w) => w.route === rt));
+  if (gone.length) {
+    lines.push('', `※ ip route ${gone[0].network} ${gone[0].mask} ${gone[0].nextHop} などはテーブルに載っていません(ネクストホップが、up しているインターフェースのセグメントにありません)`);
   }
   await iosOut(device, ...lines);
 }
@@ -1674,11 +1680,6 @@ function iosOspfConfigLines(device) {
   if (o.defaultOriginate) L.push(' default-information originate');
   L.push('!');
   return L;
-}
-
-function iosRouteConfigLines(device) {
-  return ['ip classless', ...(device.staticRoutes || []).filter((r) => [r.network, r.mask, r.nextHop].every(window.NetLogic.isValidIp))
-    .map((r) => `ip route ${r.network} ${r.mask} ${r.nextHop}`)];
 }
 
 function iosRunningConfig(device) {
@@ -1939,50 +1940,6 @@ async function cfgIpRouting(c, on) {
   iosApplied();
   if (on && window.NetLogic.isValidIp(device.ios.defaultGateway)) log(`💡 ${device.name}: ip routing を入れると ip default-gateway は使われません。外へのルートは ip route 0.0.0.0 0.0.0.0 <次のルーター> で設定します`);
   if (!on) log(`💡 ${device.name}: ルーティングを止めました。VLAN どうしの通信も、このスイッチでは転送しません`);
-}
-
-async function cfgIpRoute(c) {
-  const N = window.NetLogic;
-  const [net, mask, nh] = c.rest;
-  if (!net || !mask || !nh) {
-    await iosOut(c.device, '% Incomplete command.');
-    return;
-  }
-  if (!N.isValidIp(net)) return iosBad(c, 0);
-  if (!validMask(mask)) return iosBad(c, 1);
-  if (!N.isValidIp(nh)) {
-    if (iosL3Name(c.device, c.rest.slice(2).join(''))) {
-      await iosOut(c.device, '※ 出口インターフェースでの指定はこのシミュレーターでは未対応です。ネクストホップのIPアドレスで指定してください');
-      return;
-    }
-    await iosBad(c, 2);
-    return;
-  }
-  if (((N.ipToInt(net) & N.ipToInt(mask)) >>> 0) !== N.ipToInt(net)) {
-    await iosOut(c.device, '%Inconsistent address and mask');
-    return;
-  }
-  const routes = c.device.staticRoutes;
-  if (!routes.some((r) => r.network === net && r.mask === mask && r.nextHop === nh)) {
-    routes.push({ network: net, mask, nextHop: nh });
-    iosApplied();
-    if (!N.canRoute(c.device)) log(`💡 ${c.device.name}: ip routing が無効なので、このルートはまだ使われません(設定モードで ip routing を入れます)`);
-  }
-}
-
-async function cfgNoIpRoute(c) {
-  const [net, mask, nh] = c.rest;
-  if (!net || !mask) {
-    await iosOut(c.device, '% Incomplete command.');
-    return;
-  }
-  const before = c.device.staticRoutes.length;
-  c.device.staticRoutes = c.device.staticRoutes.filter((r) => !(r.network === net && r.mask === mask && (!nh || r.nextHop === nh)));
-  if (before === c.device.staticRoutes.length) {
-    await iosOut(c.device, '%No matching route to delete');
-    return;
-  }
-  iosApplied();
 }
 
 async function cfgVlan(c) {

@@ -984,6 +984,77 @@ const EXERCISES = [
     ],
   },
   {
+    id: 'floating-static',
+    kind: '設定',
+    level: 2,
+    title: '光が切れたら衛星へ(フローティングスタティック)',
+    goal: [
+      '支店の R1 と本社の R2 は、光(<code>Gi0/1</code>、10.0.12.0/30)と衛星(<code>Gi0/2</code>、10.0.99.0/30)の2本でつながっている。IP アドレスは設定済みで、ルートはまだ無い',
+      '<b>ふだんは光</b>: R1 に 192.168.2.0/24、R2 に 192.168.1.0/24 への静的ルートを入れる(ネクストホップは相手の光側)',
+      '<b>切れたら衛星</b>: 同じ宛先に、衛星側をネクストホップにした控えのルートを、AD(優先度)<code>200</code> で入れる。R1 と R2 の両方に要る',
+      'できたら R1 の <code>Gi0/1</code> を <code>shutdown</code> して、<code>show ip route</code> と PC1 → SV を試す(採点の前に <code>no shutdown</code> で戻す)',
+    ],
+    build(b) {
+      b.twoLines();
+    },
+    checks: [
+      { label: 'ふだんは光を通る(R1 → 10.0.12.2、R2 → 10.0.12.1)', test: (x) => x.via('R1', '192.168.2.10') === '10.0.12.2' && x.via('R2', '192.168.1.10') === '10.0.12.1' },
+      { label: 'R1 に、AD 200 の控えのルート(→ 10.0.99.2)がある', test: (x) => x.routeAd('R1', '192.168.2.0', '10.0.99.2') === 200 },
+      { label: 'R2 に、AD 200 の控えのルート(→ 10.0.99.1)がある', test: (x) => x.routeAd('R2', '192.168.1.0', '10.0.99.1') === 200 },
+      { label: 'PC1 → SV に ping が通る', test: (x) => x.ping('PC1', 'SV') },
+      { label: '光が切れても、PC1 → SV が通る', test: (x) => x.pingIf((d) => { d('R1').ports.find((p) => p.name === 'Gi0/1').shutdown = true; }, 'PC1', 'SV') },
+    ],
+    hints: [
+      '光側は、いつもの静的ルート。R1 なら <code>ip route 192.168.2.0 255.255.255.0 10.0.12.2</code>。最後に何も書かなければ AD は 1 です',
+      '控えは、同じ宛先でネクストホップだけ変えて、最後に数字を付けます: <code>ip route 192.168.2.0 255.255.255.0 10.0.99.2 200</code>。数字が大きいほうが後回しです',
+      '控えは、光が生きている間は <code>show ip route</code> に出ません(<code>show running-config</code> には出ます)。帰り道の R2 にも同じように2本入れないと、切れたときに返事が戻れません',
+    ],
+    answer: [
+      { dev: 'R1', cli: ['enable', 'configure terminal', 'ip route 192.168.2.0 255.255.255.0 10.0.12.2', 'ip route 192.168.2.0 255.255.255.0 10.0.99.2 200', 'end', 'show ip route'] },
+      { dev: 'R2', cli: ['enable', 'configure terminal', 'ip route 192.168.1.0 255.255.255.0 10.0.12.1', 'ip route 192.168.1.0 255.255.255.0 10.0.99.1 200', 'end'] },
+      { dev: 'R1', cli: ['configure terminal', 'interface g0/1', 'shutdown', 'do show ip route', 'do ping 192.168.2.10 source g0/0', 'no shutdown', 'end', 'show ip route'] },
+    ],
+  },
+  {
+    id: 'trouble-floating',
+    kind: '故障',
+    level: 3,
+    title: '光が生きているのに衛星ばかり使い、光が切れると通信できない',
+    goal: [
+      '支店の R1 と本社の R2 は、光(<code>Gi0/1</code>)と衛星(<code>Gi0/2</code>)の2本でつながっている。<b>光では OSPF</b> を動かし、<b>衛星は控えの静的ルート</b>にしたはずだった',
+      'ところが、光が生きているのに、R1 から本社への通信が<b>衛星を通っていて遅い</b>。しかも、光が切れる試験をしたら<b>通信できなくなった</b>',
+      'ふだんは行きも帰りも光(OSPF)、光が切れたら衛星に切り替わるように直す。原因は <b>3つ</b>',
+      '衛星の回線(<code>Gi0/2</code>)では OSPF を動かさない。控えの静的ルートは消さずに使う',
+      'ヒントになるコマンド: <code>show ip route</code>、<code>show ip protocols</code>、<code>show running-config</code>、<code>traceroute</code>',
+    ],
+    build(b) {
+      const { r1, r2 } = b.twoLines();
+      const wan = b.net('10.0.12.0', '0.0.0.3', 0);
+      b.ospf(r1, { routerId: '1.1.1.1', networks: [wan, b.net('192.168.1.0', '0.0.0.255', 0)], passive: ['Gi0/0'] });
+      b.ospf(r2, { routerId: '2.2.2.2', networks: [wan], passive: ['Gi0/0'] });
+      r1.staticRoutes.push({ network: '192.168.2.0', mask: '255.255.255.0', nextHop: '10.0.99.2', ad: 100 });
+      r2.staticRoutes.push({ network: '192.168.1.0', mask: '255.255.255.0', nextHop: '10.0.99.3', ad: 200 });
+    },
+    checks: [
+      { label: 'ふだんは、行きも帰りも光を通る', test: (x) => x.via('R1', '192.168.2.10') === '10.0.12.2' && x.via('R2', '192.168.1.10') === '10.0.12.1' && x.ping('PC1', 'SV') },
+      { label: '光が切れても、PC1 → SV が通る', test: (x) => x.pingIf((d) => { d('R1').ports.find((p) => p.name === 'Gi0/1').shutdown = true; }, 'PC1', 'SV') },
+      { label: '衛星の回線(Gi0/2)では OSPF を動かしていない', test: (x) => ['R1', 'R2'].every((r) => !x.ospfIf(r, 'Gi0/2')) },
+      { fault: true, label: 'R1 の控えの AD が 100 で、OSPF(110)より小さかった', test: (x) => x.routeAd('R1', '192.168.2.0', '10.0.99.2') > 110 && x.routeAd('R1', '192.168.2.0', '10.0.99.2') < 255 },
+      { fault: true, label: 'R2 の OSPF に、本社の LAN(192.168.2.0)が入っていなかった', test: (x) => Boolean(x.ospfIf('R2', 'Gi0/0')) },
+      { fault: true, label: 'R2 の控えのネクストホップが、いない相手(10.0.99.3)になっていた', test: (x) => x.routeAd('R2', '192.168.1.0', '10.0.99.1') > 110 && x.routeAd('R2', '192.168.1.0', '10.0.99.3') === null },
+    ],
+    hints: [
+      'R1 の <code>show ip route</code>。192.168.2.0 の行の <code>[100/0]</code> の左が AD です。OSPF は 110。控えにするには、OSPF より<b>大きく</b>します(同じルートを、数字だけ変えて打ち直せば上書きになる)',
+      'AD を直してもまだ衛星を通るなら、OSPF がそのネットワークを教えてくれていません。R2 の <code>show ip protocols</code> の <code>Routing for Networks</code> に、本社の LAN はありますか?',
+      '控えは、ふだんは使われないので、まちがっていても気づけません。R2 の <code>show running-config</code> で、控えのネクストホップが R1 の衛星側(<code>10.0.99.1</code>)になっているか見ます',
+    ],
+    answer: [
+      { dev: 'R1', cli: ['enable', 'show ip route', 'configure terminal', 'ip route 192.168.2.0 255.255.255.0 10.0.99.2 200', 'do show ip route', 'end'] },
+      { dev: 'R2', cli: ['enable', 'show ip protocols', 'configure terminal', 'router ospf 1', 'network 192.168.2.0 0.0.0.255 area 0', 'exit', 'no ip route 192.168.1.0 255.255.255.0 10.0.99.3', 'ip route 192.168.1.0 255.255.255.0 10.0.99.1 200', 'end'] },
+      { dev: 'R1', cli: ['show ip route', 'traceroute 192.168.2.10'] },
+    ],
+  },
+  {
     id: 'ipv6-basic',
     kind: '設定',
     level: 2,
@@ -2655,6 +2726,28 @@ function exBuilder(ids) {
       return { r1, sw1, sw2 };
     },
     // PC1・PC2 ─ SW1 ─ R1(.2)・R2(.3)─ R3 ─ SV。OSPF は設定済み(LAN 側は passive)
+    // PC1 ─ SW1 ─ R1 = 光(Gi0/1)と衛星(Gi0/2)= R2 ─ SV
+    twoLines() {
+      const sw = b.sw('SW1', 560, 330);
+      const r1 = b.router('R1', 560, 180);
+      const r2 = b.router('R2', 800, 180);
+      b.ip(r1, 'Gi0/0', '192.168.1.1', '255.255.255.0');
+      b.ip(r1, 'Gi0/1', '10.0.12.1', '255.255.255.252');
+      b.ip(r1, 'Gi0/2', '10.0.99.1', '255.255.255.252');
+      b.ip(r2, 'Gi0/0', '192.168.2.1', '255.255.255.0');
+      b.ip(r2, 'Gi0/1', '10.0.12.2', '255.255.255.252');
+      b.ip(r2, 'Gi0/2', '10.0.99.2', '255.255.255.252');
+      [r1, r2].forEach((r) => {
+        port(r, 'Gi0/1').description = 'HIKARI';
+        port(r, 'Gi0/2').description = 'SATELLITE';
+      });
+      b.link(r1, 'Gi0/0', sw, 'Fa0/8');
+      b.link(r1, 'Gi0/1', r2, 'Gi0/1');
+      b.link(r1, 'Gi0/2', r2, 'Gi0/2');
+      b.link(b.pc('PC1', 560, 480, '192.168.1.10', '255.255.255.0', '192.168.1.1'), 'NIC', sw, 'Fa0/1');
+      b.link(b.server('SV', 800, 340, '192.168.2.10', '255.255.255.0', '192.168.2.1', '80'), 'NIC', r2, 'Gi0/0');
+      return { sw, r1, r2 };
+    },
     hsrpTopo(gw) {
       const sw = b.sw('SW1', 780, 420);
       const r1 = b.router('R1', 640, 260);
@@ -2823,6 +2916,17 @@ function exContext(ids) {
     },
     subif: (r, vlan, ip, mask) => dev(r).subinterfaces.some((s) => s.vlan === vlan && s.ip === ip && s.mask === mask),
     route: (r, network, mask, nextHop) => dev(r).staticRoutes.some((s) => s.network === network && s.mask === mask && (!nextHop || s.nextHop === nextHop)),
+    // その IP 宛てに今使うネクストホップ / 静的ルートの AD(無ければ null)/ OSPF が動いているインターフェース
+    via(r, ip) {
+      const hit = N.routingTable(...all(), dev(r).id).filter((e) => N.ipInNetwork(ip, e.network, e.mask)).sort((p, q) => N.maskLength(q.mask) - N.maskLength(p.mask));
+      const top = hit.filter((e) => e.mask === hit[0].mask);
+      return top.length === 1 ? top[0].nextHop || '' : top.map((e) => e.nextHop).join(',');
+    },
+    routeAd(r, network, nextHop) {
+      const s = dev(r).staticRoutes.find((e) => e.network === network && e.nextHop === nextHop);
+      return s ? N.staticAd(s) : null;
+    },
+    ospfIf: (r, ifName) => N.ospfInfo(...all(), dev(r).id).interfaces.find((i) => i.ifName === ifName) || null,
     rid: (r) => N.ospfInfo(...all(), dev(r).id).routerId,
     nbrs: (r) => N.ospfInfo(...all(), dev(r).id).neighbors.length,
     passive: (r, ifName) => Boolean(dev(r).ospf && (dev(r).ospf.passive || []).includes(ifName)),

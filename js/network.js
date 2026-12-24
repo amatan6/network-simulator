@@ -2565,7 +2565,7 @@ function routeFromRouter(net, router, dstIf, visitedRouterIds, depth, inIf) {
   const ifaces = l3Interfaces(router).filter((i) => isValidIp(i.mask));
 
   // 1. 直接接続されたネットワーク
-  const connected = ifaces.find((i) => sameSubnet(i.ip, i.mask, dstIp));
+  const connected = connectedIface(net, router, dstIp);
   if (connected) {
     const startKey = portKey(router.id, connected.portId);
     const gate = egressGate(net, router, inIf, connected);
@@ -2580,12 +2580,10 @@ function routeFromRouter(net, router, dstIf, visitedRouterIds, depth, inIf) {
     };
   }
 
-  // 2. 静的ルート(プレフィックス長が長いものを優先。0.0.0.0/0 はデフォルトルート)
-  const routes = routerRoutes(net, router)
-    .filter((r) => ipInNetwork(dstIp, r.network, r.mask))
-    .sort((a, b) => maskLength(b.mask) - maskLength(a.mask));
+  // 2. 静的ルート・OSPF(選び方は js/route.js。0.0.0.0/0 はデフォルトルート)
+  const route = pickRoute(net, router, dstIp);
 
-  if (routes.length === 0) {
+  if (!route) {
     return {
       success: false,
       portPath: routerStart,
@@ -2594,47 +2592,46 @@ function routeFromRouter(net, router, dstIf, visitedRouterIds, depth, inIf) {
   }
 
   let lastFailure = null;
-  for (const route of routes) {
-    const outIf = ifaces.find((i) => sameSubnet(i.ip, i.mask, route.nextHop));
-    if (!outIf) {
-      lastFailure = { success: false, portPath: routerStart, message: `${router.name} の${route.code && route.code.startsWith('O') ? 'OSPFの' : '静的'}ルートのネクストホップ(${route.nextHop})が、どのインターフェースとも同じセグメントにありません` };
+  const outIf = ifaces.find((i) => sameSubnet(i.ip, i.mask, route.nextHop));
+  if (!outIf) {
+    return { success: false, portPath: routerStart, message: `${router.name} の${route.code && route.code.startsWith('O') ? 'OSPFの' : '静的'}ルートのネクストホップ(${route.nextHop})が、どのインターフェースとも同じセグメントにありません` };
+  }
+  if (route.down) {
+    return { success: false, portPath: routerStart, message: `${router.name} の ${outIf.ifName || 'インターフェース'} が down なので、${route.nextHop} へ向ける経路が使えません(${dstIp} への行き方が無い)` };
+  }
+  const nextHops = findInterfacesByIp(net, route.nextHop).filter((i) => isGatewayDevice(net.deviceMap.get(i.deviceId)));
+  if (nextHops.length === 0) {
+    return { success: false, portPath: routerStart, message: hsrpNoActive(net, route.nextHop) || `${router.name} のネクストホップ(${route.nextHop})を持つルーターが見つかりません` };
+  }
+  for (const nh of nextHops) {
+    if (visitedRouterIds.has(nh.deviceId)) {
+      lastFailure = { success: false, portPath: routerStart, message: `ルーティングループが発生しています(${router.name} → ${net.deviceMap.get(nh.deviceId).name})` };
       continue;
     }
-    const nextHops = findInterfacesByIp(net, route.nextHop).filter((i) => isGatewayDevice(net.deviceMap.get(i.deviceId)));
-    if (nextHops.length === 0) {
-      lastFailure = { success: false, portPath: routerStart, message: hsrpNoActive(net, route.nextHop) || `${router.name} のネクストホップ(${route.nextHop})を持つルーターが見つかりません` };
+    const startKey = portKey(router.id, outIf.portId);
+    const gate = egressGate(net, router, inIf, outIf);
+    if (gate) return gate;
+    simNote({
+      dev: router.id,
+      outIf,
+      nh: route.nextHop,
+      how: `${route.code && route.code.startsWith('O') ? 'OSPF' : maskLength(route.mask) === 0 ? 'デフォルトルート' : '静的ルート'} ${route.network}/${maskLength(route.mask)} → ${route.nextHop}${route.code.startsWith('S') && route.ad > 1 ? `(控えの経路 AD ${route.ad})` : ''}`,
+    }, net);
+    const { path: pathToNh, at, why } = arpSearch(net, outIf, nh);
+    if (!pathToNh) {
+      lastFailure = { success: false, portPath: at || [startKey], message: `${outIf.label} からネクストホップ(${route.nextHop})へ届きません: ${why || diagnoseL2(net, outIf, nh)}` };
       continue;
     }
-    for (const nh of nextHops) {
-      if (visitedRouterIds.has(nh.deviceId)) {
-        lastFailure = { success: false, portPath: routerStart, message: `ルーティングループが発生しています(${router.name} → ${net.deviceMap.get(nh.deviceId).name})` };
-        continue;
-      }
-      const startKey = portKey(router.id, outIf.portId);
-      const gate = egressGate(net, router, inIf, outIf);
-      if (gate) return gate;
-      simNote({
-        dev: router.id,
-        outIf,
-        nh: route.nextHop,
-        how: `${route.code && route.code.startsWith('O') ? 'OSPF' : maskLength(route.mask) === 0 ? 'デフォルトルート' : '静的ルート'} ${route.network}/${maskLength(route.mask)} → ${route.nextHop}`,
-      }, net);
-      const { path: pathToNh, at, why } = arpSearch(net, outIf, nh);
-      if (!pathToNh) {
-        lastFailure = { success: false, portPath: at || [startKey], message: `${outIf.label} からネクストホップ(${route.nextHop})へ届きません: ${why || diagnoseL2(net, outIf, nh)}` };
-        continue;
-      }
-      const nextRouter = net.deviceMap.get(nh.deviceId);
-      const newVisited = new Set(visitedRouterIds);
-      newVisited.add(nextRouter.id);
-      const result = routeFromRouter(net, nextRouter, dstIf, newVisited, depth + 1, nh);
-      // 経由したルーター(tracert用)
-      const hops = [{ ip: nh.realIp || nh.ip, deviceId: nh.deviceId }, ...(result.hops || [])];
-      if (result.success) {
-        return { success: true, portPath: joinPaths(pathToNh, result.portPath), hops };
-      }
-      lastFailure = { ...result, success: false, portPath: joinPaths(pathToNh, result.portPath), message: result.message, hops };
+    const nextRouter = net.deviceMap.get(nh.deviceId);
+    const newVisited = new Set(visitedRouterIds);
+    newVisited.add(nextRouter.id);
+    const result = routeFromRouter(net, nextRouter, dstIf, newVisited, depth + 1, nh);
+    // 経由したルーター(tracert用)
+    const hops = [{ ip: nh.realIp || nh.ip, deviceId: nh.deviceId }, ...(result.hops || [])];
+    if (result.success) {
+      return { success: true, portPath: joinPaths(pathToNh, result.portPath), hops };
     }
+    lastFailure = { ...result, success: false, portPath: joinPaths(pathToNh, result.portPath), message: result.message, hops };
   }
   return lastFailure;
 }
@@ -3385,21 +3382,7 @@ function portStatus(devices, connections, deviceId, portId) {
   return pp && (pp.shutdown || pp.errdis) ? 'down' : 'up';
 }
 
-// ---- 静的ルート + OSPF ----
-
-function validStaticRoutes(router) {
-  return (router.staticRoutes || [])
-    .filter((r) => [r.network, r.mask, r.nextHop].every(isValidIp))
-    .map((r) => ({ network: r.network, mask: r.mask, nextHop: r.nextHop, code: maskLength(r.mask) === 0 ? 'S*' : 'S', ad: 1, metric: 0 }));
-}
-
-// ルーターが使うルート(静的ルート + OSPFで覚えたルート。同じ宛先なら AD の小さい静的ルートを使う)
-function routerRoutes(net, router) {
-  const st = validStaticRoutes(router);
-  if (!canRoute(router)) return router.type === 'switch' ? [] : st;
-  const os = ospfRoutes(net, router).filter((o) => !st.some((x) => x.network === o.network && x.mask === o.mask));
-  return st.concat(os);
-}
+// ---- OSPF ----(静的ルートと、ルートの選び方は js/route.js)
 
 // OSPF の network <アドレス> <ワイルドカード> area <番号>
 function wildcardMatch(ip, network, wildcard) {
@@ -3528,7 +3511,7 @@ function ospfRoutes(net, router) {
   });
   // default-information originate: デフォルトルートを持つルーターが OSPF で配る
   net.devices.filter((d) => canRoute(d) && d.ospf && d.ospf.defaultOriginate && d.id !== router.id && dist.has(d.id)).forEach((d) => {
-    if (!validStaticRoutes(d).some((r) => r.code === 'S*')) return;
+    if (!validStaticRoutes(d).some((r) => r.code === 'S*' && routeUsable(net, d, r))) return;
     const f = first.get(d.id);
     offer({ network: '0.0.0.0', mask: '0.0.0.0', nextHop: f.nextHop, iface: f.outIf, metric: 1, code: 'O*E2', ad: 110 });
   });
@@ -3576,7 +3559,7 @@ function ospfInfo(devices, connections, routerId) {
 function routingTable(devices, connections, routerId) {
   const r = findDevice(devices, routerId);
   const net = makeNet(devices, connections);
-  const up = l3Interfaces(r).filter((i) => isValidIp(i.mask) && portStatus(devices, connections, r.id, i.portId) === 'up');
+  const up = upInterfaces(net, r);
   const entries = [];
   up.forEach((i) => {
     const m = ipToInt(i.mask);
@@ -3584,8 +3567,7 @@ function routingTable(devices, connections, routerId) {
     entries.push({ code: 'L', network: i.ip, mask: '255.255.255.255', iface: i.ifName });
   });
   routerRoutes(net, r).forEach((rt) => {
-    if (!up.some((i) => sameSubnet(i.ip, i.mask, rt.nextHop))) return;
-    entries.push(rt);
+    if (routeUsable(net, r, rt)) entries.push(rt);
   });
   return entries;
 }
@@ -3593,16 +3575,10 @@ function routingTable(devices, connections, routerId) {
 // ルーターが dstIp へ送るときに使う自分のインターフェース(送信元IPになる)
 function routerEgress(net, router, dstIp) {
   const ifaces = l3Interfaces(router).filter((i) => isValidIp(i.mask));
-  const c = ifaces.find((i) => sameSubnet(i.ip, i.mask, dstIp));
+  const c = connectedIface(net, router, dstIp);
   if (c) return c;
-  const routes = routerRoutes(net, router)
-    .filter((r) => ipInNetwork(dstIp, r.network, r.mask))
-    .sort((a, b) => maskLength(b.mask) - maskLength(a.mask));
-  for (const rt of routes) {
-    const o = ifaces.find((i) => sameSubnet(i.ip, i.mask, rt.nextHop));
-    if (o) return o;
-  }
-  return null;
+  const rt = pickRoute(net, router, dstIp);
+  return (rt && (upInterfaces(net, router).find((i) => sameSubnet(i.ip, i.mask, rt.nextHop)) || ifaces.find((i) => sameSubnet(i.ip, i.mask, rt.nextHop)))) || null;
 }
 
 /**
