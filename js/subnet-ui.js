@@ -1,4 +1,4 @@
-// サブネット計算の練習の画面。問題と答え合わせは js/subnet.js
+// 「サブネット」のダイアログと、サブネット計算の練習の画面。問題と答え合わせは js/subnet.js、IP 計算機のタブは js/ipcalc-ui.js
 // 練習: 間違えたらヒントを出して、もう一度考えられる / テスト: 10問を時間を計って解き、最後にまとめて答え合わせ
 
 const SUBNET_STORE = 'netsim-subnet-v1';
@@ -7,7 +7,7 @@ const SUBNET_TEST_SIZE = 10;
 // step: 'ask'(解いている) / 'retry'(1回間違えた) / 'done'(答えを見せた) / 'result'(テストの結果)
 const subnetNow = { q: null, step: 'ask', values: {}, marks: null, counted: false, test: null, streak: 0 };
 
-// 記録 { level, kind, stats: { 種類: { ok, ng } }, best: { レベル: { score, sec } } }
+// 記録 { tab(開いていたタブ), level, kind, stats: { 種類: { ok, ng } }, best: { レベル: { score, sec } } }
 function subnetStore() {
   let s = {};
   try {
@@ -116,7 +116,7 @@ function renderSubnet(focus = true) {
   const S = window.SubnetQuiz;
   const { q, step, test, marks, streak } = subnetNow;
   const { level, kind, best } = subnetStore();
-  const box = document.querySelector('#subnet-modal .sq-body');
+  const box = document.querySelector('#subnet-modal [data-pane="quiz"]');
   const lock = test && step !== 'result' ? ' disabled' : '';
   let html = `<div class="sq-top">
     <label>難しさ <select id="sq-level"${lock}>${S.LEVELS.map((l) => `<option value="${l.id}"${l.id === level ? ' selected' : ''}>${l.name}(${l.note})</option>`).join('')}</select></label>
@@ -248,10 +248,10 @@ function subnetClock() {
   if (el && subnetNow.test) el.textContent = subnetTime(Math.floor((Date.now() - subnetNow.test.start) / 1000));
 }
 
-function openSubnet() {
-  if (!subnetNow.q) subnetNext();
+function openSubnet(tab) {
   document.getElementById('subnet-modal').classList.remove('hidden');
-  renderSubnet();
+  const want = tab || subnetStore().tab;
+  icShowTab(IC_TABS.some((t) => t.id === want) ? want : 'calc');
 }
 
 function initSubnet() {
@@ -261,7 +261,7 @@ function initSubnet() {
   modal.setAttribute('role', 'dialog');
   modal.setAttribute('aria-modal', 'true');
   modal.setAttribute('aria-labelledby', 'subnet-title');
-  modal.innerHTML = '<div class="modal-box sq-box"><div class="sq-head"><b id="subnet-title">🧮 サブネット計算の練習</b><button type="button" class="sq-close" title="閉じる(続きから再開できます)">×</button></div><div class="sq-body"></div></div>';
+  modal.innerHTML = `<div class="modal-box sq-box"><div class="sq-head"><b id="subnet-title">🧮 サブネット</b><div class="ic-tabs" role="tablist"></div><button type="button" class="sq-close" title="閉じる(続きから再開できます)">×</button></div>${IC_TABS.map((t) => `<div class="sq-body" data-pane="${t.id}" hidden></div>`).join('')}</div>`;
   document.body.appendChild(modal);
   const close = () => {
     modal.classList.add('hidden');
@@ -274,7 +274,15 @@ function initSubnet() {
   document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape' && !modal.classList.contains('hidden')) close();
   });
-  document.getElementById('btn-subnet').addEventListener('click', openSubnet);
+  document.getElementById('btn-subnet').addEventListener('click', () => openSubnet());
+  initIpCalc(); // js/ipcalc-ui.js
+  // 〜/#calc のように開くと、最初から計算機を出す(スマホのホーム画面やブックマーク用)
+  const fromUrl = () => {
+    const tab = window.location.hash.slice(1);
+    if (IC_TABS.some((t) => t.id === tab)) openSubnet(tab);
+  };
+  window.addEventListener('hashchange', fromUrl);
+  fromUrl();
   setInterval(subnetClock, 500);
 }
 
