@@ -276,6 +276,7 @@ function iosShowTree(device, priv) {
       run: (c) => showSpanningTree(c, false),
       k: { vlan: { h: 'VLAN を指定', arg: '<VLAN番号>', run: (c) => showSpanningTree(c, true) } },
     };
+    iosStpGuardShowKeys(k['spanning-tree'].k); // js/stpguard-ui.js
     k.etherchannel = {
       h: 'EtherChannel の状態',
       run: showEtherchannel,
@@ -476,6 +477,7 @@ function iosConfigTree(device) {
     };
     k.no.k['port-channel'] = { h: 'EtherChannel 全体の設定を戻す', k: { 'load-balance': { h: '既定(src-mac)に戻す', run: (c) => cfgEcLoadBalance(c, 'src-mac') } } };
     k.no.k['spanning-tree'] = { h: 'STP の設定を戻す', k: { vlan: { h: 'VLAN の STP を止める / priority を戻す', arg: '<VLAN> [priority|root]', run: cfgNoStpVlan } } };
+    iosStpGuardKeys(k); // js/stpguard-ui.js
   }
   if (!sw || l3) {
     k.ip.k.route = { h: '静的ルート', arg: '<宛先> <マスク> <ネクストホップ>', run: cfgIpRoute };
@@ -712,8 +714,8 @@ function iosInterfaceTree(device, mode) {
     k['spanning-tree'] = {
       h: 'STP のポート設定',
       k: {
-        portfast: { h: 'PortFast(PC 用。すぐ転送を始める)', run: (c) => ifPortfast(c, true), k: { disable: { h: 'PortFast をやめる', run: (c) => ifPortfast(c, false) } } },
-        bpduguard: { h: 'BPDU ガード(スイッチがつながったら止める)', k: { enable: { h: '有効にする', run: (c) => ifBpduGuard(c, true) }, disable: { h: '無効にする', run: (c) => ifBpduGuard(c, false) } } },
+        portfast: { h: 'PortFast(PC 用。すぐ転送を始める)', run: (c) => ifPortfast(c, true), k: { disable: { h: 'このポートでは使わない(全体の既定も打ち消す)', run: (c) => ifPortfast(c, 'disable') }, trunk: { h: 'トランクでも使う(仮想サーバーなど)', run: (c) => ifPortfast(c, 'trunk') } } },
+        bpduguard: { h: 'BPDU ガード(スイッチがつながったら止める)', k: { enable: { h: '有効にする', run: (c) => ifBpduGuard(c, true) }, disable: { h: 'このポートでは使わない(全体の既定も打ち消す)', run: (c) => ifBpduGuard(c, 'disable') } } },
         cost: { h: 'ポートのコスト', arg: '<1-200000000>', run: (c) => ifStpCost(c, false) },
         'port-priority': { h: 'ポートの優先度(16 刻み)', arg: '<0-240>', run: (c) => ifStpPriority(c, false) },
       },
@@ -731,6 +733,7 @@ function iosInterfaceTree(device, mode) {
         'port-priority': { h: '優先度を 128 に戻す', run: (c) => ifStpPriority(c, true) },
       },
     };
+    iosStpGuardIfKeys(k); // js/stpguard-ui.js
     k.no.k['channel-group'] = { h: 'EtherChannel から外す', run: ifNoChannelGroup };
     k.no.k.switchport = {
       h: 'スイッチポートの設定を戻す',
@@ -1564,7 +1567,7 @@ async function showIfTrunk(c) {
   // STP でブロックしている VLAN は「forwarding state」の欄から外す
   const stp = N.stpInfo(state.devices, state.connections, device.id);
   const fwd = (p) => vlanSetText(new Set([...vlanSetOf(p.allowedVlans)].filter((v) => device.vlans.some((x) => x.id === v)
-    && !stp.some((s) => s.vlan === v && s.ports.some((x) => x.id === (p.stpId || p.id) && x.state === 'BLK')))));
+    && !stp.some((s) => s.vlan === v && s.ports.some((x) => x.id === (p.stpId || p.id) && x.state !== 'FWD')))));
   if (!trunks.length) {
     await iosOut(device, '', '(trunking 中のポートはありません。switchport mode trunk にして、ケーブルの相手も up になっている必要があります)');
     return;
@@ -2955,10 +2958,13 @@ async function ifNoChannelGroup(c) {
 async function ifPortfast(c, on) {
   const ports = iosCurPorts(c);
   ports.forEach((p) => {
-    stpPortObj(p).portfast = on;
+    const s = stpPortObj(p);
+    s.portfast = on === true || on === 'trunk';
+    s.portfastTrunk = on === 'trunk';
+    s.portfastOff = on === 'disable'; // 機器全体の既定(portfast default)を、このポートだけ打ち消す
   });
   iosApplied();
-  if (!on) return;
+  if (!on || on === 'disable') return;
   const lines = [
     '%Warning: portfast should only be enabled on ports connected to a single',
     ' host. Connecting hubs, concentrators, switches, bridges, etc... to this',
@@ -2966,7 +2972,7 @@ async function ifPortfast(c, on) {
     ' Use with CAUTION',
     '',
   ];
-  ports.filter((p) => p.name).forEach((p) => {
+  if (on !== 'trunk') ports.filter((p) => p.name).forEach((p) => {
     lines.push(`%Portfast has been configured on ${fullIfName(p.name)} but will only`, ' have effect when the interface is in a non-trunking mode.');
   });
   await iosOut(c.device, ...lines);
@@ -2974,7 +2980,9 @@ async function ifPortfast(c, on) {
 
 async function ifBpduGuard(c, on) {
   iosCurPorts(c).forEach((p) => {
-    stpPortObj(p).bpduguard = on;
+    const s = stpPortObj(p);
+    s.bpduguard = on === true;
+    s.bpduguardOff = on === 'disable';
   });
   iosApplied();
 }
@@ -3130,7 +3138,7 @@ async function showSpanningTree(c, vlanFilter) {
     lines.push(`             ${timers}`, '             Aging Time  20', '');
     lines.push('Interface        Role Sts Cost      Prio.Nbr Type', '---------------- ---- --- --------- -------- --------------------------------');
     v.ports.forEach((p) => {
-      lines.push(`${padEndW(p.name, 17)}${p.role} ${p.state} ${String(p.cost).padEnd(10)}${`${p.prio}.${p.num}`.padEnd(9)}${p.edge ? 'P2p Edge' : 'P2p'}`);
+      lines.push(`${padEndW(p.name, 17)}${p.role} ${p.state}${p.incons ? '*' : ' '}${String(p.cost).padEnd(10)}${`${p.prio}.${p.num}`.padEnd(9)}${p.edge ? 'P2p Edge' : 'P2p'}${{ root: ' *ROOT_Inc', loop: ' *LOOP_Inc' }[p.incons] || ''}`);
     });
     lines.push('');
   });
@@ -3281,8 +3289,7 @@ function iosStpPortLines(p) {
   const L = [];
   if (p.channel) L.push(` channel-group ${p.channel.group} mode ${p.channel.mode}`);
   const s = p.stp || {};
-  if (s.portfast) L.push(' spanning-tree portfast');
-  if (s.bpduguard) L.push(' spanning-tree bpduguard enable');
+  L.push(...iosStpGuardPortLines(s)); // js/stpguard-ui.js
   if (s.cost) L.push(` spanning-tree cost ${s.cost}`);
   if (Number.isInteger(s.priority) && s.priority !== 128) L.push(` spanning-tree port-priority ${s.priority}`);
   return L;
@@ -3290,6 +3297,7 @@ function iosStpPortLines(p) {
 
 function iosStpGlobalLines(device) {
   const L = [...(device.ecLb ? [`port-channel load-balance ${device.ecLb}`, '!'] : []), `spanning-tree mode ${device.stp.mode}`, 'spanning-tree extend system-id'];
+  L.push(...iosStpGuardGlobalLines(device)); // js/stpguard-ui.js
   Object.keys(device.stp.priorities).map(Number).sort((a, b) => a - b)
     .forEach((v) => L.push(`spanning-tree vlan ${v} priority ${device.stp.priorities[v]}`));
   device.stp.disabled.slice().sort((a, b) => a - b).forEach((v) => L.push(`no spanning-tree vlan ${v}`));

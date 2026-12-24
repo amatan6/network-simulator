@@ -638,6 +638,7 @@ function refreshDhcp() {
   notifyQos(); // js/qos-ui.js
   notifyFloating(); // js/route-ui.js
   notifyPhones(); // js/voice-ui.js
+  notifyStpGuard(); // js/stpguard-ui.js
 }
 
 // 機器アイコンの下に出す1行
@@ -761,7 +762,7 @@ function renderDevices() {
       const linkText = port.shutdown ? '(shutdown)' : link === 'err' ? `(err-disabled: ${window.NetLogic.errdisLabel(port.errdis)})` : !connected ? '(未接続)' : link === 'up' ? '(リンク up)' : '(リンク down)';
       let extra = '';
       if (sv && sv.ec) extra += ` [Port-channel${sv.group}: ${{ P: '束ねている', I: '束ねられていない', s: 'suspended', D: 'down' }[sv.ec]}]`;
-      if (sv && sv.blk.length && link === 'up') extra += ` [STP: VLAN ${sv.blk.join(',')} でブロック中]`;
+      if (sv && sv.blk.length && link === 'up') extra += ` [STP: VLAN ${sv.blk.join(',')} で${stpStopText(sv)}]`; // js/stpguard-ui.js
       if (port.psec && port.psec.enabled) {
         dot.classList.add('psec');
         if (port.psec.blocked.length) dot.classList.add('psec-viol');
@@ -857,7 +858,7 @@ function renderCables() {
       mark.setAttribute('r', 5);
       mark.setAttribute('class', 'stp-blk-mark');
       const t = document.createElementNS('http://www.w3.org/2000/svg', 'title');
-      t.textContent = `${dev.name} ${portOf(dev, portId).name}: STP でブロック中(VLAN ${v.blk.join(',')})`;
+      t.textContent = `${dev.name} ${portOf(dev, portId).name}: STP で${stpStopText(v)}(VLAN ${v.blk.join(',')})`;
       mark.appendChild(t);
       svgEl.appendChild(mark);
     });
@@ -1192,6 +1193,7 @@ function renderConfigPanel() {
     html += renderBackup(device); // js/backup-ui.js
     html += renderLogin(device); // js/login-ui.js
     html += renderStpSummary(device);
+    html += renderStpGuard(device); // js/stpguard-ui.js
     html += renderEcBalance(device);
 
     html += '<h4>ポートミラーリング(Wireshark等でのキャプチャ検証用)</h4>';
@@ -1835,7 +1837,7 @@ function renderStpSummary(device) {
       html += `<li class="muted">VLAN ${v.vlan}: STP 停止中(no spanning-tree vlan ${v.vlan})${v.storm ? ' ⚠ ループでストーム発生中' : ''}</li>`;
       return;
     }
-    const blk = v.ports.filter((p) => p.state === 'BLK').map((p) => p.name);
+    const blk = v.ports.filter((p) => p.state !== 'FWD').map((p) => p.name + (p.incons ? '(守りで停止)' : ''));
     const who = v.isRoot ? '<b>このスイッチがルートブリッジ</b>' : `ルート ${escapeHtml(v.rootName)}(コスト ${v.cost}、ルートポート ${v.rootPort ? v.rootPort.name : '-'})`;
     html += `<li>VLAN ${v.vlan}: ${who} / priority ${v.priority}${blk.length ? ` / <span class="stp-blk-text">ブロック: ${blk.join(', ')}</span>` : ''}</li>`;
   });
@@ -1974,6 +1976,7 @@ function bindVlanEvents(device) {
   bindBackup(device, redraw); // js/backup-ui.js
   bindDisc(device, redraw); // js/lldp-ui.js
   bindVoice(device, redraw); // js/voice-ui.js
+  bindStpGuard(device, redraw); // js/stpguard-ui.js
   bindLogin(device, redraw); // js/login-ui.js
 
   const refresh = () => {

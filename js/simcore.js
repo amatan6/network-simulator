@@ -149,7 +149,7 @@ function simFlood(net, startKey, startTag, frame, dhcp) {
       }
       const blk = l2PortBlocked(net, dev, port.id, vlan);
       if (blk) {
-        const why = { blocked: 'STP でブロック中のポート', suspended: 'EtherChannel の設定違いで止まっているポート', storm: 'ループでストームが起きている', dot1x: `802.1X の認証が済んでいないポート(${port.name})。EAPOL 以外は通さない` }[blk] || blk;
+        const why = { blocked: 'STP でブロック中のポート', rootinc: 'ルートガードが止めているポート(root-inconsistent)', loopinc: 'ループガードが止めているポート(loop-inconsistent)', suspended: 'EtherChannel の設定違いで止まっているポート', storm: 'ループでストームが起きている', dot1x: `802.1X の認証が済んでいないポート(${port.name})。EAPOL 以外は通さない` }[blk] || blk;
         cur.push({ ...tx, state: 'drop', vlan, why });
         return;
       }

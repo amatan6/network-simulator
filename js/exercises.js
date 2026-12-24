@@ -1208,6 +1208,83 @@ const EXERCISES = [
     ],
   },
   {
+    id: 'stp-guard',
+    kind: '設定',
+    level: 2,
+    title: '持ち込みのスイッチから STP を守る(ルートガード・BPDU ガード)',
+    goal: [
+      '社内の SW1・SW2・SW3 は三角形。ルートブリッジは SW1 の決まり(<code>priority 24576</code>)。別の部署の SW4 を SW3 の <code>Fa0/3</code> につないだら、SW4 がルートブリッジになってしまった',
+      'SW3 の <code>Fa0/3</code> に<b>ルートガード</b>を入れて、SW4 がどんな設定でも SW1 がルートのままになるようにする',
+      'PC1 のポート(SW2 <code>Fa0/1</code>)と PC2 のポート(SW3 <code>Fa0/8</code>)は、<b>PortFast</b> と <b>BPDU ガード</b>にする',
+      'ルートガードを入れると、SW4 の PC3 が通信できなくなる(守りが効いた証拠)。SW4 の priority を既定(32768)に戻して、PC3 からも PC1 へ ping が通るようにする',
+    ],
+    build(b) {
+      const { sw3 } = b.guardTopo();
+      const sw4 = b.sw('SW4', 640, 440);
+      b.link(sw3, 'Fa0/3', sw4, 'Fa0/1');
+      b.link(b.pc('PC3', 680, 560, '192.168.1.30', '255.255.255.0'), 'NIC', sw4, 'Fa0/8');
+      sw4.stp.priorities[1] = 4096;
+    },
+    checks: [
+      { label: 'SW3 Fa0/3 にルートガードが入っている', test: (x) => x.guards('SW3', 'Fa0/3').guard === 'root' },
+      { label: 'SW1 が VLAN 1 のルートブリッジ(SW2・SW3 から見ても)', test: (x) => ['SW1', 'SW2', 'SW3'].every((n) => x.stp(n, 1).rootName === 'SW1') },
+      { label: 'PC1・PC2 のポートが、PortFast と BPDU ガード', test: (x) => [['SW2', 'Fa0/1'], ['SW3', 'Fa0/8']].every(([sw, p]) => x.guards(sw, p).edge && x.guards(sw, p).bpduguard) },
+      { label: 'SW4 の priority が既定の 32768', test: (x) => x.stpPrio('SW4', 1) === 32768 },
+      { label: 'PC1 → PC2、PC3 → PC1 に ping が通る', test: (x) => x.ping('PC1', 'PC2') && x.ping('PC3', 'PC1') },
+    ],
+    hints: [
+      'まず SW1 で <code>show spanning-tree</code>。「This bridge is the root」が出ず、ルートは別のスイッチです。priority は小さいほど強いので、4096 の SW4 が 24576 の SW1 に勝っています',
+      '守りは、ルートになってほしくないスイッチがいる側のポートに入れます。<code>interface fa0/3</code> → <code>spanning-tree guard root</code>。止まったポートは <code>show spanning-tree inconsistentports</code> で見えます',
+      'PC のポートは <code>spanning-tree portfast</code> と <code>spanning-tree bpduguard enable</code>',
+      'SW4 は <code>no spanning-tree vlan 1 priority</code>。ルートガードは err-disabled と違って、原因が無くなれば自動で戻ります(shutdown は要りません)',
+    ],
+    answer: [
+      { dev: 'SW3', cli: ['enable', 'show spanning-tree', 'configure terminal', 'interface fa0/3', 'spanning-tree guard root', 'interface fa0/8', 'spanning-tree portfast', 'spanning-tree bpduguard enable', 'end', 'show spanning-tree inconsistentports', 'show spanning-tree'] },
+      { dev: 'SW2', cli: ['enable', 'configure terminal', 'interface fa0/1', 'spanning-tree portfast', 'spanning-tree bpduguard enable', 'end', 'show spanning-tree interface fa0/1 detail'] },
+      { dev: 'SW4', cli: ['enable', 'configure terminal', 'no spanning-tree vlan 1 priority', 'end', 'show spanning-tree'] },
+    ],
+  },
+  {
+    id: 'trouble-stp-guard',
+    kind: '故障',
+    level: 3,
+    title: 'STP の守りを入れたら、サーバーに届かなくなった',
+    goal: [
+      'SW1(ルートブリッジ)・SW2・SW3 が三角形につながっている。前任者が「STP の守り」をいろいろ入れたあと、PC1 も PC2 も、SW1 のサーバー SV1 に届かなくなった',
+      'PC1・PC2 から SV1 に ping が通り、どこか1つのポートがブロックされて、ループも防げている状態に直す。原因は <b>3つ</b>',
+      'PC1 のポート(SW2 <code>Fa0/1</code>)と PC2 のポート(SW3 <code>Fa0/8</code>)の BPDU ガードは正しい設定。<b>消さない</b>',
+      '1つ直すと、もっとひどくなることがある。あわてずに続ける',
+      'ヒントになるコマンド: <code>show interfaces status</code>、<code>show spanning-tree inconsistentports</code>、<code>show running-config | section interface</code>',
+    ],
+    build(b) {
+      const { sw1, sw2, sw3 } = b.guardTopo();
+      b.link(b.server('SV1', 800, 110, '192.168.1.100', '255.255.255.0'), 'NIC', sw1, 'Fa0/8');
+      b.stpPort(sw2, 'Fa0/1', { portfast: true, bpduguard: true });
+      b.stpPort(sw3, 'Fa0/8', { portfast: true, bpduguard: true });
+      b.stpPort(sw2, 'Fa0/8', { bpduguard: true });
+      b.stpPort(sw2, 'Fa0/7', { bpdufilter: 'enable' });
+      b.stpPort(sw3, 'Fa0/1', { guard: 'root' });
+    },
+    checks: [
+      { label: 'PC1 → SV1、PC2 → SV1 に ping が通る', test: (x) => x.ping('PC1', 'SV1') && x.ping('PC2', 'SV1') },
+      { label: 'SW2 と SW3 の間が、STP でブロック(Altn)されている', test: (x) => x.stpRole('SW3', 'Fa0/2', 1) === 'Altn' || x.stpRole('SW2', 'Fa0/7', 1) === 'Altn' },
+      { label: 'PC1・PC2 のポートの BPDU ガードは入ったまま', test: (x) => [['SW2', 'Fa0/1'], ['SW3', 'Fa0/8']].every(([sw, p]) => x.guards(sw, p).bpduguard) },
+      { fault: true, label: 'SW2 Fa0/8(SW1 へ向かう線)に BPDU ガードが入っていて、err-disabled になっていた', test: (x) => !x.guards('SW2', 'Fa0/8').bpduguard && x.linked('SW2', 'Fa0/8') },
+      { fault: true, label: 'SW3 Fa0/1(ルートブリッジへ向かう線)にルートガードが入っていて、root-inconsistent で止まっていた', test: (x) => x.guards('SW3', 'Fa0/1').guard !== 'root' },
+      { fault: true, label: 'SW2 Fa0/7 に BPDU フィルターが入っていて、SW3 が BPDU を受け取れず、ループに気づけなかった', test: (x) => !x.guards('SW2', 'Fa0/7').bpdufilter },
+    ],
+    hints: [
+      'SW2 で <code>show interfaces status</code>。Fa0/8 が <code>err-disabled</code> です。先にいるのは SW1(スイッチ)なので、BPDU が来るのは当たり前のポートです',
+      'SW3 で <code>show spanning-tree inconsistentports</code>。ルートガードは「ルートになってほしくないスイッチ」の側に付けるもの。ルートブリッジへ向かう側に付けると、自分で本線を切ってしまいます',
+      '2つ直したらストームが起きた? 三角形なのに、どこもブロックしていません。STP は BPDU を受け取って初めてループに気づきます。BPDU を止めているポートを探します',
+      'SW2 の <code>show running-config | section interface</code> で、Fa0/7 の <code>bpdufilter</code> を見つけます',
+    ],
+    answer: [
+      { dev: 'SW2', cli: ['enable', 'show interfaces status', 'show running-config | section interface', 'configure terminal', 'interface fa0/7', 'no spanning-tree bpdufilter', 'interface fa0/8', 'no spanning-tree bpduguard', 'shutdown', 'no shutdown', 'end', 'show spanning-tree'] },
+      { dev: 'SW3', cli: ['enable', 'show spanning-tree inconsistentports', 'configure terminal', 'interface fa0/1', 'no spanning-tree guard', 'end', 'show spanning-tree'] },
+    ],
+  },
+  {
     id: 'ipv6-basic',
     kind: '設定',
     level: 2,
@@ -2815,7 +2892,7 @@ function exBuilder(ids) {
         b.link(b.server('WEB', 660, 440, '192.168.1.100', '255.255.255.0', '192.168.1.1', '80,443'), 'NIC', sw, 'Fa0/2');
         b.link(b.pc('EXT-PC', 1120, 330, '198.51.100.10', '255.255.255.0', '198.51.100.1'), 'NIC', isp, 'Gi0/0');
       } else {
-        b.link(b.pc('PC2', 660, 440, '192.168.1.20', '255.255.255.0', '192.168.1.1'), 'NIC', sw, 'Fa0/2');
+        b.link(b.pc('PC2', 840, 440, '192.168.1.20', '255.255.255.0', '192.168.1.1'), 'NIC', sw, 'Fa0/2');
         b.link(b.server('WEB', 1120, 330, '198.51.100.10', '255.255.255.0', '198.51.100.1', '80,443'), 'NIC', isp, 'Gi0/0');
       }
       return { sw, r1, isp };
@@ -2836,6 +2913,23 @@ function exBuilder(ids) {
       b.link(b.pc('PC1', 480, 460, '192.168.1.10', '255.255.255.0'), 'NIC', sw2, 'Fa0/1');
       b.link(b.pc('PC2', 1130, 460, '192.168.1.20', '255.255.255.0'), 'NIC', sw3, 'Fa0/8');
       return { sw1, sw2, sw3 };
+    },
+    // SW1(ルート)・SW2・SW3 の三角形。PC1 ─ SW2、PC2 ─ SW3
+    guardTopo() {
+      const sw1 = b.sw('SW1', 660, 110);
+      const sw2 = b.sw('SW2', 560, 270);
+      const sw3 = b.sw('SW3', 780, 270);
+      b.link(sw1, 'Fa0/1', sw2, 'Fa0/8');
+      b.link(sw1, 'Fa0/2', sw3, 'Fa0/1');
+      b.link(sw2, 'Fa0/7', sw3, 'Fa0/2');
+      b.link(b.pc('PC1', 520, 440, '192.168.1.10', '255.255.255.0'), 'NIC', sw2, 'Fa0/1');
+      b.link(b.pc('PC2', 840, 440, '192.168.1.20', '255.255.255.0'), 'NIC', sw3, 'Fa0/8');
+      sw1.stp.priorities[1] = 24576;
+      sw2.stp.priorities[1] = 28672;
+      return { sw1, sw2, sw3 };
+    },
+    stpPort(sw, pname, conf) {
+      b.port(sw, pname).stp = { portfast: false, bpduguard: false, cost: null, priority: 128, ...conf };
     },
     // SW1(Fa0/7・Fa0/8)═ SW2(Fa0/1・Fa0/2)の2本。PC1・PC2 は VLAN 10
     ecTopo() {
@@ -3181,6 +3275,7 @@ function exContext(ids) {
     aclPermits: (r, name, pkt) => Boolean(N.findAcl(dev(r), name)) && N.aclEvaluate(dev(r), name, pkt).permit,
     stp: (sw, vlan) => N.stpInfo(...all(), dev(sw).id).find((v) => v.vlan === vlan),
     isRoot: (sw, vlan) => Boolean((x.stp(sw, vlan) || {}).isRoot),
+    guards: (sw, pname) => N.stpPortGuards(dev(sw), port(sw, pname)),
     stpPrio: (sw, vlan) => (Number.isInteger(dev(sw).stp.priorities[vlan]) ? dev(sw).stp.priorities[vlan] : 32768),
     stpRole(sw, pname, vlan) {
       const v = x.stp(sw, vlan);

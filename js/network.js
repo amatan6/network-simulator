@@ -835,9 +835,19 @@ function linkIssues(net) {
   })));
   const vlans = new Set();
   net.devices.filter((d) => d.type === 'switch').forEach((d) => d.vlans.forEach((v) => vlans.add(v.id)));
+  const held = new Map(); // ルートガード・ループガードで止まっているポート -> VLAN
   vlans.forEach((v) => {
-    if (stpVlan(net, v).storm.size) issues.push(`VLAN ${v} にループがあり、STP が止まっているためブロードキャストストームが起きています(spanning-tree vlan ${v} で STP を動かす)`);
+    const s = stpVlan(net, v);
+    if (s.storm.size) {
+      issues.push(s.nodes.some((n) => !n.on) ? `VLAN ${v} にループがあり、STP が止まっているためブロードキャストストームが起きています(spanning-tree vlan ${v} で STP を動かす)`
+        : `VLAN ${v} にループがあり、ブロードキャストストームが起きています。STP は動いていますが、BPDU の届かない線があってループに気づけません`);
+    }
+    s.nodes.forEach((n) => n.lps.filter((lp) => lp.incons).forEach((lp) => {
+      const at = `${n.sw.name} ${lp.name}`;
+      held.set(at, [...(held.get(at) || []), v]);
+    }));
   });
+  held.forEach((vs, at) => issues.push(`${at} は、STP の守りに止められています(VLAN ${vs.sort((x, y) => x - y).join(',')}。show spanning-tree inconsistentports)`));
   net.connections.forEach((c) => {
     const a = getPort(net, portKey(c.fromDevice, c.fromPort));
     const b = getPort(net, portKey(c.toDevice, c.toPort));
@@ -1293,7 +1303,13 @@ function stpPortId(lp) {
  */
 function stpVlan(net, vlan) {
   if (!net._stp) net._stp = new Map();
-  if (net._stp.has(vlan)) return net._stp.get(vlan);
+  // ルートガード・ループガードで止めるポートを決めるため、何度か計算することがある(js/stpguard.js)
+  if (!net._stp.has(vlan)) net._stp.set(vlan, stpGuarded((opt) => stpCompute(net, vlan, opt)));
+  return net._stp.get(vlan);
+}
+
+// cut: 守りで止めたポート(Map `${スイッチ}|${ポート}` → 'root' | 'loop')。hearAll: BPDU フィルターが無いものとして計算する
+function stpCompute(net, vlan, { cut, hearAll }) {
   const nodes = [];
   net.devices.filter((d) => d.type === 'switch' && switchHasVlan(d, vlan)).forEach((sw) => {
     nodes.push({ sw, on: stpEnabled(sw, vlan), bid: bridgeId(sw, vlan), lps: stpLogicalPorts(net, sw, vlan), cost: Infinity, root: null, rootPort: null });
@@ -1312,6 +1328,8 @@ function stpVlan(net, vlan) {
     if (!plp) return;
     if (switchIngress(dev, plp.cfg, switchEgress(lp.cfg, vlan)) !== vlan) return;
     lp.peer = plp;
+    lp.silent = !hearAll && (stpFilterOn(lp.cfg) || stpFilterOn(plp.cfg)); // 線はつながっているが、BPDU だけ通らない
+    lp.incons = cut.get(`${n.sw.id}|${lp.id}`) || null;
   }));
 
   // セグメント(BPDU が届く範囲): ふつうは1本のリンク。STP を止めたスイッチは BPDU をそのまま流すので、
@@ -1325,7 +1343,7 @@ function stpVlan(net, vlan) {
       const x = q.shift();
       x.lps.forEach((lp) => {
         const p = lp.peer;
-        if (p && !p.node.on && !offGroup.has(p.node)) {
+        if (p && !lp.silent && !p.node.on && !offGroup.has(p.node)) {
           offGroup.set(p.node, n);
           q.push(p.node);
         }
@@ -1335,7 +1353,7 @@ function stpVlan(net, vlan) {
   const segs = new Map();
   nodes.filter((n) => n.on).forEach((n) => n.lps.forEach((lp) => {
     const p = lp.peer;
-    if (!p) return;
+    if (!p || lp.silent || lp.incons) return;
     const key = p.node.on
       ? [`${n.sw.id}|${lp.id}`, `${p.node.sw.id}|${p.id}`].sort().join('~')
       : `off:${offGroup.get(p.node).sw.id}`;
@@ -1415,8 +1433,11 @@ function stpVlan(net, vlan) {
 
   // ポートの役割
   nodes.forEach((n) => n.lps.forEach((lp) => {
-    lp.edge = !lp.peer;
-    if (!n.on || !lp.seg) {
+    lp.edge = !lp.peer || lp.silent;
+    if (n.on && lp.incons) {
+      lp.role = 'Desg';
+      lp.state = 'BKN';
+    } else if (!n.on || !lp.seg) {
       lp.role = 'Desg';
       lp.state = 'FWD';
     } else if (n.rootPort === lp) {
@@ -1458,9 +1479,7 @@ function stpVlan(net, vlan) {
 
   const ports = new Map();
   nodes.forEach((n) => n.lps.forEach((lp) => lp.members.forEach((m) => ports.set(`${n.sw.id}|${m.id}`, lp))));
-  const res = { vlan, nodes, ports, storm };
-  net._stp.set(vlan, res);
-  return res;
+  return { vlan, nodes, ports, storm };
 }
 
 // このポートでフレームを止めるか(理由を返す。通すなら null)
@@ -1475,6 +1494,7 @@ function l2PortBlocked(net, sw, portId, vlan) {
     return 'storm';
   }
   const lp = s.ports.get(`${sw.id}|${portId}`);
+  if (lp && lp.state === 'BKN') return `${lp.incons}inc`;
   return lp && lp.state === 'BLK' ? 'blocked' : null;
 }
 
@@ -1489,7 +1509,8 @@ function updateErrDisable(devices, connections) {
       const port = me.ports.find((p) => p.id === ap);
       const pp = peer.ports.find((p) => p.id === bp);
       if (!port || !pp || port.errdis || port.shutdown || pp.shutdown || pp.errdis) return;
-      if (!(port.stp && port.stp.bpduguard) || port.routed || pp.routed) return; // routed port は BPDU を出さない
+      if (!stpBpduGuardOn(me, port) || port.routed || pp.routed) return; // routed port は BPDU を出さない
+      if (stpFilterOn(port) || stpFilterOn(pp)) return; // BPDU フィルターがあると、BPDU が届かないので気づけない
       port.errdis = 'bpduguard';
       tripped.push({ device: me, port, reason: 'bpduguard', action: 'shutdown' });
     });
@@ -1526,7 +1547,10 @@ function stpInfo(devices, connections, swId) {
         cost: lp.cost,
         prio: lp.sc.priority,
         num: lp.num,
-        edge: lp.sc.portfast && lp.edge,
+        edge: stpEdgeOn(sw, lp.cfg) && lp.edge,
+        incons: lp.incons,
+        guards: stpPortGuards(sw, lp.cfg),
+        desig: { bid: (lp.desig || lp).node.bid, num: (lp.desig || lp).num, prio: (lp.desig || lp).sc.priority, cost: (lp.desig || lp).node.cost },
         peer: lp.peer ? `${lp.peer.node.sw.name} ${lp.peer.name}` : '',
       })).sort((a, b) => a.num - b.num),
     });
@@ -1558,14 +1582,16 @@ function switchPortViews(devices, connections) {
   net.devices.filter((d) => d.type === 'switch').forEach((sw) => {
     sw.ports.forEach((p) => {
       const blk = [];
+      let incons = null;
       const vlans = portVlans(sw, p);
       vlans.forEach((vlan) => {
         if (!switchHasVlan(sw, vlan)) return;
         const lp = stpVlan(net, vlan).ports.get(`${sw.id}|${p.id}`);
-        if (lp && lp.state === 'BLK') blk.push(vlan);
+        if (lp && lp.state !== 'FWD') blk.push(vlan);
+        if (lp && lp.incons) incons = lp.incons;
       });
       const f = ec.flagOf.get(`${sw.id}|${p.id}`);
-      views.set(`${sw.id}|${p.id}`, { blk, ec: f ? f.flag : null, group: f ? f.group : null });
+      views.set(`${sw.id}|${p.id}`, { blk, incons, ec: f ? f.flag : null, group: f ? f.group : null });
     });
   });
   const bundles = [];
