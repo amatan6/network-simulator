@@ -149,6 +149,7 @@ const UI_ICON_PATHS = {
   new: '<path d="M6 3 H14 L19 8 V21 H6 Z M14 3 V8 H19 M12.5 11.5 V17.5 M9.5 14.5 H15.5"/>',
   sample: '<path d="M12 4 V10 M9 7 H15"/><circle cx="12" cy="14" r="2"/><path d="M8.5 17.5 A5 5 0 0 1 8.5 10.5 M15.5 10.5 A5 5 0 0 1 15.5 17.5 M6 20 A8.5 8.5 0 0 1 6 8 M18 8 A8.5 8.5 0 0 1 18 20"/>',
   exercise: '<path d="M6 3 H18 V21 H6 Z M9 8 L10.5 9.5 L13 7 M9 13 L10.5 14.5 L13 12 M15 8.5 H16 M15 13.5 H16 M9 18 H15"/>',
+  subnet: '<rect x="3" y="5" width="18" height="14" rx="1.5"/><path d="M12 5 V19 M12 12 H21 M16.5 12 V19"/>',
   ports: '<rect x="3" y="7" width="18" height="10" rx="1.5"/><path d="M6.5 14 V12 M10 14 V12 M14 14 V12 M17.5 14 V12"/>',
   wifi: '<path d="M3 9.5 A13 13 0 0 1 21 9.5 M6.2 13 A8.5 8.5 0 0 1 17.8 13 M9.3 16.3 A4 4 0 0 1 14.7 16.3"/><circle cx="12" cy="19.3" r="1" fill="currentColor"/>',
   satlink: '<path d="M4 20 L10 14 M7 20 A3 3 0 0 0 4 17"/><path d="M14 4 L20 10 L16 14 L10 8 Z M12 12 L9 15"/>',
