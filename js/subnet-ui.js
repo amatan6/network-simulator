@@ -261,7 +261,7 @@ function initSubnet() {
   modal.setAttribute('role', 'dialog');
   modal.setAttribute('aria-modal', 'true');
   modal.setAttribute('aria-labelledby', 'subnet-title');
-  modal.innerHTML = `<div class="modal-box sq-box"><div class="sq-head"><b id="subnet-title">🧮 サブネット</b><div class="ic-tabs" role="tablist"></div><button type="button" class="sq-close" title="閉じる(続きから再開できます)">×</button></div>${IC_TABS.map((t) => `<div class="sq-body" data-pane="${t.id}" hidden></div>`).join('')}</div>`;
+  modal.innerHTML = `<div class="modal-box sq-box"><div class="sq-head"><b id="subnet-title">🧮 サブネット</b><div class="ic-tabs" role="tablist"></div><button type="button" class="sq-close" title="閉じる(続きから再開できます)">×</button></div>${IC_TABS.map((t) => `<div class="sq-body" data-pane="${t.id}" hidden></div>`).join('')}<p id="off-note"></p></div>`;
   document.body.appendChild(modal);
   const close = () => {
     modal.classList.add('hidden');
