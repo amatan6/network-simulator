@@ -20,10 +20,20 @@ async function currentCache() {
   return null;
 }
 
-async function download(url) {
-  const res = await fetch(url, { cache: 'no-cache' }); // no-cache = 変わっていないかをサーバーに毎回聞く
+// 弱い電波では途中で切れることがあるので、3回まで取り直す
+async function download(url, mode, tries = 3) {
+  let res;
+  let body;
+  try {
+    res = await fetch(url, { cache: mode });
+    body = await res.arrayBuffer();
+  } catch (e) {
+    if (tries <= 1) throw e;
+    await new Promise((r) => setTimeout(r, 1000));
+    return download(url, mode, tries - 1);
+  }
   if (!res.ok || res.redirected) throw new Error(`${res.status} ${url}`);
-  return { url, type: res.headers.get('content-type') || '', body: await res.arrayBuffer() };
+  return { url, type: res.headers.get('content-type') || '', body };
 }
 
 const sameBytes = (a, b) => {
@@ -35,13 +45,16 @@ const sameBytes = (a, b) => {
 
 // 返り値: true = 新しい版に入れ替えた / false = 変わっていない(または、初めて覚えた)
 async function update() {
-  const page = await download(ROOT);
+  const old = await currentCache();
+  // 初めて覚えるとき: ページを開いたときに取ったばかりのものを使い回す(default)。遅い回線で二重に取らない
+  // 2回目から: 変わっていないかをサーバーに毎回聞く(no-cache)
+  const mode = old ? 'no-cache' : 'default';
+  const page = await download(ROOT, mode);
   const html = new TextDecoder().decode(page.body);
   const refs = [...html.matchAll(/<(?:script|link)\b[^>]*?\b(?:src|href)="([^"]+)"/g)].map((m) => new URL(m[1], ROOT).href);
   if (!refs.some((u) => u.endsWith('/js/app.js'))) throw new Error('別のページが返ってきました'); // Wi-Fi のログイン画面など
-  const files = [page, ...await Promise.all([...new Set(refs)].filter((u) => u.startsWith(ROOT)).map(download))];
+  const files = [page, ...await Promise.all([...new Set(refs)].filter((u) => u.startsWith(ROOT)).map((u) => download(u, mode)))];
 
-  const old = await currentCache();
   if (old) {
     const kept = await Promise.all(files.map(async (f) => {
       const r = await old.match(f.url);
@@ -53,7 +66,8 @@ async function update() {
   const next = await caches.open(name);
   await Promise.all(files.map((f) => next.put(f.url, new Response(f.body, { headers: { 'content-type': f.type } }))));
   await next.put(ROOT + READY, new Response('ok'));
-  await Promise.all((await caches.keys()).filter((n) => n.startsWith(PREFIX) && n !== name).map((n) => caches.delete(n)));
+  // 消すのは自分より古いものだけ。sw.js を更新したときは新旧2つの係が同時に動くので、相手の新しい分を消さない
+  await Promise.all((await caches.keys()).filter((n) => n.startsWith(PREFIX) && n < name).map((n) => caches.delete(n)));
   return !!old;
 }
 
