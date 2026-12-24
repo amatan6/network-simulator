@@ -125,7 +125,7 @@ function ipsgGoal(net, outIf, nh) {
 
 // そのポートを通る VLAN のうち、スヌーピングが動いているもの
 function ipsgVlans(sw, port) {
-  return snoopVlans(sw).filter((v) => snoopOn(sw, v) && switchHasVlan(sw, v) && (port.mode === 'trunk' ? trunkAllows(port, v) : accessVlanOf(port) === v));
+  return snoopVlans(sw).filter((v) => snoopOn(sw, v) && switchHasVlan(sw, v) && portVlans(sw, port).includes(v));
 }
 
 /**

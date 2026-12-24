@@ -95,7 +95,7 @@ function snoopFailText(fails) {
  */
 function snoopUp(net, path, startKey) {
   const seg = simTxOf(net, path);
-  simTagSegment(net, seg, null, startKey);
+  simTagSegment(net, seg, hostTag(simDev(net, startKey)), startKey);
   const r = { block: '', opt82: null, seen: [] };
   for (let i = 0; i < seg.length; i++) {
     const { dev, port } = getPort(net, seg[i].to);

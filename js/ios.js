@@ -255,6 +255,7 @@ function iosShowTree(device, priv) {
   if (sw) {
     k.interfaces.k = {
       trunk: { h: 'トランクポートの一覧', run: showIfTrunk },
+      switchport: { h: 'ポートのモード・VLAN・音声 VLAN', run: (c) => showIfSwitchport(c, c.rest) },
       status: { h: 'ポートの接続状態とVLAN', run: showIfStatus, k: { 'err-disabled': { h: '自動で止まったポートと理由', run: showErrDisabled } } },
     };
     k.vlan = { h: 'VLANの一覧', run: showVlanBrief, k: { brief: { h: 'VLANと所属ポートの一覧', run: showVlanBrief } } };
@@ -754,6 +755,7 @@ function iosInterfaceTree(device, mode) {
         },
       },
     };
+    iosVoiceIfKeys(k); // js/voice-ui.js
   }
   if (!sw || l3) {
     k.ip = {
@@ -1460,6 +1462,7 @@ async function showHistory(c) {
 }
 
 async function showInterfaces(c) {
+  if (c.device.type === 'switch' && c.rest.length > 1 && /^sw/i.test(c.rest[c.rest.length - 1]) && 'switchport'.startsWith(c.rest[c.rest.length - 1].toLowerCase())) return showIfSwitchport(c, c.rest.slice(0, -1)); // js/voice-ui.js
   const { device } = c;
   const N = window.NetLogic;
   let ports = device.ports;
@@ -1604,7 +1607,7 @@ async function showVlanBrief(c) {
     '---- -------------------------------- --------- -------------------------------',
   ];
   device.vlans.slice().sort((a, b) => a.id - b.id).forEach((v) => {
-    const ports = device.ports.filter((p) => p.mode === 'access' && !p.routed && window.NetLogic.accessVlanOf(p) === v.id).map((p) => p.name);
+    const ports = device.ports.filter((p) => p.mode === 'access' && !p.routed && window.NetLogic.portVlans(device, p).includes(v.id)).map((p) => p.name); // 音声 VLAN のポートは両方に出る
     const chunks = [];
     for (let i = 0; i < ports.length; i += 4) chunks.push(ports.slice(i, i + 4).join(', '));
     lines.push(`${String(v.id).padEnd(5)}${padEndW(v.name, 33)}${'active'.padEnd(10)}${chunks[0] || ''}`);
@@ -1710,7 +1713,7 @@ function iosRunningConfig(device) {
       if (p.description) L.push(` description ${p.description}`);
       if (p.routed && p.channel) L.push(' no switchport', ' no ip address', ` channel-group ${p.channel.group} mode ${p.channel.mode}`);
       else if (p.routed) L.push(' no switchport', N.isValidIp(p.ip) && N.isValidIp(p.mask) ? ` ip address ${p.ip} ${p.mask}` : ' no ip address', ...iosIfAclNatLines(p, device));
-      else L.push(...iosSwitchportLines(p), ...iosPsecLines(p), ...iosDot1xPortLines(p), ...iosStpPortLines(p), ...iosSnoopPortLines(p), ...iosIpsgPortLines(p), ...iosDaiPortLines(p));
+      else L.push(...iosSwitchportLines(p), ...iosVoicePortLines(p), ...iosPsecLines(p), ...iosDot1xPortLines(p), ...iosStpPortLines(p), ...iosSnoopPortLines(p), ...iosIpsgPortLines(p), ...iosDaiPortLines(p));
       if (p.speed) L.push(` speed ${p.speed}`);
       L.push(...iosQosPortLines(p), ...iosDiscPortLines(p));
       if (p.shutdown) L.push(' shutdown');
@@ -1954,7 +1957,7 @@ async function cfgNoVlan(c) {
     return;
   }
   device.vlans = device.vlans.filter((v) => !set.has(v.id));
-  const orphan = device.ports.filter((p) => p.mode === 'access' && set.has(p.accessVlan));
+  const orphan = device.ports.filter((p) => p.mode === 'access' && (set.has(p.accessVlan) || set.has(p.voiceVlan)));
   iosApplied();
   if (orphan.length) {
     await iosOut(device, `※ ${orphan.map((p) => p.name).join(', ')} は所属VLANが無くなったため通信できなくなりました(inactive)`);

@@ -113,6 +113,7 @@ function simFlood(net, startKey, startTag, frame, dhcp) {
     layer = poPorts(net, startKey).filter((p) => p.id === lane(swId, Number(portIdFromPortKey(startKey).slice(2)))).map((p) => portKey(swId, p.id)).map((from) => ({ from, to: net.cables.get(from), tag: startTag }));
   }
   // WLC・AP 自身が送るときは、自分の先にいる Wi-Fi の端末にも流す
+  if (isPhone(simDev(net, startKey))) layer.push(...[phonePass(net, simDev(net, startKey), portIdFromPortKey(startKey), startTag)].filter(Boolean).map((x) => ({ from: x.from, to: x.to, tag: null })));
   if (isAirDevice(simDev(net, startKey))) layer.push(...airFlood(net, { to: startKey, tag: startTag }).next);
 
   while (layer.length) {
@@ -129,6 +130,12 @@ function simFlood(net, startKey, startTag, frame, dhcp) {
         const at = { ...tx, state: r.state, airNote: r.airNote, deliver: r.deliver };
         cur.push(at);
         next.push(...r.next.map((x) => ({ ...x, prev: at })));
+        return;
+      }
+      if (isPhone(dev)) { // 電話の中の小さなスイッチ(js/voice.js)
+        const r = phoneFlood(net, dev, port, tx);
+        cur.push(r.at);
+        if (r.next) next.push({ from: r.next.from, to: r.next.to, tag: null, prev: r.at });
         return;
       }
       if (dev.type !== 'switch' || port.routed) {
@@ -180,7 +187,7 @@ function simTxOf(net, path) {
       const arrived = (getPort(net, path[i + 1]).port || {}).routed ? receiverKey(net, path[i + 1]) : null;
       list.push({ from: path[i], to: path[i + 1], l3: arrived });
     } else if (list.length && !list[list.length - 1].l3 && (isSviKey(net, path[i + 1]) || isPoKey(net, path[i + 1])
-      || (i + 2 === path.length && isAirDevice(simDev(net, path[i + 1]))))) list[list.length - 1].l3 = path[i + 1]; // WLC 自身宛てが、トンネルで着いたときも同じ
+      || (i + 2 === path.length && (isPhone(simDev(net, path[i + 1])) || isAirDevice(simDev(net, path[i + 1])))))) list[list.length - 1].l3 = path[i + 1]; // WLC 自身宛てが、トンネルで着いたときも同じ
   }
   return list;
 }
@@ -234,6 +241,7 @@ function simBuilder(net, opts) {
   // CAPWAP で包まれている区間は、外側のヘッダーを frame / ip に、端末のパケットを inner に入れる
   const wrap = (e) => {
     const { tx, ...ev } = e;
+    if (tx && tx.passNote) Object.assign(ev, { note: `${ev.note}。${tx.passNote}`, discard: false });
     if (!tx || !tx.outer) return ev;
     const o = tx.outer;
     return {
@@ -464,7 +472,7 @@ function simBuilder(net, opts) {
     while (i < list.length) {
       const dev = simDev(net, list[i].from);
       let j = i;
-      while (j < list.length - 1 && (isAirDevice(simDev(net, list[j].to)) || (simDev(net, list[j].to).type === 'switch' && !list[j].l3))) j += 1;
+      while (j < list.length - 1 && (isAirDevice(simDev(net, list[j].to)) || isPhone(simDev(net, list[j].to)) || (simDev(net, list[j].to).type === 'switch' && !list[j].l3))) j += 1;
       const seg = list.slice(i, j + 1).map((x) => ({ ...x }));
       // 届くのは線のつながったポート。スイッチの SVI が受け取るときだけ、中の仮想ポート
       const endKey = seg[seg.length - 1].l3 || seg[seg.length - 1].to;
@@ -520,6 +528,7 @@ function simBuilder(net, opts) {
         const isLast = j === list.length - 1 && k === run.length - 1;
         let note;
         if (tx.airNote) note = tx.airNote;
+        else if (k < run.length - 1 && isPhone(simDev(net, tx.to))) note = `電話あてではないので、電話の中の小さなスイッチが、そのまま ${simPortName(net, run[k + 1].from)} ポートへ渡す`;
         else if (k < run.length - 1) note = (ph.v6 ? '' : ipsgNote(net, tx.to, tx.vlan, pkt.src, srcMac)) + switchNote(tx, run[k + 1], dstMac, opts.arp ? null : srcMac, srcMac, pkt);
         else if (isLast && !ph.fail) note = ph.okNote || '';
         else note = `${label(endDev)} に届いた`;
@@ -750,7 +759,8 @@ function simDhcp(net, b, o) {
   const ok = Boolean(info.ok && recvIf);
   const recvDev = recvIf ? net.deviceMap.get(recvIf.deviceId) : null;
   const ip = ok ? host.ports[0].ip : '';
-  const downPath = ok ? l2Search(net, startKey, null, ifaceTarget(recvIf)) : null;
+  const myTag = hostTag(host); // IP 電話なら音声 VLAN
+  const downPath = ok ? l2Search(net, startKey, myTag, ifaceTarget(recvIf)) : null;
 
   // スヌーピングのスイッチの、この VLAN で動いている信頼ポート
   const heldText = (sw, vlan) => {
@@ -767,7 +777,7 @@ function simDhcp(net, b, o) {
   };
 
   const broadcast = (msg, line, more, hitNote) => {
-    simFlood(net, startKey, null, { srcIp: '0.0.0.0', dstIp: '255.255.255.255' }, true).forEach((layer) => {
+    simFlood(net, startKey, myTag, { srcIp: '0.0.0.0', dstIp: '255.255.255.255' }, true).forEach((layer) => {
       b.nextStep();
       layer.forEach((tx) => {
         const to = simDev(net, tx.to);
@@ -812,7 +822,7 @@ function simDhcp(net, b, o) {
   };
   const down = (msg, line, more, okNote) => {
     const seg = b.txOf(downPath);
-    b.tagSegment(seg, null, startKey);
+    b.tagSegment(seg, myTag, startKey);
     const srcMac = simMac(recvDev, recvIf.portId);
     b.goBack(seg, { srcMac, dstMac: host.mac, srcIp: recvIf.ip, dstIp: ip }).forEach((tx, i, all) => {
       b.nextStep();
@@ -847,9 +857,9 @@ function simDhcp(net, b, o) {
   down('DHCP Offer', `Offer: ${ip} はどう?`, offer, 'このアドレスを使うことに決める');
   broadcast('DHCP Request', `${ip} を使います(全員へ)`, [['ほしいアドレス', ip], ['選んだサーバー', info.serverIp || '']], relay
     ? `Request も ${relay.serverIp} へ中継する`
-    : `${ip} をこの PC に貸したと記録して、Ack を返す`);
+    : `${ip} をこの機器に貸したと記録して、Ack を返す`);
   if (relay) {
-    viaRelay('DHCP Request', `Request を ${relay.serverIp} へ中継`, [['ほしいアドレス', ip]], true, `${ip} をこの PC に貸したと記録して、Ack を返す(show ip dhcp binding に載る)`);
+    viaRelay('DHCP Request', `Request を ${relay.serverIp} へ中継`, [['ほしいアドレス', ip]], true, `${ip} をこの機器に貸したと記録して、Ack を返す(show ip dhcp binding に載る)`);
     viaRelay('DHCP Ack', `Ack: ${ip}`, offer, false, 'リレーのルーターが受け取り、PC のいる側へ渡す');
   }
   down('DHCP Ack', `Ack: ${ip} を貸します`, offer, `IP アドレス ${ip} が決まった(Discover → Offer → Request → Ack)`);
@@ -865,7 +875,7 @@ function simDhcp(net, b, o) {
 function simulatePackets(devices, connections, jobs, opts) {
   const net = makeNet(devices, connections);
   const b = simBuilder(net, { arp: true, ...opts });
-  const run = { icmp: simIcmp, tcp: simTcp, dns: simDns, dhcp: simDhcp, icmp6: simIcmp6, slaac: simSlaac, dot1x: simDot1x, ntp: simNtp, syslog: simSyslog, snmp: simSnmp, flow: simFlow, copy: simCopy, disc: simDisc };
+  const run = { icmp: simIcmp, tcp: simTcp, dns: simDns, dhcp: simDhcp, icmp6: simIcmp6, slaac: simSlaac, dot1x: simDot1x, ntp: simNtp, syslog: simSyslog, snmp: simSnmp, flow: simFlow, copy: simCopy, disc: simDisc, call: simCall };
   let last = { success: false, message: '' };
   let failed = null;
   for (const job of jobs) {

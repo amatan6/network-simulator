@@ -7,6 +7,7 @@
 const DEVICE_COLORS = {
   pc: '#2563eb',
   server: '#7c3aed',
+  phone: '#be185d',
   switch: '#059669',
   l3switch: '#0f766e',
   router: '#ea580c',
@@ -35,6 +36,12 @@ const DEVICE_ICON_BODY = {
       <circle cx="18" cy="${y + 4}" r="1.6" fill="#22c55e"/>
       <path d="M22 ${y + 4} h9" stroke="${c}" stroke-width="1.6" stroke-linecap="round" opacity=".6"/>`).join('')}
     <rect x="9" y="42" width="30" height="2" rx="1" fill="${c}" opacity=".6"/>`,
+  // IP 電話: 受話器と、画面・ボタンの付いた本体
+  phone: (c) => `
+    <path d="M10 17 H38 L42 41 H6 Z" fill="${c}"/>
+    <path d="M5 13 C5 6 43 6 43 13 V17 H33 V13 H15 V17 H5 Z" fill="${c}" opacity=".75"/>
+    <rect x="15" y="20" width="18" height="7" rx="1" fill="#fce7f3"/>
+    ${[30, 34, 38].map((y) => [17, 23, 29].map((x) => `<rect x="${x}" y="${y}" width="3" height="2.2" rx=".6" fill="#fce7f3"/>`).join('')).join('')}`,
   // スイッチ: 平たい箱。上の面に、左右に流れる矢印
   switch: (c) => `
     <path d="M4 18 L12 11 H44 L36 18 Z" fill="${c}" opacity=".7"/>

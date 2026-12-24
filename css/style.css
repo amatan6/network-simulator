@@ -250,6 +250,7 @@ body[data-mode="delete"] .cable-line:hover {
 
 .device-pc { border-color: var(--color-pc); }
 .device-server { border-color: var(--color-server); }
+.device-phone { border-color: #be185d; }
 .device-switch { border-color: var(--color-switch); }
 .device-router { border-color: var(--color-router); }
 
@@ -1136,7 +1137,7 @@ body[data-mode="delete"] .port-dot:hover {
 .vlan-badge { display: inline-flex; align-items: center; gap: 2px; }
 .vlan-badge .ui-svg { stroke-width: 2.6; }
 /* AP は上の真ん中にポートがあるので、札は右の外側に出す */
-.device-ap .vlan-badge { right: auto; left: calc(50% + 12px); }
+.device-ap .vlan-badge, .device-phone .vlan-badge { right: auto; left: calc(50% + 12px); }
 
 /* ケーブルの両端のポート名・トランクの印 */
 #cable-layer text { pointer-events: none; user-select: none; }

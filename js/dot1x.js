@@ -221,6 +221,7 @@ function dot1xPorts(devices, connections, swId) {
 function dot1xHost(devices, connections, hostId) {
   const host = findDevice(devices, hostId);
   if (!host || host.conn === 'wifi') return null;
+  if (connections.some((c) => [c.fromDevice, c.toDevice].includes(hostId) && [c.fromDevice, c.toDevice].some((id) => isPhone(findDevice(devices, id))))) return null; // IP 電話の先は、対象にしない
   const at = attachedSwitchPort(devices, connections, hostId, host.ports[0].id);
   if (!at) return null;
   return { sw: at.switchDevice, port: at.port, active: dot1xActive(at.switchDevice, at.port), st: dot1xState(at.port) };

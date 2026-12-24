@@ -13,6 +13,11 @@ const DEVICE_TYPES = {
     label: 'サーバー', icon: '🗄️', width: 72, height: 64,
     portNames: ['NIC'],
   },
+  // IP 電話: SW ポート(スイッチ側)と、パソコンをつなぐ PC ポート(js/voice.js)
+  phone: {
+    label: 'IP 電話', namePrefix: 'IP電話', icon: '☎', width: 72, height: 64,
+    portNames: ['SW', 'PC'],
+  },
   switch: {
     label: 'スイッチ', icon: '🔀', width: 160, height: 64,
     portNames: ['Fa0/1', 'Fa0/2', 'Fa0/3', 'Fa0/4', 'Fa0/5', 'Fa0/6', 'Fa0/7', 'Fa0/8'],
@@ -84,6 +89,7 @@ function getPortOffset(type, index, def) {
     return { x: def.width / 2, y: def.height };
   }
   if (type === 'ap') return { x: def.width / 2, y: 0 };
+  if (type === 'phone') return { x: def.width / 2, y: index ? def.height : 0 };
   if (type === 'switch') {
     return { x: ((index + 1) * def.width) / (def.portNames.length + 1), y: def.height };
   }
@@ -241,6 +247,7 @@ function addDevice(type, x, y) {
   log(`${device.name} をキャンバスに配置しました`);
   if (type === 'l3switch') log(`${device.name}: VLAN どうしをつなぐには、ip routing を入れて、interface vlan にゲートウェイの IP を付けます`);
   if (type === 'wlc') log(`${device.name}: 管理用の IP を付けて、WLAN(SSID)を作ります。スイッチにつなぐポートは trunk にします`);
+  if (type === 'phone') log(`${device.name}: 上の●(SW)をスイッチへ、下の●(PC)をパソコンへつなぎます。スイッチのポートに switchport voice vlan を入れると、音声だけ別の VLAN になります`);
   if (type === 'ap') log(`${device.name}: スイッチにつなぐと、WLC を探して登録します。SSID は WLC で作ります`);
   if (type === 'ws3') log(`${device.name}: アンテナ(上の●)を衛星へ、LAN(下の●)をPC/スイッチへつなぎます。Wi-FiはPC側で接続先SSIDを選びます`);
   render();
@@ -407,7 +414,7 @@ function pingTargetIp(src, dst) {
     const v = window.NetLogic.l3Interfaces(dst)[0] || (dst.svis || []).find((x) => !x.shutdown && window.NetLogic.isValidIp(x.ip));
     return v ? v.ip : '';
   }
-  if (window.NetLogic.isAirDevice(dst)) return dst.ports[0].ip;
+  if (window.NetLogic.isAirDevice(dst) || isPhoneDevice(dst)) return dst.ports[0].ip;
   return '';
 }
 
@@ -429,7 +436,7 @@ function onDeviceClickForPing(deviceId) {
       return;
     }
     if (!ip) {
-      log(`${device.name}: 宛先に選べるのはPC・サーバー・ルーター・AP・WLC・WS3・インターネット・管理IPのあるスイッチです(IPアドレスが必要)`);
+      log(`${device.name}: 宛先に選べるのはPC・サーバー・IP 電話・ルーター・AP・WLC・WS3・インターネット・管理IPのあるスイッチです(IPアドレスが必要)`);
       return;
     }
     pendingPingDevice = null;
@@ -630,6 +637,7 @@ function refreshDhcp() {
   notifyNtp(); // js/timelog-ui.js
   notifyQos(); // js/qos-ui.js
   notifyFloating(); // js/route-ui.js
+  notifyPhones(); // js/voice-ui.js
 }
 
 // 機器アイコンの下に出す1行
@@ -658,6 +666,7 @@ function accessBadge(port) {
 
 function deviceBadge(device) {
   if (window.NetLogic.isAirDevice(device)) return airBadge(device);
+  if (isPhoneDevice(device)) return phoneBadge(device);
   if (isHostDevice(device)) {
     if (device.conn === 'wifi') {
       const a = airNow.assoc.get(device.id);
@@ -741,7 +750,7 @@ function renderDevices() {
         } else {
           const vlan = window.NetLogic.accessVlanOf(port);
           if (vlan !== 1) dot.style.outline = `3px solid ${vlanColor(vlan)}`;
-          vlanInfo = ` [access VLAN ${vlan}]`;
+          vlanInfo = ` [access VLAN ${vlan}${port.voiceVlan ? `・音声 VLAN ${port.voiceVlan}` : ''}]`;
         }
       }
       if (device.type === 'router') {
@@ -1114,6 +1123,8 @@ function renderConfigPanel() {
 
   if (device.type === 'pc' || device.type === 'server') {
     html += renderHostConfig(device);
+  } else if (isPhoneDevice(device)) {
+    html += renderPhoneConfig(device); // js/voice-ui.js
   } else if (device.type === 'ap') {
     html += renderApConfig(device);
   } else if (device.type === 'wlc') {
@@ -1176,6 +1187,7 @@ function renderConfigPanel() {
     html += renderTimelog(device); // js/timelog-ui.js
     html += renderSnmp(device); // js/snmp-ui.js
     html += renderQos(device); // js/qos-ui.js
+    html += renderVoice(device); // js/voice-ui.js
     html += renderDisc(device); // js/lldp-ui.js
     html += renderBackup(device); // js/backup-ui.js
     html += renderLogin(device); // js/login-ui.js
@@ -1246,6 +1258,7 @@ function pathCheck(device, path, label) {
 
 const PATH_CHECKS = {
   ssid: (v) => (!v ? 'SSIDを入力してください' : v.length > 32 ? 'SSIDは32文字以内で入力してください' : ''),
+  ext: (v) => (v && !/^\d{1,8}$/.test(v) ? '内線番号は数字だけで入力してください(例: 101)' : ''),
   wpa2pass: (v) => (v.length < 8 || v.length > 63 ? 'WPA2のパスワードは8〜63文字で入力してください' : ''),
   rtt: (v) => (v < 1 || v > 5000 ? 'RTTは 1〜5000 ms で入力してください' : ''),
   v6: (v) => (v !== '' && !window.NetLogic.canon6(v) ? 'IPv6 アドレスの形式が正しくありません(例: 2001:db8:1::10。/64 は下の欄に書きます)' : ''),
@@ -1296,6 +1309,31 @@ function bindPathInputs(device) {
   });
 }
 
+// IPv4 の設定(PC・サーバー・IP 電話で共通)
+function renderHostIp(device) {
+  const port = device.ports[0];
+  let html = '<h4>IPアドレス (IPv4)</h4>';
+  html += `<label>取得方法${pathSelect(device, 'ipMode', [['static', '手動で設定(固定)'], ['dhcp', '自動で取得(DHCP)']], { rerender: true })}</label>`;
+  if (device.ipMode === 'dhcp') {
+    const info = device.dhcpInfo || {};
+    html += info.ok
+      ? `<p class="port-status"><span class="lamp up"></span>${escapeHtml(info.server)} からDHCPで取得${info.relay ? `(${escapeHtml(info.relay)} がリレー)` : ''}</p>${info.noGateway ? '<p class="port-status warn">⚠ DHCP サーバーがデフォルトゲートウェイを配っていません(プールに default-router が無い)。ほかのネットワークへは行けません</p>' : ''}${(info.others || []).length ? `<p class="port-status warn">⚠ ほかの DHCP サーバー(${escapeHtml(info.others.join(', '))})からも Offer が来ています。先に届いたほうを使っています</p>` : ''}`
+      : `<p class="port-status warn">⚠ DHCPで取得できません: ${escapeHtml(info.message || '')}</p>`;
+    html += `<table class="cfg-table kv-table">
+      <tr><th>IPアドレス</th><td>${escapeHtml(port.ip)}</td></tr>
+      <tr><th>サブネットマスク</th><td>${escapeHtml(port.mask)}</td></tr>
+      <tr><th>デフォルトゲートウェイ</th><td>${escapeHtml(device.gateway || '-')}</td></tr>
+      <tr><th>DNSサーバー</th><td>${escapeHtml(window.NetLogic.hostDnsServer(device) || '-')}</td></tr>
+    </table>`;
+  } else {
+    html += `<label>IPアドレス${pathInput(device, 'ports.0.ip', '192.168.1.10', { ip: true })}</label>`;
+    html += `<label>サブネットマスク${pathInput(device, 'ports.0.mask', '255.255.255.0', { ip: true })}</label>`;
+    html += `<label>デフォルトゲートウェイ${pathInput(device, 'gateway', '192.168.1.1', { ip: true })}</label>`;
+    html += `<label>DNSサーバー${pathInput(device, 'dns', '例: 192.168.0.1 (WS3) や 8.8.8.8', { ip: true })}</label>`;
+  }
+  return html;
+}
+
 // ---- PC/サーバーの設定 ----
 
 function renderHostConfig(device) {
@@ -1317,25 +1355,7 @@ function renderHostConfig(device) {
     html += `<p class="port-status">ポート状態: ${portStateIcon(device, port)} ${isPortConnected(device.id, port.id) ? '接続済み' : '未接続'}</p>`;
   }
 
-  html += '<h4>IPアドレス (IPv4)</h4>';
-  html += `<label>取得方法${pathSelect(device, 'ipMode', [['static', '手動で設定(固定)'], ['dhcp', '自動で取得(DHCP)']], { rerender: true })}</label>`;
-  if (device.ipMode === 'dhcp') {
-    const info = device.dhcpInfo || {};
-    html += info.ok
-      ? `<p class="port-status"><span class="lamp up"></span>${escapeHtml(info.server)} からDHCPで取得${info.relay ? `(${escapeHtml(info.relay)} がリレー)` : ''}</p>${info.noGateway ? '<p class="port-status warn">⚠ DHCP サーバーがデフォルトゲートウェイを配っていません(プールに default-router が無い)。ほかのネットワークへは行けません</p>' : ''}${(info.others || []).length ? `<p class="port-status warn">⚠ ほかの DHCP サーバー(${escapeHtml(info.others.join(', '))})からも Offer が来ています。先に届いたほうを使っています</p>` : ''}`
-      : `<p class="port-status warn">⚠ DHCPで取得できません: ${escapeHtml(info.message || '')}</p>`;
-    html += `<table class="cfg-table kv-table">
-      <tr><th>IPアドレス</th><td>${escapeHtml(port.ip)}</td></tr>
-      <tr><th>サブネットマスク</th><td>${escapeHtml(port.mask)}</td></tr>
-      <tr><th>デフォルトゲートウェイ</th><td>${escapeHtml(device.gateway || '-')}</td></tr>
-      <tr><th>DNSサーバー</th><td>${escapeHtml(window.NetLogic.hostDnsServer(device) || '-')}</td></tr>
-    </table>`;
-  } else {
-    html += `<label>IPアドレス${pathInput(device, 'ports.0.ip', '192.168.1.10', { ip: true })}</label>`;
-    html += `<label>サブネットマスク${pathInput(device, 'ports.0.mask', '255.255.255.0', { ip: true })}</label>`;
-    html += `<label>デフォルトゲートウェイ${pathInput(device, 'gateway', '192.168.1.1', { ip: true })}</label>`;
-    html += `<label>DNSサーバー${pathInput(device, 'dns', '例: 192.168.0.1 (WS3) や 8.8.8.8', { ip: true })}</label>`;
-  }
+  html += renderHostIp(device);
   html += renderV6Host(device);
   html += `<p class="cfg-note">MACアドレス: ${escapeHtml(device.mac)}</p>`;
   html += `<label>待ち受けポート(TCP)${pathInput(device, 'openPorts', '例: 80,443 (空欄=なし)')}</label>`;
@@ -1953,6 +1973,7 @@ function bindVlanEvents(device) {
   bindQos(device, () => { redraw(); renderCables(); }); // js/qos-ui.js
   bindBackup(device, redraw); // js/backup-ui.js
   bindDisc(device, redraw); // js/lldp-ui.js
+  bindVoice(device, redraw); // js/voice-ui.js
   bindLogin(device, redraw); // js/login-ui.js
 
   const refresh = () => {
@@ -2121,6 +2142,8 @@ function bindConfigEvents(device) {
     bindFileServer(device); // js/backup-ui.js
     bindDiscSend(device); // js/lldp-ui.js
     bindConsole(device);
+  } else if (isPhoneDevice(device)) {
+    bindPhone(device); // js/voice-ui.js
   } else if (window.NetLogic.isAirDevice(device)) {
     bindAirEvents(device);
   } else if (device.type === 'ws3') {

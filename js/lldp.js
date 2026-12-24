@@ -8,7 +8,7 @@
  *                      device.maker = 'other' のときは他社製(CDP を話さない)
  *                      port.cdpOff(no cdp enable)、port.lldpNoTx / port.lldpNoRx(no lldp transmit / receive)
  *   PC・サーバー       device.lldp(LLDP のソフトを動かす)
- *   AP・WLC            いつも CDP と LLDP の両方を話す
+ *   AP・WLC・IP 電話   いつも CDP と LLDP の両方を話す
  */
 
 const DISC_DEFAULT = { cdp: true, lldp: false, cdpTimer: 60, cdpHold: 180, lldpTimer: 30, lldpHold: 120 };
@@ -29,7 +29,8 @@ function normalizeDisc(device) {
  */
 function discOn(device, port, proto) {
   const no = (why) => ({ tx: false, rx: false, why });
-  if (isAirDevice(device)) return { tx: true, rx: true, why: '' };
+  if (isAirDevice(device) || (isPhone(device) && port === device.ports[0])) return { tx: true, rx: true, why: '' };
+  if (isPhone(device)) return no(`${device.name} の PC ポートでは ${proto.toUpperCase()} を使わない`);
   if (isHost(device)) return proto === 'lldp' && device.lldp ? { tx: true, rx: true, why: '' } : no(proto === 'lldp' ? `${device.name} で LLDP のソフトが動いていない` : `${device.name} は CDP を話さない`);
   if (!device.disc) return no(`${device.name} は ${proto.toUpperCase()} を話さない`);
   if (proto === 'cdp') {
@@ -121,7 +122,7 @@ function simDisc(net, b, o) {
       note: rx.rx ? `「${l.port.name} の先は ${dev.name} の ${l.my.name}」と覚える(${hold} 秒たっても次が来なければ忘れる)。ほかのポートには流さない` : `${rx.why}。読まずに捨てる`,
       frame: { ...b.mkFrame(isHost(dev) ? dev.mac : ifaceMac(dev.id, l.my.id), DISC_MAC[o.proto], null, from), srcName: isHost(dev) ? dev.name : `${dev.name} ${l.my.name}`, dstName: o.proto === 'cdp' ? 'CDP 専用(Cisco の機器どうし)' : 'LLDP 専用(隣の機器まで。スイッチは中継しない)' },
       ip: null,
-      l4: [['機器の名前', dev.name], ['ポート', l.my.name], ['できること', discCaps(dev).join('、')], ['管理用の IP', ip || '(なし)'], ['覚えておく時間', `${hold} 秒`]],
+      l4: [['機器の名前', dev.name], ['ポート', l.my.name], ['できること', discCaps(dev).join('、')], ...(dev.type === 'switch' && voiceVlanOf(l.my) ? [['音声 VLAN', `${l.my.voiceVlan}(IP 電話はこの VLAN を使う)`]] : []), ['管理用の IP', ip || '(なし)'], ['覚えておく時間', `${hold} 秒`]],
       ...(rx.rx ? {} : { discard: true }),
     });
   });
@@ -134,6 +135,7 @@ function discCaps(dev) {
   if (dev.type === 'switch') return isL3Switch(dev) ? ['スイッチ', 'ルーター'] : ['スイッチ'];
   if (dev.type === 'ap') return ['アクセスポイント'];
   if (dev.type === 'wlc') return ['無線 LAN の親機'];
+  if (isPhone(dev)) return ['電話', '端末'];
   return ['端末'];
 }
 

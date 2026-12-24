@@ -5,7 +5,7 @@
  *   PC・サーバー  device.traffic = [{ kind: voice | video | web | file, ip, kbps, mark(端末が DSCP を付けるか) }]  流し続ける通信
  *   ルーター      device.qos = { classes: [{ name, any, matches: [{ kind: acl | dscp | proto | any, val }] }], policies: [{ name, classes: [{ name, ... }] }] }
  *                 port.qosIn / port.qosOut = ポリシーの名前(service-policy)
- *   スイッチ      device.mlsQos(mls qos)、port.qosTrust(DSCP を信じる)、port.prioOut(priority-queue out)
+ *   スイッチ      device.mlsQos(mls qos)、port.qosTrust(DSCP を信じる)、port.qosTrustPhone(電話がいるときだけ。js/voice.js)、port.prioOut(priority-queue out)
  *   共通          port.speed = 10 | 100 | 1000(speed。無ければ自動)
  *
  * 時間は進まないので、「流し続けたら、どの線がどれだけ混んで、だれの分が捨てられるか」を割合で計算する。
@@ -220,6 +220,7 @@ function qosFlow(net, devices, connections, host, row, index) {
       const key = txs[i - 1].to;
       const { port } = getPort(net, key);
       const st = { out: false, key, devId: dev.id, dscp, after: dscp };
+      if (dev.type === 'switch' && dev.mlsQos && port && port.qosTrust && port.qosTrustPhone && dscp && !phoneSeen(net, dev, port)) Object.assign(st, { after: 0, why: 'mls qos trust device cisco-phone が入っていて、このポートに IP 電話が見えない(CDP)ので、印を信じずに 0 に書き換える' });
       if (dev.type === 'switch' && dev.mlsQos && port && !port.qosTrust && dscp) Object.assign(st, { after: 0, why: 'mls qos が入っていて、このポートの印を信じていない(mls qos trust dscp が無い)ので、0 に書き換える' });
       const policy = dev.type === 'router' && port ? qosPolicy(dev, port.qosIn) : null;
       if (policy) {

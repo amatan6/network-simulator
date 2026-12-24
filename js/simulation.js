@@ -58,6 +58,7 @@ function simJobTitle(job) {
     ntp: () => `${from.name} が ${to} に時刻を聞く(NTP)`,
     syslog: () => `${from.name} が ${to} にログを送る(Syslog)`,
     flow: () => `${from.name} → ${to} の通信(QoS)`,
+    call: () => `${from.name} → ${to} の通話(音声)`,
     disc: () => `${from.name} が隣の機器に自己紹介する(${job.proto.toUpperCase()})`,
     copy: () => `${from.name} ${job.op === 'put' ? '→' : '←'} ${to} 設定ファイルの${job.op === 'put' ? '保存' : '読み出し'}(${job.proto.toUpperCase()})`,
     snmp: () => (job.op === 'trap' ? `${from.name} が ${to} に知らせる(SNMP トラップ)` : `${from.name} が ${to} の状態を聞く(SNMP)`),

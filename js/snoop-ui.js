@@ -19,7 +19,7 @@ function snoopTidy(p) {
 const dhcpSeen = new WeakMap(); // PC → 前にアドレスをもらった相手
 
 function notifyDhcp() {
-  state.devices.filter((d) => isHostDevice(d)).forEach((d) => {
+  state.devices.filter((d) => isHostDevice(d) || isPhoneDevice(d)).forEach((d) => {
     const info = d.ipMode === 'dhcp' && !d.dhcpReleased && d.dhcpInfo;
     const now = info ? (info.ok ? info.server : '') : null;
     const before = dhcpSeen.get(d);

@@ -247,7 +247,7 @@ function iosQosIfKeys(k, device, mode) {
       const at = no ? k.no.k : k;
       at.mls = {
         h: 'スイッチの QoS',
-        k: { qos: { h: 'QoS', k: { trust: { h: no ? '印を信じない(既定)' : '来た印を信じる', ...(no ? { run: (c) => ifTrust(c, false) } : {}), k: { dscp: { h: 'DSCP(IP ヘッダーの印)', run: (c) => ifTrust(c, !no) }, cos: { h: 'CoS(VLAN タグの印。この画面は未対応)', run: (c) => iosOut(c.device, '※ CoS は、このシミュレーターでは未対応です。mls qos trust dscp を使ってください') } } } } } },
+        k: { qos: { h: 'QoS', k: { trust: { h: no ? '印を信じない(既定)' : '来た印を信じる', ...(no ? { run: (c) => ifTrust(c, false) } : {}), k: { dscp: { h: 'DSCP(IP ヘッダーの印)', run: (c) => ifTrust(c, !no) }, device: { h: 'この機器がいるときだけ信じる', k: { 'cisco-phone': { h: 'IP 電話(CDP で見つける)', run: (c) => ifTrustPhone(c, !no) } } }, cos: { h: 'CoS(VLAN タグの印。この画面は未対応)', run: (c) => iosOut(c.device, '※ CoS は、このシミュレーターでは未対応です。mls qos trust dscp を使ってください') } } } } } },
       };
       at['priority-queue'] = { h: '優先の行列', k: { out: { h: no ? '優先の行列をやめる' : '音声など(DSCP 40〜47)を、いつも先に出す', run: (c) => ifPrioOut(c, !no) } } };
     });
@@ -617,6 +617,7 @@ function iosQosGlobalLines(device) {
 
 function iosQosPortLines(p) {
   const L = [];
+  if (p.qosTrustPhone) L.push(' mls qos trust device cisco-phone');
   if (p.qosTrust) L.push(' mls qos trust dscp');
   if (p.prioOut) L.push(' priority-queue out');
   if (p.qosIn) L.push(` service-policy input ${p.qosIn}`);
@@ -631,13 +632,18 @@ async function showMlsQos(c) {
   return iosOut(c.device, c.device.mlsQos ? 'QoS is enabled' : 'QoS is disabled', ...(c.device.mlsQos ? ['QoS ip packet dscp rewrite is enabled'] : ['(印はどのポートでもそのまま通る)']));
 }
 
+// そのポートに IP 電話が見えているか(mls qos trust device cisco-phone の条件)
+function qosPhoneSeen(device, p) {
+  return window.NetLogic.discNeighbors(state.devices, state.connections, device.id, 'cdp').some((n) => n.my === p && isPhoneDevice(n.dev));
+}
+
 async function showMlsQosIf(c) {
   const r = c.rest.length ? parseIfToken(c.device, c.rest.join('')) : null;
   if (c.rest.length && !r) return iosBad(c, 0);
   const ports = r ? [r.port] : c.device.ports;
   await iosOut(c.device, ...ports.flatMap((p) => [
-    fullIfName(p.name), `trust state: ${c.device.mlsQos && p.qosTrust ? 'trust dscp' : 'not trusted'}`, `trust mode: ${p.qosTrust ? 'trust dscp' : 'not trusted'}`,
-    'trust enabled flag: ena', 'COS override: dis', 'default COS: 0', 'DSCP Mutation Map: Default DSCP Mutation Map', 'Trust device: none', 'qos mode: port-based', `Egress Priority Queue : ${p.prioOut ? 'enabled' : 'disabled'}`, '',
+    fullIfName(p.name), `trust state: ${c.device.mlsQos && p.qosTrust && (!p.qosTrustPhone || qosPhoneSeen(c.device, p)) ? 'trust dscp' : 'not trusted'}`, `trust mode: ${p.qosTrust ? 'trust dscp' : 'not trusted'}`,
+    `trust enabled flag: ${p.qosTrustPhone && !qosPhoneSeen(c.device, p) ? 'dis' : 'ena'}`, 'COS override: dis', 'default COS: 0', 'DSCP Mutation Map: Default DSCP Mutation Map', `Trust device: ${p.qosTrustPhone ? 'cisco-phone' : 'none'}`, 'qos mode: port-based', `Egress Priority Queue : ${p.prioOut ? 'enabled' : 'disabled'}`, '',
   ]));
   if (!c.device.mlsQos) log(`💡 ${c.device.name}: mls qos が入っていないので、印はどのポートでもそのまま通ります`);
   else if (r && !r.port.qosTrust) log(`💡 ${c.device.name} ${r.port.name}: not trusted なので、ここから入る通信の DSCP は 0 に消されます`);

@@ -1129,6 +1129,85 @@ const EXERCISES = [
     ],
   },
   {
+    id: 'voice-vlan',
+    kind: '設定',
+    level: 2,
+    title: '1つのポートに IP 電話と PC をつなぐ(音声 VLAN)',
+    goal: [
+      '机の LAN の口は1つだけ。SW1 の <code>Fa0/1</code> に IP 電話 TEL1 をつなぎ、その電話の PC ポートに PC1 をつないである(<code>Fa0/2</code> の TEL2・PC2 も同じ)。今は電話も PC も VLAN 10 に入っている',
+      'SW1 に VLAN <code>20</code>(名前 <code>VOICE</code>)を作り、<b>電話だけ</b> VLAN 20 に入れる。PC は VLAN 10 のまま',
+      '音声を優先できるように、SW1 で QoS を使い、<code>Fa0/1</code> と <code>Fa0/2</code> は「<b>IP 電話がいるときだけ</b>、来た印(DSCP)を信じる」にする',
+      'R1(ルーター)と、SW1 と R1 の間のトランクは設定済み。VLAN 20 の DHCP も R1 が配る',
+    ],
+    build(b) {
+      const { sw } = b.voiceTopo();
+      b.phoneSeat(sw, 'Fa0/1', 1, 560);
+      b.phoneSeat(sw, 'Fa0/2', 2, 800);
+    },
+    checks: [
+      { label: 'SW1 に VLAN 20(名前 VOICE)がある', test: (x) => x.vlanName('SW1', 20) === 'VOICE' },
+      { label: 'TEL1・TEL2 が音声 VLAN 20 に入り、192.168.20.x をもらっている', test: (x) => ['TEL1', 'TEL2'].every((n) => x.phone(n).vlan === 20 && x.gotNet(n, '192.168.20.')) },
+      { label: 'PC1・PC2 は VLAN 10 のまま、192.168.10.x をもらっている', test: (x) => ['Fa0/1', 'Fa0/2'].every((p) => x.access('SW1', p, 10)) && ['PC1', 'PC2'].every((n) => x.gotNet(n, '192.168.10.')) },
+      { label: 'SW1 で QoS が動き、Fa0/1・Fa0/2 は IP 電話がいるときだけ DSCP を信じる', test: (x) => x.dev('SW1').mlsQos && ['Fa0/1', 'Fa0/2'].every((p) => x.port('SW1', p).qosTrust && x.port('SW1', p).qosTrustPhone) },
+      { label: 'TEL1 → 内線 102(TEL2)に電話がつながる', test: (x) => x.call('TEL1', '102').good },
+    ],
+    hints: [
+      'インターフェースの設定で <code>switchport voice vlan 20</code>。PC 用の <code>switchport access vlan 10</code> は、そのまま残します',
+      '電話は、スイッチから CDP で「音声 VLAN は 20」と教わって、自分の通信に VLAN 20 のタグを付けます。確認は <code>show interfaces fa0/1 switchport</code> の Voice VLAN と、<code>show vlan brief</code>(Fa0/1 が両方の VLAN に出る)',
+      'QoS は、まず設定モードで <code>mls qos</code>。インターフェースで <code>mls qos trust device cisco-phone</code>(条件)と <code>mls qos trust dscp</code>(信じるもの)の2つを入れます',
+    ],
+    answer: [
+      { dev: 'SW1', cli: ['enable', 'show cdp neighbors', 'configure terminal', 'vlan 20', 'name VOICE', 'exit', 'mls qos', 'interface range fa0/1 - 2', 'switchport voice vlan 20', 'mls qos trust device cisco-phone', 'mls qos trust dscp', 'end', 'show interfaces fa0/1 switchport', 'show vlan brief', 'show mls qos interface fa0/1', 'show mac address-table'] },
+    ],
+  },
+  {
+    id: 'trouble-voice',
+    kind: '故障',
+    level: 3,
+    title: '電話がつながらない(PC は使える席もある)',
+    goal: [
+      '本社の SW1 に TEL1(内線 101)と PC1、別の階の SW2 に TEL2(内線 102)と PC2 がつながっている。データは VLAN 10、音声は VLAN 20 の決まり',
+      'TEL1 から TEL2 に電話がつながらない。PC1 は使えるが、PC2 も使えない',
+      '電話2台が VLAN 20 の <code>192.168.20.x</code> をもらって、内線 101 から 102 に電話がつながるように直す。原因は <b>3つ</b>',
+      'SW2 <code>Fa0/1</code> の<b>ポートセキュリティは、やめずに使い続ける</b>。R1 の設定は正しい',
+      'ヒントになるコマンド: <code>show interfaces fa0/1 switchport</code>、<code>show cdp interface</code>、<code>show interfaces trunk</code>、<code>show port-security interface fa0/1</code>',
+    ],
+    build(b) {
+      const { sw } = b.voiceTopo(560);
+      const sw2 = b.sw('SW2', 790, 250);
+      [sw, sw2].forEach((s) => b.vlan(s, 20, 'VOICE'));
+      b.vlan(sw2, 10, 'DATA');
+      b.link(sw, 'Fa0/7', sw2, 'Fa0/8');
+      b.trunk(sw, 'Fa0/7', '10');
+      b.trunk(sw2, 'Fa0/8');
+      b.phoneSeat(sw, 'Fa0/1', 1, 560);
+      b.phoneSeat(sw2, 'Fa0/1', 2, 790);
+      b.port(sw, 'Fa0/1').voiceVlan = 20;
+      b.port(sw2, 'Fa0/1').voiceVlan = 20;
+      b.port(sw, 'Fa0/1').cdpOff = true;
+      Object.assign(b.port(sw2, 'Fa0/1'), { modeSet: true, psec: { enabled: true, max: 1, violation: 'shutdown', sticky: false, macs: [], count: 0, last: null, blocked: [] } });
+    },
+    checks: [
+      { label: 'TEL1 と TEL2 が、音声 VLAN 20 で 192.168.20.x をもらっている', test: (x) => ['TEL1', 'TEL2'].every((n) => x.phone(n).vlan === 20 && x.gotNet(n, '192.168.20.')) },
+      { label: 'TEL1 → 内線 102 に電話がつながる', test: (x) => x.call('TEL1', '102').good },
+      { label: 'PC1 → PC2 に ping が通る(どちらも VLAN 10)', test: (x) => ['PC1', 'PC2'].every((n) => x.gotNet(n, '192.168.10.')) && x.ping('PC1', 'PC2') },
+      { label: 'SW2 Fa0/1 のポートセキュリティは、動いたまま(数を増やしすぎない。3 以下)', test: (x) => { const s = x.port('SW2', 'Fa0/1').psec; return Boolean(s && s.enabled) && s.max <= 3; } },
+      { fault: true, label: 'SW1 Fa0/1 に no cdp enable が入っていて、TEL1 が音声 VLAN を教えてもらえず、VLAN 10 に入っていた', test: (x) => x.phone('TEL1').vlan === 20 },
+      { fault: true, label: 'SW1 Fa0/7 のトランクが VLAN 10 しか通さず、SW2 側の音声 VLAN 20 が R1 に届いていなかった', test: (x) => x.allowsVlan('SW1', 'Fa0/7', 20) && x.allowsVlan('SW1', 'Fa0/7', 10) },
+      { fault: true, label: 'SW2 Fa0/1 のポートセキュリティが最大 1 台で、電話と PC の2台目の MAC で err-disabled になっていた', test: (x) => x.port('SW2', 'Fa0/1').psec.max >= 2 && x.linked('SW2', 'Fa0/1') },
+    ],
+    hints: [
+      'まず PC2 も使えない理由から。SW2 で <code>show interfaces status</code> を見ると、Fa0/1 が <code>err-disabled</code> です。電話と PC で、MAC は2つあります',
+      'err-disabled は、原因を直してから <code>shutdown</code> → <code>no shutdown</code> で戻します',
+      'TEL1 は IP をもらえていますが、<code>192.168.10.x</code>(PC の VLAN)です。電話は音声 VLAN の番号を、何で教わるのでしたか?',
+      'TEL2 は VLAN 20 のタグを付けているのに、DHCP の返事が来ません。R1 までの道のトランクを、両側とも <code>show interfaces trunk</code> で見ます',
+    ],
+    answer: [
+      { dev: 'SW1', cli: ['enable', 'show interfaces fa0/1 switchport', 'show cdp neighbors', 'show interfaces trunk', 'configure terminal', 'interface fa0/1', 'cdp enable', 'interface fa0/7', 'switchport trunk allowed vlan add 20', 'end', 'show cdp neighbors'] },
+      { dev: 'SW2', cli: ['enable', 'show interfaces status', 'show port-security interface fa0/1', 'configure terminal', 'interface fa0/1', 'switchport port-security maximum 2', 'shutdown', 'no shutdown', 'end', 'show port-security interface fa0/1'] },
+    ],
+  },
+  {
     id: 'ipv6-basic',
     kind: '設定',
     level: 2,
@@ -2800,6 +2879,29 @@ function exBuilder(ids) {
       return { r1, sw1, sw2 };
     },
     // PC1・PC2 ─ SW1 ─ R1(.2)・R2(.3)─ R3 ─ SV。OSPF は設定済み(LAN 側は passive)
+    // R1(VLAN 10 と 20 のゲートウェイと DHCP)─ trunk ─ SW1
+    voiceTopo(x = 680) {
+      const r1 = b.router('R1', x, 110);
+      const sw = b.sw('SW1', x, 250);
+      b.vlan(sw, 10, 'DATA');
+      b.link(r1, 'Gi0/0', sw, 'Fa0/8');
+      b.trunk(sw, 'Fa0/8');
+      [[10, 'DATA'], [20, 'VOICE']].forEach(([v, name]) => {
+        b.subif(r1, 'Gi0/0', v, v, `192.168.${v}.1`, '255.255.255.0');
+        b.pool(r1, name, `192.168.${v}.0`, '255.255.255.0', `192.168.${v}.1`);
+        r1.dhcp.excluded.push({ start: `192.168.${v}.1`, end: `192.168.${v}.10` });
+      });
+      return { r1, sw };
+    },
+    // 1つの席: スイッチ ─ IP 電話 TELn(内線 10n)─ PCn。ポートは VLAN 10
+    phoneSeat(sw, pname, n, x) {
+      const t = b.add('phone', x, 380, `TEL${n}`);
+      t.ext = `10${n}`;
+      b.access(sw, pname, 10);
+      b.link(sw, pname, t, 'SW');
+      b.link(t, 'PC', b.dhcpPc(`PC${n}`, x, 500), 'NIC');
+      return t;
+    },
     // R1・R2・R3 が同じスイッチにつながる。PC1 ─ R1、PC3 ─ R3
     ospfLan() {
       const sw = b.sw('SW1', 680, 260);
@@ -3043,6 +3145,10 @@ function exContext(ids) {
       const s = dev(r).staticRoutes.find((e) => e.network === network && e.nextHop === nextHop);
       return s ? N.staticAd(s) : null;
     },
+    // IP 電話: 今いる VLAN / 内線へかけた結果 / もらったアドレスの前半
+    phone: (name) => N.phoneInfo(...all(), dev(name).id),
+    call: (name, ext) => N.phoneCall(...all(), dev(name).id, ext),
+    gotNet: (name, head) => Boolean(dev(name).dhcpInfo && dev(name).dhcpInfo.ok) && dev(name).ports[0].ip.startsWith(head),
     ospfIf: (r, ifName) => N.ospfInfo(...all(), dev(r).id).interfaces.find((i) => i.ifName === ifName) || null,
     rid: (r) => N.ospfInfo(...all(), dev(r).id).routerId,
     nbrs: (r) => N.ospfInfo(...all(), dev(r).id).neighbors.length,

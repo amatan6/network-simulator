@@ -178,6 +178,7 @@ function normalizeDevice(device) {
     if (typeof device.openPorts !== 'string') device.openPorts = device.type === 'server' ? '80,443' : '';
     device.dhcpReleased = Boolean(device.dhcpReleased);
   }
+  normalizeVoice(device); // js/voice.js(IP 電話)
   normalizeAir(device); // js/wlan.js(AP・WLC)
   normalizeDot1x(device); // js/dot1x.js
   normalizeSnoop(device); // js/snoop.js
@@ -234,8 +235,8 @@ function switchIngress(sw, port, tag) {
     vlan = tag == null ? (port.nativeVlan || 1) : tag;
     if (!trunkAllows(port, vlan)) return undefined;
   } else {
-    if (tag != null) return undefined; // アクセスポートはタグ付きフレームを受け付けない
-    vlan = accessVlanOf(port); // 802.1X の結果で変わることがある(js/dot1x.js)
+    if (tag != null && tag !== voiceVlanOf(port)) return undefined; // アクセスポートはタグ付きフレームを受け付けない(音声 VLAN は別。js/voice.js)
+    vlan = tag != null ? tag : accessVlanOf(port); // 802.1X の結果で変わることがある(js/dot1x.js)
   }
   return switchHasVlan(sw, vlan) ? vlan : undefined;
 }
@@ -247,7 +248,8 @@ function switchEgress(port, vlan) {
     if (!trunkAllows(port, vlan)) return undefined;
     return vlan === (port.nativeVlan || 1) ? null : vlan;
   }
-  return accessVlanOf(port) === vlan ? null : undefined;
+  if (accessVlanOf(port) === vlan) return null;
+  return voiceVlanOf(port) === vlan ? vlan : undefined; // IP 電話へは、音声 VLAN のタグを付けて送る
 }
 
 // ---- 基本ヘルパー ----
@@ -270,7 +272,7 @@ function findDevice(devices, deviceId) {
 
 // 自分の IP を1つ持ち、ほかの機器あての通信を中継しない機器。AP・WLC の管理用 IP も同じ扱い
 function isHost(device) {
-  return device.type === 'pc' || device.type === 'server' || isAirDevice(device);
+  return device.type === 'pc' || device.type === 'server' || isPhone(device) || isAirDevice(device);
 }
 
 // ポートキーの配列を、連続重複を除いたデバイスID配列に変換(アニメーション用)
@@ -385,6 +387,7 @@ function makeNet(devices, connections) {
   });
 
   const net = { devices, connections, cables, links, deviceMap, assoc };
+  phoneUpdate(net); // IP 電話が入る VLAN(js/voice.js)
   // WLC の AP につながる端末(js/wlan.js)。同じ SSID の WS3 につながったものは、そのまま
   if (!airBusy && devices.some((d) => d.type === 'wlc')) {
     [...assoc].filter(([, a]) => !a.ok).forEach(([hostId]) => {
@@ -462,6 +465,7 @@ function poPorts(net, key) {
 // L3 の Port-channel のメンバーに着いたフレームは、Port-channel が受け取る。それ以外のポートはそのまま返す
 function receiverKey(net, key) {
   const { dev, port } = getPort(net, key);
+  if (isPhone(dev) && hostTag(dev) === null) return portKey(dev.id, dev.ports[0].id); // 電話の PC ポートに着いたものも、電話自身が受け取れる
   if (!dev || !port || dev.type !== 'switch' || !port.routed || !port.channel) return key;
   const poKey = portKey(dev.id, `po${port.channel.group}`);
   return poPorts(net, poKey).includes(port) ? poKey : key;
@@ -534,6 +538,14 @@ function l2Find(net, startKey, startTag, isTarget) {
     return null;
   };
   if (isAirDevice(net.deviceMap.get(deviceIdFromPortKey(startKey)))) passAir(startKey, startTag, [startKey], null);
+  // IP 電話: 中の小さなスイッチが、もう一方の口へ渡す
+  const passPhone = (dev, portId, tag, path) => {
+    const x = phonePass(net, dev, portId, tag);
+    if (!x || visited.has(`${x.to}|null`)) return;
+    visited.add(`${x.to}|null`);
+    queue.push({ key: x.to, tag: null, path: [...path, x.from, x.to] });
+  };
+  if (isPhone(net.deviceMap.get(deviceIdFromPortKey(startKey)))) passPhone(net.deviceMap.get(deviceIdFromPortKey(startKey)), portIdFromPortKey(startKey), startTag, [startKey]);
 
   while (queue.length > 0) {
     const { key, tag, path } = queue.shift();
@@ -543,6 +555,12 @@ function l2Find(net, startKey, startTag, isTarget) {
     if (isAirDevice(dev)) {
       const p = passAir(key, tag, path, deviceIdFromPortKey(path[path.length - 2]));
       if (p) return p;
+      continue;
+    }
+    if (isPhone(dev)) {
+      const inKey = receiverKey(net, key);
+      if (inKey !== key && inKey !== startKey && reached(inKey, tag, [...path, inKey])) return [...path, inKey];
+      passPhone(dev, port.id, tag, path);
       continue;
     }
     if (!dev || !port || dev.type !== 'switch') continue; // スイッチ以外はフレームを中継しない
@@ -629,7 +647,7 @@ function macsBehind(net, sw, port) {
   const key = portKey(sw.id, port.id);
   if (!net.cables.get(key)) return [];
   const rows = [];
-  const vlans = port.mode === 'trunk' ? sw.vlans.map((v) => v.id).filter((v) => trunkAllows(port, v)) : [accessVlanOf(port)];
+  const vlans = portVlans(sw, port);
   vlans.forEach((vlan) => {
     if (!switchHasVlan(sw, vlan)) return;
     const tag = switchEgress(port, vlan);
@@ -755,6 +773,7 @@ function physicallyConnected(net, startKey, targetKey) {
       if (isSviKey(net, targetKey) && deviceIdFromPortKey(targetKey) === dev.id) return true;
       dev.ports.filter((p) => !p.routed).forEach((p) => next.push(portKey(dev.id, p.id)));
     }
+    if (isPhone(dev)) dev.ports.forEach((p) => next.push(portKey(dev.id, p.id)));
     if (isAirDevice(dev)) ['wlan', 'capwap', dev.ports[0].id].forEach((p) => next.push(portKey(dev.id, p)));
     for (const n of next) {
       if (n === targetKey) return true;
@@ -799,7 +818,9 @@ function describeAttachment(net, deviceId, portId) {
 // 機器が接続しているスイッチポート(無ければ null)
 function attachedSwitchPort(devices, connections, deviceId, portId) {
   const net = makeNet(devices, connections);
-  const peer = net.cables.get(portKey(deviceId, portId));
+  let peer = net.cables.get(portKey(deviceId, portId));
+  if (!peer) return null;
+  if (isPhone(simDev(net, peer))) peer = net.cables.get(portKey(deviceIdFromPortKey(peer), simDev(net, peer).ports[0].id)); // 電話の先につながった PC
   if (!peer) return null;
   const { dev, port } = getPort(net, peer);
   if (!dev || dev.type !== 'switch' || !port) return null;
@@ -1537,7 +1558,7 @@ function switchPortViews(devices, connections) {
   net.devices.filter((d) => d.type === 'switch').forEach((sw) => {
     sw.ports.forEach((p) => {
       const blk = [];
-      const vlans = p.mode === 'trunk' ? sw.vlans.map((v) => v.id).filter((v) => trunkAllows(p, v)) : [accessVlanOf(p)];
+      const vlans = portVlans(sw, p);
       vlans.forEach((vlan) => {
         if (!switchHasVlan(sw, vlan)) return;
         const lp = stpVlan(net, vlan).ports.get(`${sw.id}|${p.id}`);
@@ -1570,6 +1591,7 @@ function subifNum(s) {
 // 物理ポート(タグなし)・サブインターフェース(dot1Qタグ付き)・WS3のLAN/Wi-Fiを「L3インターフェース」として列挙
 function l3Interfaces(device) {
   const list = [];
+  if (isPhone(device)) return isValidIp(device.ports[0].ip) ? [{ ...hostIface(device), ifName: device.ports[0].name }] : []; // 音声 VLAN のタグが付く
   if (device.type === 'switch') {
     (device.svis || []).forEach((v) => {
       if (v.shutdown || !isValidIp(v.ip) || !switchHasVlan(device, v.vlan)) return;
@@ -1799,7 +1821,7 @@ function ifaceTarget(iface) {
 
 function hostIface(device) {
   const p = device.ports[0];
-  return { deviceId: device.id, portId: p.id, tag: null, ip: p.ip, mask: p.mask, label: device.name };
+  return { deviceId: device.id, portId: p.id, tag: hostTag(device), ip: p.ip, mask: p.mask, label: device.name };
 }
 
 function isGatewayDevice(device) {
@@ -1828,11 +1850,12 @@ function dhcpExcluded(router, ip) {
  */
 function dhcpFind(net, startKey) {
   const cands = [];
+  const tag = hostTag(net.deviceMap.get(deviceIdFromPortKey(startKey))); // IP 電話は音声 VLAN のタグを付ける
   const add = (c) => {
     cands.push({ ...c, ok: !c.why, key: `${c.recvIf.deviceId}|${c.recvIf.portId}|${c.recvIf.tag}|${c.serverIp || ''}`, far: simTxOf(net, c.path).length + (c.more || 0) });
   };
   net.devices.filter((d) => d.type === 'ws3').forEach((ws3) => {
-    const path = l2Search(net, startKey, null, (k, t) => k === portKey(ws3.id, 'p0') && t === null);
+    const path = l2Search(net, startKey, tag, (k, t) => k === portKey(ws3.id, 'p0') && t === null);
     if (!path) return;
     const up = snoopUp(net, path, startKey);
     const recvIf = l3Interfaces(ws3).find((i) => i.portId === 'p0') || { deviceId: ws3.id, portId: 'p0', tag: null, ip: ws3.ws3.lan.ip, ifName: 'LAN' };
@@ -1840,7 +1863,7 @@ function dhcpFind(net, startKey) {
   });
   for (const r of net.devices.filter((d) => d.type === 'router' || isL3Switch(d))) {
     for (const gi of l3Interfaces(r)) {
-      const path = isValidIp(gi.mask) && l2Search(net, startKey, null, ifaceTarget(gi));
+      const path = isValidIp(gi.mask) && l2Search(net, startKey, tag, ifaceTarget(gi));
       if (!path) continue;
       const base = { recvIf: gi, path, up: { block: '', opt82: null, seen: [] } };
       if (r.dhcp.disabled) {
@@ -2033,7 +2056,8 @@ function applyDhcp(devices, connections) {
       if (!f.ok) {
         host.dhcpInfo = { ok: false, message: dot1xReason(net, startKey) || psecDiagnosis(net, [{ deviceId: host.id, portId: port.id, label: host.name }]) || f.message || (a
           ? `Wi-Fi は ${a.ap.name} につながりましたが、${wlanVlanText(a.vlan)} に DHCP サーバーが見つかりません${airIssues(net).map((x) => `。${x}`).join('')}`
-          : 'DHCP サーバー(WS3 の LAN か、DHCP プールを設定したルーター)にケーブルでつながっていません') };
+          : hostTag(host) ? `音声 VLAN ${hostTag(host)} に DHCP サーバーが見つかりません(途中のトランクが VLAN ${hostTag(host)} を通しているか、その VLAN のゲートウェイと DHCP プールがあるか)`
+            : 'DHCP サーバー(WS3 の LAN か、DHCP プールを設定したルーター)にケーブルでつながっていません') };
       }
       // 近いサーバーから順に見る。アドレスを使い切っているサーバーは Offer を出さないので、次のサーバーになる
       const names = [...new Set(f.list.map((c) => (c.ws3 || c.server).name))];
@@ -2671,7 +2695,7 @@ function hostToGateway(net, src) {
     const l2 = findInterfacesByIp(net, src.gateway)[0];
     const l2Dev = l2 && net.deviceMap.get(l2.deviceId);
     if (l2Dev && l2Dev.type === 'switch') {
-      return { success: false, portPath: l2Search(net, startKey, null, ifaceTarget(l2)) || [startKey], message: `デフォルトゲートウェイ(${src.gateway})は ${l2.label} の管理用 IP です。${l2Dev.name} は L2 スイッチなので、ほかのネットワークへ転送しません` };
+      return { success: false, portPath: l2Search(net, startKey, srcIf.tag, ifaceTarget(l2)) || [startKey], message: `デフォルトゲートウェイ(${src.gateway})は ${l2.label} の管理用 IP です。${l2Dev.name} は L2 スイッチなので、ほかのネットワークへ転送しません` };
     }
     return { success: false, portPath: [startKey], message: hsrpNoActive(net, src.gateway) || `デフォルトゲートウェイ(${src.gateway})を持つルーター/WS3が見つかりません` };
   }
@@ -3466,7 +3490,7 @@ function sviStatus(devices, connections, sw, svi) {
   if (svi.shutdown) return 'admin';
   if (!switchHasVlan(sw, svi.vlan)) return 'down';
   const active = sw.ports.some((p) => !p.routed && !dot1xBlocked(p) && portStatus(devices, connections, sw.id, p.id) === 'up'
-    && (p.mode === 'trunk' ? trunkAllows(p, svi.vlan) : accessVlanOf(p) === svi.vlan));
+    && portVlans(sw, p).includes(svi.vlan));
   return active ? 'up' : 'updown';
 }
 
@@ -3541,7 +3565,7 @@ function switchSrcIf(sw, dstIp) {
 
 // 機器のポートからタグ tag で出てくるフレームの送信元MAC(MACアドレステーブル用)
 function endpointMacs(net, dev, portId, tag) {
-  if (isHost(dev)) return tag == null && dev.ports[0].id === portId ? [dev.mac] : [];
+  if (isHost(dev)) return (tag == null ? null : tag) === hostTag(dev) && receiverKey(net, portKey(dev.id, portId)) === portKey(dev.id, dev.ports[0].id) ? [dev.mac] : [];
   if (!l3Interfaces(dev).some((i) => i.portId === portId && i.tag === tag)) return [];
   // HSRP の Active は、自分の MAC のほかに仮想 MAC も使う
   const virtual = hsrpVips(net).filter((v) => v.deviceId === dev.id && v.portId === portId && v.tag === tag).map((v) => v.mac);

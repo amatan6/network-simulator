@@ -144,13 +144,13 @@ async function showDisc(c, proto) {
 // 相手の機種(架空のシミュレーションの表示)
 function discModel(dev) {
   if (isOtherMaker(dev)) return dev.type === 'router' ? 'OTHER-RT100' : 'OTHER-SW24';
-  return { router: 'ISR4331', switch: dev.layer3 ? 'WS-C3560' : 'WS-C2960', ap: 'AIR-AP', wlc: 'AIR-CT', server: 'Server', pc: 'PC' }[dev.type];
+  return { router: 'ISR4331', switch: dev.layer3 ? 'WS-C3560' : 'WS-C2960', ap: 'AIR-AP', wlc: 'AIR-CT', server: 'Server', pc: 'PC', phone: 'IP Phone' }[dev.type];
 }
 
-const lldpCap = (dev) => (dev.type === 'router' ? 'R' : dev.type === 'switch' ? (window.NetLogic.isL3Switch(dev) ? 'B,R' : 'B') : dev.type === 'ap' ? 'W' : dev.type === 'wlc' ? 'O' : 'S');
+const lldpCap = (dev) => (dev.type === 'router' ? 'R' : dev.type === 'switch' ? (window.NetLogic.isL3Switch(dev) ? 'B,R' : 'B') : dev.type === 'ap' ? 'W' : dev.type === 'wlc' ? 'O' : dev.type === 'phone' ? 'B,T' : 'S');
 const peerHold = (n, proto) => Math.max(1, (n.dev.disc || window.NetLogic.DISC_DEFAULT)[`${proto}Hold`] - 8); // 最後に届いてから 8 秒たったところ
 // LLDP のポート名は、相手のメーカーの書き方で届く
-const lldpPortId = (n) => (isHostDevice(n.dev) ? hyphenMac(n.dev.mac) : isOtherMaker(n.dev) ? `port${n.dev.ports.indexOf(n.port) + 1}` : n.port.name);
+const lldpPortId = (n) => (isHostDevice(n.dev) || isPhoneDevice(n.dev) ? hyphenMac(n.dev.mac) : isOtherMaker(n.dev) ? `port${n.dev.ports.indexOf(n.port) + 1}` : n.port.name);
 const hyphenMac = (mac) => ciscoMac(mac);
 
 function discMissing(c, proto) {
@@ -171,7 +171,7 @@ async function showDiscNeighbors(c, proto) {
       'Device ID        Local Intrfce     Holdtme    Capability  Platform  Port ID',
     ];
     list.forEach((n) => {
-      const cap = { router: 'R', l3switch: 'R S I', ap: 'T', wlc: 'H' }[n.type] || 'S I';
+      const cap = { router: 'R', l3switch: 'R S I', ap: 'T', wlc: 'H', phone: 'H P' }[n.type] || 'S I';
       lines.push(`${padEndW(n.name, 17)}${padEndW(cdpIfName(n.localPort), 18)}${padEndW(String(peerHold(n, 'cdp')), 11)}${cap.padStart(10)}   ${padEndW(discModel(n.dev), 10)}${cdpIfName(n.peerPort)}`);
     });
     await iosOut(device, ...lines, '', `Total cdp entries displayed : ${list.length}`);
@@ -199,7 +199,7 @@ function cdpDetail(n) {
     `Device ID: ${n.name}`,
     'Entry address(es): ',
     ...(n.ip ? [`  IP address: ${n.ip}`] : []),
-    `Platform: cisco ${discModel(n.dev)},  Capabilities: ${{ router: 'Router', l3switch: 'Router Switch IGMP', ap: 'Trans-Bridge', wlc: 'Host' }[n.type] || 'Switch IGMP'} `,
+    `Platform: cisco ${discModel(n.dev)},  Capabilities: ${{ router: 'Router', l3switch: 'Router Switch IGMP', ap: 'Trans-Bridge', wlc: 'Host', phone: 'Host Phone' }[n.type] || 'Switch IGMP'} `,
     `Interface: ${fullIfName(n.localPort)},  Port ID (outgoing port): ${fullIfName(n.peerPort)}`,
     `Holdtime : ${peerHold(n, 'cdp')} sec`,
     '',
@@ -216,7 +216,7 @@ function cdpDetail(n) {
 
 function lldpDetail(n) {
   const sw = n.dev.type === 'switch';
-  const host = isHostDevice(n.dev);
+  const host = isHostDevice(n.dev) || isPhoneDevice(n.dev);
   return [
     '------------------------------------------------',
     `Local Intf: ${n.localPort}`,
